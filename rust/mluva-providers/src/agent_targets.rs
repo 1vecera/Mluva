@@ -59,6 +59,9 @@ pub struct Found {
     pub herdr: bool,
     /// Some Herdr server offers guarded prompts.
     pub guarded: bool,
+    /// What Herdr Core calls this computer, for telling its sessions from another machine's;
+    /// empty when no Herdr Core says.
+    pub machine: String,
     pub errors: Vec<String>,
 }
 
@@ -109,6 +112,9 @@ pub async fn discover(sources: Sources, cancel: &CancellationToken) -> Option<Fo
                 Ok(discovery) => {
                     found.herdr = true;
                     found.guarded |= discovery.guarded;
+                    if found.machine.is_empty() {
+                        found.machine = discovery.machine.unwrap_or_default();
+                    }
                     found.targets.extend(discovery.targets);
                 }
                 Err(error) => found.errors.push(error.to_string()),
@@ -381,14 +387,14 @@ mod tests {
             targets: vec![target(&"a".repeat(64))],
             herdr: true,
             guarded: true,
-            errors: vec![],
+            ..Found::default()
         };
         assert!(reachable.summary().starts_with("Local agents"));
         let old_herdr = Found {
             targets: vec![target("")],
             herdr: true,
             guarded: false,
-            errors: vec![],
+            ..Found::default()
         };
         assert!(old_herdr.summary().contains("guarded prompt integration"));
         let outside = Found {

@@ -263,6 +263,28 @@ pub struct HerdrPane {
 }
 
 impl HerdrPane {
+    /// The other machine a Herdr Core terminal runs on, as that core names it: `rohan` for the
+    /// address `rohan/t7`. `None` on this computer, and for a server that is not Herdr Core,
+    /// whose pane IDs are not addresses.
+    pub fn machine(&self) -> Option<&str> {
+        self.address().0
+    }
+
+    /// The terminal's address on its own machine: `t7` for `rohan/t7`.
+    pub fn terminal(&self) -> &str {
+        self.address().1
+    }
+
+    fn address(&self) -> (Option<&str>, &str) {
+        if !self.server_epoch.starts_with("core:") {
+            return (None, &self.pane_id);
+        }
+        match self.pane_id.rsplit_once('/') {
+            Some((machine, terminal)) if !machine.is_empty() => (Some(machine), terminal),
+            _ => (None, &self.pane_id),
+        }
+    }
+
     fn same_pane(&self, other: &Self) -> bool {
         self.socket == other.socket
             && self.server_epoch == other.server_epoch
@@ -501,6 +523,12 @@ impl Target {
         } else {
             self.session_id.clone()
         }
+    }
+
+    /// The other machine the session runs on, as Herdr Core names it in the session's address;
+    /// `None` for a session on this computer, in Herdr or outside it.
+    pub fn remote_machine(&self) -> Option<&str> {
+        self.herdr.as_ref().and_then(HerdrPane::machine)
     }
 
     /// Where the session runs, in a few words: `Herdr w1:p2`, `tmux work:@3.%7`, `terminal`.

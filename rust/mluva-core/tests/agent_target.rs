@@ -519,3 +519,36 @@ fn a_new_claude_chat_is_one_prefill_target_with_its_own_identity_and_length_limi
     let plain = serde_json::to_value(outside()).unwrap();
     assert!(plain.get("app").is_none());
 }
+
+#[test]
+fn a_herdr_core_address_names_the_machine_a_session_runs_on() {
+    let on = |epoch: &str, pane: &str| Target {
+        herdr: Some(HerdrPane {
+            socket: "/run/user/fixture/herdr-core/default.sock".into(),
+            server_epoch: epoch.into(),
+            pane_id: pane.into(),
+            guard: "core:1234:99".into(),
+        }),
+        ..outside()
+    };
+    let remote = on("core:fixture", "remote-box/t9");
+    assert_eq!(remote.remote_machine(), Some("remote-box"));
+    let pane = remote.herdr.as_ref().unwrap();
+    assert_eq!(
+        (pane.machine(), pane.terminal()),
+        (Some("remote-box"), "t9")
+    );
+    // The address stays whole wherever it routes or tells sessions apart.
+    assert_eq!(remote.locator(), "remote-box/t9");
+    // A terminal on this computer, and a session outside Herdr, are local.
+    let local = on("core:fixture", "t9");
+    assert_eq!(local.remote_machine(), None);
+    assert_eq!(local.herdr.as_ref().unwrap().terminal(), "t9");
+    assert_eq!(outside().remote_machine(), None);
+    // Only Herdr Core addresses name machines: another server's pane ID is never read as one.
+    assert_eq!(on("epoch", "left/right").remote_machine(), None);
+    assert_eq!(on("core:fixture", "/t9").remote_machine(), None);
+    // A remembered remote choice that discovery no longer reports keeps its machine.
+    let saved: Target = serde_json::from_value(serde_json::to_value(&remote).unwrap()).unwrap();
+    assert_eq!(saved.remote_machine(), Some("remote-box"));
+}
