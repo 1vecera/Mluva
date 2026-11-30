@@ -2,6 +2,10 @@
 
 This file records user-visible Mluva releases.
 
+## 2.5.3 — 2026-11-30
+
+- See which machine each session runs on in the Linux F12 wheel. When a remote session is present, the wheel shows the machine beside each shortcut and highlights remote machine names in bold with the theme accent. Hover over a shortened machine name to read it in full.
+
 ## 2.5.2 — 2026-11-25
 
 - Choose connected remote Herdr Core agents from the agent dictation wheel and send a finished note to their machine and terminal address.
