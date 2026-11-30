@@ -10,6 +10,10 @@
 //!
 //! Geometry depends only on the number of sessions and on their names, never on status captions
 //! or on which session is chosen, so a refresh that changes a status moves nothing.
+//!
+//! When any session runs on another machine, every name says which machine it runs on, between
+//! its key and its title: the name Herdr Core gives in the session's address, or what it calls
+//! this computer. A wheel whose sessions all run here shows no machine.
 use adw::prelude::*;
 use mluva_core::agent_voice::{AgentKind, AgentStatus, Delivery, Target};
 use std::cell::{Cell, RefCell};
@@ -53,6 +57,13 @@ pub const KEY_REACH: f64 = 72.;
 const CAPTION_CHARS: i32 = 10;
 /// Room between a key and its name: two cells of 14 px JetBrains Mono.
 const KEY_GAP: i32 = 17;
+/// What a session on this computer is marked with when Herdr Core gives the computer no name,
+/// or the name of another machine on the wheel.
+const THIS_COMPUTER: &str = "local";
+/// The most characters a machine takes beside a name. A longer machine name, such as a cloud
+/// host's, is ellipsized in the middle, so one long name never takes that room from every title;
+/// the tooltip and the accessible label give it whole.
+pub const MACHINE_CHARS: i32 = 12;
 /// The hub's width, room for its widest text, `F12 → draft only` or `choose a session`, at 16 px.
 const HUB_WIDTH: i32 = 190;
 /// The hub and the status line cross-fade over this many milliseconds when their text changes.
@@ -362,15 +373,56 @@ fn legend_key(text: &str) -> gtk::Label {
 
 /// What follows a name to tell it apart, if anything. A shared name gets the session's pane or
 /// handle, led by its product when the sessions sharing it are different agents; a desktop app
-/// gets its product, which says where it lives.
-fn tag(entry: &Target, sharing: Option<&HashSet<AgentKind>>) -> Option<String> {
+/// gets its product, which says where it lives. `place` is the session's pane or handle.
+fn tag(entry: &Target, sharing: Option<&HashSet<AgentKind>>, place: &str) -> Option<String> {
     match sharing {
-        Some(kinds) if kinds.len() > 1 => {
-            Some(format!("{} {}", entry.kind.label(), entry.locator()))
-        }
-        Some(_) => Some(entry.locator()),
+        Some(kinds) if kinds.len() > 1 => Some(format!("{} {place}", entry.kind.label())),
+        Some(_) => Some(place.to_owned()),
         None if entry.kind.is_desktop() => Some(entry.kind.label().to_owned()),
         None => None,
+    }
+}
+
+/// The machine a name is marked with on a wheel that mixes machines.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Machine<'a> {
+    name: &'a str,
+    /// Another machine, not this computer.
+    remote: bool,
+}
+
+/// The machine each session runs on, in the sessions' order, when at least one of them runs on
+/// another machine; `None` when they all run on this computer, which then needs no saying. A
+/// remote session is on the machine its Herdr Core address names. Every other session, in Herdr
+/// or outside it, is on this computer, called `local`, what Herdr Core calls it; when that is
+/// unknown, or also names another machine on the wheel, it is called [`THIS_COMPUTER`].
+fn machines<'a>(entries: &'a [Target], local: &'a str) -> Option<Vec<Machine<'a>>> {
+    let remote: HashSet<&str> = entries.iter().filter_map(Target::remote_machine).collect();
+    if remote.is_empty() {
+        return None;
+    }
+    let local = local.trim();
+    let here = if local.is_empty() || remote.contains(local) {
+        THIS_COMPUTER
+    } else {
+        local
+    };
+    let machine = |entry: &'a Target| match entry.remote_machine() {
+        Some(name) => Machine { name, remote: true },
+        None => Machine {
+            name: here,
+            remote: false,
+        },
+    };
+    Some(entries.iter().map(machine).collect())
+}
+
+/// What tells a session apart from another with the same name. Beside its machine a Herdr
+/// terminal is named as on that machine, `t7`, since the machine is already said.
+fn place(entry: &Target, machine: Option<Machine>) -> String {
+    match (&entry.herdr, machine) {
+        (Some(pane), Some(_)) => pane.terminal().to_owned(),
+        _ => entry.locator(),
     }
 }
 
@@ -386,6 +438,8 @@ struct Slot {
     button: gtk::Button,
     body: gtk::Box,
     key: gtk::Label,
+    /// The machine the session runs on, shown only on a wheel that mixes machines.
+    machine: gtk::Label,
     name: gtk::Label,
     /// The title and tag as markup.
     title: RefCell<String>,
@@ -431,7 +485,15 @@ impl Slot {
         // Two cells between the key and the name, so the key reads as its own column.
         let body = gtk::Box::new(gtk::Orientation::Horizontal, KEY_GAP);
         body.set_baseline_position(gtk::BaselinePosition::Top);
+        // The machine stands between the key and the name, so machines read down one column
+        // beside the keys.
+        let machine = label("", &["ml-wheel-machine"]);
+        machine.set_valign(gtk::Align::Baseline);
+        machine.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        machine.set_max_width_chars(MACHINE_CHARS);
+        machine.set_visible(false);
         body.append(&key);
+        body.append(&machine);
         body.append(&name);
         let button = gtk::Button::builder()
             .child(&body)
@@ -442,6 +504,7 @@ impl Slot {
             button,
             body,
             key,
+            machine,
             name,
             title: RefCell::new(String::new()),
             caption: RefCell::new(None),
@@ -460,21 +523,40 @@ impl Slot {
             self.markup.replace(markup);
         }
     }
+    /// `machine` is the machine the session runs on and the width of the widest machine name on
+    /// the wheel, in characters, when the wheel mixes machines.
     fn show(
         &self,
         letter: char,
         entry: &Target,
         selected: bool,
         sharing: Option<&HashSet<AgentKind>>,
+        machine: Option<(Machine, i32)>,
         warning: &str,
     ) {
         let availability = Availability::of(entry);
         let name = entry.display_name();
         let note = availability.caption().map(str::to_lowercase);
+        // Every machine takes the widest one's room, up to the bound, so the names after them
+        // start in one column.
+        match machine {
+            Some((machine, width)) => {
+                self.machine.set_label(machine.name);
+                self.machine.set_width_chars(width);
+            }
+            None => self.machine.set_label(""),
+        }
+        self.machine.set_visible(machine.is_some());
+        let machine = machine.map(|(machine, _)| machine);
+        toggle_class(
+            &self.button,
+            "ml-wheel-remote",
+            machine.is_some_and(|machine| machine.remote),
+        );
         // Names lead; a tag appears only to tell a name apart, a caption only for state or a
         // delivery level other than a plain send.
-        let place = entry.locator();
-        let tag = tag(entry, sharing).filter(|tag| tag != name);
+        let place = place(entry, machine);
+        let tag = tag(entry, sharing, &place).filter(|tag| tag != name);
         let mut title = glib::markup_escape_text(name).to_string();
         if let Some(tag) = &tag {
             title = format!(
@@ -499,31 +581,51 @@ impl Slot {
             availability.warns() && !selected,
         );
         toggle_class(&self.button, "ml-wheel-selected", selected);
+        let on = machine.map(|machine| {
+            if machine.remote {
+                format!("on {}", machine.name)
+            } else if machine.name == THIS_COMPUTER {
+                "on this computer".to_owned()
+            } else {
+                format!("on {}, this computer", machine.name)
+            }
+        });
         self.button.set_tooltip_text(Some(&format!(
-            "{name}\n{}\n{}",
+            "{name}\n{}{}\n{}",
             entry.whereabouts(),
+            on.as_ref().map(|on| format!(" · {on}")).unwrap_or_default(),
             what_recording_does(entry)
         )));
         self.button
             .update_property(&[gtk::accessible::Property::Label(&format!(
-                "{} · {name} · {place}{}",
+                "{} · {name}{} · {place}{}",
                 letter.to_ascii_uppercase(),
+                on.map(|on| format!(" · {on}")).unwrap_or_default(),
                 note.map(|note| format!(" · {note}")).unwrap_or_default()
             ))]);
         self.button.set_visible(true);
     }
     /// Keys face the dial; names read away from it.
     fn face(&self, right: bool) {
+        // Key, machine, name from the dial outward.
         if right {
-            self.body.reorder_child_after(&self.name, Some(&self.key));
+            self.body
+                .reorder_child_after(&self.machine, Some(&self.key));
+            self.body
+                .reorder_child_after(&self.name, Some(&self.machine));
         } else {
-            self.body.reorder_child_after(&self.key, Some(&self.name));
+            self.body
+                .reorder_child_after(&self.machine, Some(&self.name));
+            self.body
+                .reorder_child_after(&self.key, Some(&self.machine));
         }
         let (xalign, justify) = if right {
             (0., gtk::Justification::Left)
         } else {
             (1., gtk::Justification::Right)
         };
+        // The machine keeps to its key's side of the column.
+        self.machine.set_xalign(xalign);
         self.name.set_xalign(xalign);
         self.name.set_justify(justify);
     }
@@ -717,8 +819,10 @@ fn sentence(hint: &str) -> String {
     })
 }
 
-/// What an arrangement depends on: each shown name's markup and the room.
+/// What an arrangement depends on: each shown name's machine and markup, and the room.
 type LayoutKey = (Vec<String>, (f64, f64));
+/// A name on a machine, `None` being this computer: what sessions must share to need a tag.
+type NameOn<'a> = (Option<&'a str>, &'a str);
 
 pub struct SessionWheel {
     pub window: adw::Window,
@@ -744,8 +848,12 @@ pub struct SessionWheel {
     rendered_room: Cell<(f64, f64)>,
     pub entries: RefCell<Vec<Target>>,
     pub selected: RefCell<Option<Target>>,
+    /// What Herdr Core calls this computer; see [`Self::set_local_machine`].
+    local_machine: RefCell<String>,
+    rendered_machine: RefCell<String>,
     placements: RefCell<Vec<Placement>>,
-    /// The last arrangement and what it was measured from: each shown name's markup and the room.
+    /// The last arrangement and what it was measured from: each shown name's machine and markup,
+    /// and the room.
     layout: RefCell<Option<(LayoutKey, Arrangement)>>,
 }
 impl SessionWheel {
@@ -834,6 +942,8 @@ impl SessionWheel {
             rendered_room: Cell::new((0., 0.)),
             entries: RefCell::new(vec![]),
             selected: RefCell::new(None),
+            local_machine: RefCell::new(String::new()),
+            rendered_machine: RefCell::new(String::new()),
             placements: RefCell::new(vec![]),
             layout: RefCell::new(None),
         };
@@ -951,6 +1061,15 @@ impl SessionWheel {
         self.placements.borrow().clone()
     }
 
+    /// Name this computer as Herdr Core does, for the next [`Self::update`]. The name shows only
+    /// on a wheel that mixes machines, on the sessions that run here; without it they are marked
+    /// `local`.
+    pub fn set_local_machine(&self, name: &str) {
+        if *self.local_machine.borrow() != name {
+            self.local_machine.replace(name.to_owned());
+        }
+    }
+
     pub fn update(
         &self,
         entries: &[Target],
@@ -959,8 +1078,10 @@ impl SessionWheel {
         transcript_key: &str,
     ) {
         let room = self.available();
+        let local = self.local_machine.borrow().clone();
         if self.entries.borrow().as_slice() == entries
             && *self.selected.borrow() == selected
+            && *self.rendered_machine.borrow() == local
             && self.rendered_page.get() == self.page.get()
             && self.rendered_keys.borrow().0 == agent_key
             && self.rendered_keys.borrow().1 == transcript_key
@@ -969,6 +1090,7 @@ impl SessionWheel {
             return;
         }
         self.rendered_room.set(room);
+        self.rendered_machine.replace(local.clone());
         // Text halos take the wash's colour: near white on a light theme, near black otherwise.
         toggle_class(&self.window, "ml-wheel-on-light", self.stage.light_theme());
         let previous_page = self.rendered_page.get();
@@ -999,10 +1121,23 @@ impl SessionWheel {
             .and_then(|s| entries.iter().position(|e| e.same_instance(s)));
         let other_page = position.map(|i| i / KEYS.len()).filter(|p| *p != page);
         self.show_record(selected.as_ref(), other_page, entries.is_empty(), agent_key);
-        // The products sharing each name, for names that more than one session has.
-        let mut names: HashMap<&str, (usize, HashSet<AgentKind>)> = HashMap::new();
+        // Which machine each session runs on, when they are not all on this computer, and the
+        // widest of those names.
+        let machines = machines(entries, &local);
+        let machine_width = machines
+            .iter()
+            .flatten()
+            .fold(0, |width, machine| {
+                width.max(machine.name.chars().count() as i32)
+            })
+            .min(MACHINE_CHARS);
+        // The products sharing each name, for names that more than one session on the same
+        // machine has; a name shared only across machines is told apart by its machine.
+        let mut names: HashMap<NameOn, (usize, HashSet<AgentKind>)> = HashMap::new();
         for entry in entries {
-            let (count, kinds) = names.entry(entry.display_name()).or_default();
+            let (count, kinds) = names
+                .entry((entry.remote_machine(), entry.display_name()))
+                .or_default();
             *count += 1;
             kinds.insert(entry.kind);
         }
@@ -1022,20 +1157,35 @@ impl SessionWheel {
                     entry,
                     chosen == Some(index),
                     names
-                        .get(entry.display_name())
+                        .get(&(entry.remote_machine(), entry.display_name()))
                         .filter(|(count, _)| *count > 1)
                         .map(|(_, kinds)| kinds),
+                    machines
+                        .as_ref()
+                        .map(|machines| (machines[page * KEYS.len() + index], machine_width)),
                     &warning,
                 ),
                 None => slot.button.set_visible(false),
             }
         }
-        // Geometry depends only on the names, their tags and the room, so a new choice or a
-        // status change reuses it and the swing's first frame is not held up measuring names.
+        // Geometry depends only on the names, their tags, their machines and the room, so a new
+        // choice or a status change reuses it and the swing's first frame is not held up
+        // measuring names.
         let key = (
             self.slots[..shown.len()]
                 .iter()
-                .map(|slot| slot.title.borrow().clone())
+                .map(|slot| {
+                    // The label's own flag: the wheel is filled before it is shown.
+                    if slot.machine.get_visible() {
+                        format!(
+                            "{}\u{0}{machine_width}\u{0}{}",
+                            slot.machine.label(),
+                            slot.title.borrow()
+                        )
+                    } else {
+                        slot.title.borrow().clone()
+                    }
+                })
                 .collect::<Vec<_>>(),
             room,
         );
@@ -1379,6 +1529,76 @@ mod tests {
             let caption = availability.caption().unwrap_or_default();
             assert!(caption.len() <= CAPTION_CHARS as usize, "{caption}");
         }
+    }
+
+    /// A session in a Herdr Core terminal at `address`, or outside Herdr without one.
+    fn session(title: &str, address: Option<&str>) -> Target {
+        Target {
+            herdr: address.map(|address| mluva_core::agent_voice::HerdrPane {
+                socket: "/run/user/fixture/herdr-core/default.sock".into(),
+                server_epoch: "core:fixture".into(),
+                pane_id: address.into(),
+                guard: "core".into(),
+            }),
+            title: title.into(),
+            kind: AgentKind::ClaudeCode,
+            ..Target::default()
+        }
+    }
+
+    #[test]
+    fn machines_show_only_when_a_session_runs_elsewhere_and_cover_sessions_outside_herdr() {
+        let here = [
+            session("Notes", Some("t1")),
+            session("Plain terminal", None),
+        ];
+        assert_eq!(machines(&here, "desk"), None);
+        let mixed = [
+            session("Notes", Some("t1")),
+            session("Notes", Some("mini/t4")),
+            session("Plain terminal", None),
+            session("Build", Some("box/t2")),
+        ];
+        let named: Vec<(&str, bool)> = machines(&mixed, "desk")
+            .unwrap()
+            .iter()
+            .map(|machine| (machine.name, machine.remote))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("desk", false),
+                ("mini", true),
+                ("desk", false),
+                ("box", true)
+            ]
+        );
+        // This computer without a name from Herdr Core, or with the name of another machine on
+        // the wheel, is still told apart.
+        for local in ["", "  ", "mini"] {
+            let named = machines(&mixed, local).unwrap();
+            assert_eq!((named[0].name, named[0].remote), (THIS_COMPUTER, false));
+            assert_eq!((named[1].name, named[1].remote), ("mini", true));
+            assert_eq!((named[2].name, named[2].remote), (THIS_COMPUTER, false));
+        }
+    }
+
+    #[test]
+    fn beside_its_machine_a_terminal_is_named_as_on_that_machine() {
+        let remote = session("Notes", Some("mini/t4"));
+        let machine = Machine {
+            name: "mini",
+            remote: true,
+        };
+        assert_eq!(place(&remote, Some(machine)), "t4");
+        // Without machines on the wheel the address stays whole, as routing uses it.
+        assert_eq!(place(&remote, None), "mini/t4");
+        assert_eq!(remote.locator(), "mini/t4");
+        let outside = Target {
+            name: "notes-3f".into(),
+            ..session("Notes", None)
+        };
+        assert_eq!(place(&outside, Some(machine)), "notes-3f");
     }
 
     #[test]

@@ -13,6 +13,22 @@ Codex's terminal title is not parsed: its layout is configurable, and before a t
 
 A session without a title shows its Herdr agent name, then its pane ID. This is a genuine fallback, not a parse failure. Mluva never renames a session and never shortens a title to fit; only metadata beyond 240 characters is bounded. Herdr's agent name stays the routing handle for `mluva herdr select`, and `mluva herdr list` reports `title` beside it. The previous wheel showed Herdr's agent name, which for dispatched agents is a handle such as `cos` or `linear-…`, and cut names to two lines with an ellipsis.
 
+## Machines
+
+With sessions on more than one machine the wheel gets crowded with names that say nothing about where they run, and the same title can be open on two machines. When any session runs on another machine, every name says its machine between its key and its title, so machines read down one column beside the keys:
+
+- **Another machine:** the name Herdr Core gives in the session's address (`mini` for `mini/t4`), bold and in the theme's accent: mixed toward the ink on a dark wash, saturated on a light one, as the light is. Never the warning colour, which means a session needs you.
+- **This computer:** what Herdr Core calls it in `server.status`, in quiet ink, on every session here: Herdr terminals, Claude Code and Codex sessions outside Herdr, and a new Claude chat. Without that name, or when another machine on the wheel has the same one, it is `local`.
+- **All on this computer:** no machine is shown, and the wheel is as it was.
+
+The same title on two machines is told apart by the machine alone; a pane tag appears only for a title shared on one machine, and is the terminal as that machine names it (`t4`). A machine takes at most 12 characters; Pango ellipsizes a longer one in the middle, and the tooltip and the accessible label give it whole, so two long host names that differ only in the middle look alike on the wheel. Every machine takes the widest one's room, so titles start in one column, and the arrangement is measured from the machines as well as the names: a status or a new choice still moves nothing, while a renamed machine, or the last remote session going, is measured again. Order, keys, names, routing and state cues are unchanged. Sessions are not regrouped by machine and none is hidden by age.
+
+| Default dark, twenty sessions on two machines, a remote session chosen | Default light |
+| --- | --- |
+| ![Twenty sessions on this computer and one other machine, dark](machines-dark.jpg) | ![The same wheel on the light palette](machines-light.jpg) |
+
+Three machines with long host names, this computer's too, on the first page of 34 sessions: [Nord](machines-long-names.jpg). The captures come from the gallery's `across_machines` fixture in the isolated runner at 1920×1200, composited over an invented desktop. The gallery passed on Nord, default dark and default light overlays and the Nord window fallback: no name off screen, no overlap, every key within 72 px of its tick (41 px on the twenty, 57 px with long machine names), every name carrying its machine, long names ellipsized within the column with the whole name in the tooltip, the second page naming its own sessions' machines, and the layout following a renamed or vanished machine while ignoring status and choice. Not checked: a live Herdr Core with a real remote machine, the physical F12 path, and the macOS wheel, which does not show machines.
+
 ## Overlay
 
 On Omarchy the wheel floats over the desktop like Omarchy's own launcher, with no window, frame or card. It is a wlr-layer-shell overlay that covers the focused monitor, panels included, and takes the keyboard while it is shown.

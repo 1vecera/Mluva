@@ -27,6 +27,9 @@ const INCOMPATIBLE: &str =
 pub struct Discovery {
     pub targets: Vec<Target>,
     pub guarded: bool,
+    /// What a Herdr Core server calls this computer, its hostname unless renamed. `None` from a
+    /// server that does not say.
+    pub machine: Option<String>,
 }
 
 /// Only local, explicitly selected or conventionally located sockets are candidates.
@@ -613,6 +616,12 @@ async fn discover_herdr_core(
         .and_then(Value::as_str)
         .unwrap_or("core");
     let epoch = format!("core:{core_id}");
+    let machine = status_resp
+        .as_ref()
+        .and_then(|r| r.pointer("/result/core/name"))
+        .and_then(Value::as_str)
+        .map(|name| label(name, 80))
+        .filter(|name| !name.is_empty());
 
     let list_resp = rpc(path, "terminal.list", json!({"all": false})).await?;
     let terminals = list_resp
@@ -640,6 +649,7 @@ async fn discover_herdr_core(
     Ok(Discovery {
         targets,
         guarded: true,
+        machine,
     })
 }
 
@@ -685,6 +695,7 @@ async fn discover_listed(
                 })
                 .collect(),
             guarded: false,
+            machine: None,
         });
     };
     let epoch = result
@@ -753,6 +764,7 @@ async fn discover_listed(
     Ok(Discovery {
         targets,
         guarded: true,
+        machine: None,
     })
 }
 
@@ -1467,7 +1479,12 @@ mod tests {
         let peer = tokio::spawn(async move {
             let (mut stream, request) = receive(&listener).await;
             assert_eq!(request["method"], "server.status");
-            reply(&mut stream, &request, json!({"core": {"id": "local"}})).await;
+            reply(
+                &mut stream,
+                &request,
+                json!({"core": {"id": "local", "name": "desk"}}),
+            )
+            .await;
             drop(stream);
             let (mut stream, request) = receive(&listener).await;
             assert_eq!(request["method"], "terminal.list");
@@ -1505,7 +1522,10 @@ mod tests {
         });
         let found = discover(&path).await.unwrap();
         assert_eq!(found.targets.len(), 1);
+        // The core names this computer; the address names the machine the session runs on.
+        assert_eq!(found.machine.as_deref(), Some("desk"));
         let target = found.targets.into_iter().next().unwrap();
+        assert_eq!(target.remote_machine(), Some("remote-box"));
         assert_eq!(target.locator(), "remote-box/t9");
         assert_eq!(target.display_name(), "Remote agent");
         assert_eq!(target.kind, AgentKind::ClaudeCode);

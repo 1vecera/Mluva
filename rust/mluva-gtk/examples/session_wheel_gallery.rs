@@ -9,6 +9,9 @@
 //!
 //! Besides the captures the gallery audits the wheel and exits with a failure if a name leaves
 //! the screen, two names overlap, or a status or a different choice moves any name or key.
+//! One crowded fixture puts sessions on several machines; on it the gallery also checks that
+//! every name says its machine, that a long machine name stays within its column with its whole
+//! name in the tooltip, and that the layout follows a renamed or vanished machine.
 //!
 //! A last argument of `motion` renders the wheel's motion instead, frame by frame on a stepped
 //! 60 fps clock: opening with 6 and with 20 sessions, a short hop, a hop across the dial, a new
@@ -244,6 +247,246 @@ fn universal() -> Vec<Target> {
     ]
 }
 
+/// A session in a Herdr Core terminal: on this computer for an address such as `t7`, on another
+/// machine for `mini/t7`. Remote sessions carry the terminal's creation time and process as
+/// their guard, as discovery gives it.
+fn core_session(address: &str, title: &str, kind: AgentKind, status: AgentStatus) -> Target {
+    Target {
+        herdr: Some(HerdrPane {
+            socket: "/run/user/fixture/herdr-core/default.sock".into(),
+            server_epoch: "core:fixture".into(),
+            pane_id: address.into(),
+            guard: if address.contains('/') {
+                "core:1234:99".into()
+            } else {
+                "core".into()
+            },
+        }),
+        name: address.into(),
+        title: title.into(),
+        kind,
+        project: "/fixture/project".into(),
+        status,
+        ..Target::default()
+    }
+}
+
+/// A crowded wheel across machines, in discovery order: this computer's Herdr terminals, each
+/// connected machine's, then sessions on this computer outside Herdr. Titles repeat across
+/// machines (`Chief of staff`, `Release checklist`, `api-tests`) and within one (`api-tests` twice
+/// on `first`), next to titles only one machine has. `first` and `second` are the other machines.
+fn across_machines(first: &str, second: Option<&str>) -> Vec<Target> {
+    use AgentKind::{ClaudeCode, CodexCli};
+    use AgentStatus::{Blocked, Idle, Working};
+    let on = |machine: &str, terminal: &str| format!("{machine}/{terminal}");
+    let mut entries = vec![
+        core_session("t1", "Chief of staff", ClaudeCode, Working),
+        core_session("t2", "Release checklist", ClaudeCode, Idle),
+        core_session("t3", "api-tests", CodexCli, Idle),
+        core_session("t5", "Shortcut portal fix", ClaudeCode, Idle),
+        core_session("t8", "Onboarding copy", CodexCli, Blocked),
+        core_session("t9", "Přehled zkoušek", ClaudeCode, Idle),
+        core_session(
+            "t12",
+            "Investigate why the clipboard owner changes after suspend and resume on Omarchy",
+            ClaudeCode,
+            Idle,
+        ),
+        core_session("t14", "Widget breathing", CodexCli, Working),
+        core_session(&on(first, "t2"), "Chief of staff", ClaudeCode, Idle),
+        core_session(&on(first, "t3"), "Release checklist", ClaudeCode, Working),
+        core_session(&on(first, "t4"), "api-tests", CodexCli, Idle),
+        core_session(&on(first, "t6"), "api-tests", CodexCli, Idle),
+        core_session(
+            &on(first, "t7"),
+            "Nightly transcription",
+            ClaudeCode,
+            Working,
+        ),
+        core_session(&on(first, "t9"), "Hosted sync", ClaudeCode, Blocked),
+        core_session(&on(first, "t11"), "Model cache cleanup", CodexCli, Idle),
+        core_session(&on(first, "t12"), "Retention audit", ClaudeCode, Idle),
+    ];
+    if let Some(second) = second {
+        entries.extend([
+            core_session(&on(second, "t1"), "Chief of staff", ClaudeCode, Idle),
+            core_session(&on(second, "t2"), "Fedora build check", CodexCli, Working),
+            core_session(&on(second, "t5"), "Parakeet benchmark", ClaudeCode, Idle),
+        ]);
+    }
+    // On this computer, outside Herdr: found after every Herdr terminal, remote ones included.
+    entries.extend([
+        inboxed(
+            0,
+            "Cold start profile",
+            Idle,
+            Host::Tmux("work:@3.%7".into()),
+        ),
+        inboxed(1, "Release checklist", Working, Host::Terminal),
+        codex_thread(5, "Narration port", CodexCli, AgentStatus::Unknown),
+        Target {
+            kind: AgentKind::ClaudeDesktop,
+            name: "claude-new-chat".into(),
+            title: "New chat".into(),
+            status: Idle,
+            app: Some(AppLink::ClaudeNewChat),
+            ..Target::default()
+        },
+    ]);
+    entries
+}
+
+/// The machine shown beside each visible name: its label, whether Pango ellipsized it, its
+/// width in pixels and the name's tooltip.
+fn machine_cues(wheel: &SessionWheel) -> Vec<(String, bool, i32, String)> {
+    let mut cues = vec![];
+    for choice in wheel.choices.iter().filter(|choice| choice.is_visible()) {
+        let mut child = choice.first_child().and_then(|body| body.first_child());
+        while let Some(widget) = child {
+            if widget.has_css_class("ml-wheel-machine")
+                && widget.is_visible()
+                && let Some(label) = widget.downcast_ref::<gtk::Label>()
+            {
+                cues.push((
+                    label.text().to_string(),
+                    label.layout().is_ellipsized(),
+                    label.width(),
+                    choice.tooltip_text().unwrap_or_default().to_string(),
+                ));
+            }
+            child = widget.next_sibling();
+        }
+    }
+    cues
+}
+
+/// The wheel across machines: the crowded capture, then the edges, audited and asserted. Long
+/// host names are bounded with their whole name in the tooltip; the second page names its own
+/// sessions' machines; a status or a new choice moves nothing; and a machine renamed or gone is
+/// measured again. Returns what is wrong.
+fn across_machines_checks(
+    palette: &str,
+    output: &Path,
+    index: &mut serde_json::Map<String, serde_json::Value>,
+) -> Vec<String> {
+    let mut problems = vec![];
+    let mut check = |holds: bool, what: &str| {
+        println!("across machines, {what}: {holds}");
+        if !holds {
+            problems.push(format!("across machines: not true that {what}"));
+        }
+    };
+    let layout = |wheel: &SessionWheel| (wheel.placements(), name_boxes(wheel), key_boxes(wheel));
+    let chosen = |entries: &[Target], index: usize| Some(entries[index].clone());
+
+    // Twenty sessions on this computer and one other machine, a remote session chosen.
+    let mut two = across_machines("mini", None);
+    let wheel = show_on("desk", &two, Some(9), 0);
+    let mut audits = audit(&wheel, "machines");
+    let file = format!("{palette}-machines.png");
+    capture(&wheel.window, &output.join(&file));
+    let mut inputs = describe(&two, Some(9), 0);
+    inputs["this_computer"] = "desk".into();
+    index.insert(file, inputs);
+    let cues = machine_cues(&wheel);
+    check(
+        cues.len() == two.len()
+            && cues
+                .iter()
+                .zip(&two)
+                .all(|(cue, entry)| cue.0 == entry.remote_machine().unwrap_or("desk") && !cue.1),
+        "every name says its machine, whole, sessions outside Herdr included",
+    );
+    let before = layout(&wheel);
+    two[4].status = AgentStatus::Idle;
+    two[9].status = AgentStatus::Blocked;
+    two[16].status = AgentStatus::Working;
+    wheel.update(&two, chosen(&two, 12), "F12", "F9");
+    settle(100);
+    check(
+        before == layout(&wheel),
+        "a status refresh or a new choice moves no name and no key",
+    );
+    // This computer renamed, then the last remote session gone, which takes the machines away.
+    wheel.set_local_machine("workstation");
+    wheel.update(&two, chosen(&two, 12), "F12", "F9");
+    settle(20);
+    audits.extend(audit(&wheel, "machines-renamed"));
+    check(
+        machine_cues(&wheel)[0].0 == "workstation" && before.1 != name_boxes(&wheel),
+        "renaming this computer shows at once and is measured again",
+    );
+    let here: Vec<Target> = two
+        .iter()
+        .filter(|entry| entry.remote_machine().is_none())
+        .cloned()
+        .collect();
+    wheel.update(&here, chosen(&here, 1), "F12", "F9");
+    settle(20);
+    let alone = show(&here, Some(1), 0);
+    check(
+        machine_cues(&wheel).is_empty() && name_boxes(&wheel) == name_boxes(&alone),
+        "with every session on this computer the wheel is as it was without machines",
+    );
+    alone.window.destroy();
+    wheel.window.destroy();
+    settle(2);
+
+    // Three machines with long host names, this computer's too, on thirty-four sessions.
+    let (here, first, second) = (
+        "a-workstation-with-a-long-hostname.example",
+        "ip-10-0-12-34.eu-central-1.compute.internal",
+        "ip-10-0-99-34.eu-central-1.compute.internal",
+    );
+    let mut long = across_machines(first, Some(second));
+    long.extend((0..11).map(|index| {
+        core_session(
+            &format!("{second}/t{}", index + 20),
+            TITLES[index + 19],
+            AgentKind::CodexCli,
+            AgentStatus::Idle,
+        )
+    }));
+    let wheel = show_on(here, &long, Some(9), 0);
+    audits.extend(audit(&wheel, "machines-long-names"));
+    let file = format!("{palette}-machines-long-names.png");
+    capture(&wheel.window, &output.join(&file));
+    let mut inputs = describe(&long, Some(9), 0);
+    inputs["this_computer"] = here.into();
+    index.insert(file, inputs);
+    let cues = machine_cues(&wheel);
+    // Twelve characters of 12 px JetBrains Mono are under 100 px.
+    check(
+        cues.iter()
+            .all(|(_, ellipsized, width, _)| *ellipsized && *width < 100),
+        "a long machine name is ellipsized within its bounded column",
+    );
+    check(
+        cues.iter()
+            .zip(&long)
+            .all(|((name, _, _, tooltip), entry)| {
+                let whole = entry.remote_machine().unwrap_or(here);
+                name == whole && tooltip.contains(whole)
+            }),
+        "the tooltip gives the whole machine name",
+    );
+    wheel.window.destroy();
+    settle(2);
+    let wheel = show_on(here, &long, Some(9), 1);
+    audits.extend(audit(&wheel, "machines-long-names-second-page"));
+    check(
+        machine_cues(&wheel)
+            .iter()
+            .zip(&long[26..])
+            .all(|(cue, entry)| cue.0 == entry.remote_machine().unwrap_or(here)),
+        "the second page names its own sessions' machines",
+    );
+    wheel.window.destroy();
+    settle(2);
+    problems.extend(audits);
+    problems
+}
+
 /// One capture's fixture inputs: each target as the wheel received it.
 fn describe(entries: &[Target], selected: Option<usize>, page: usize) -> serde_json::Value {
     serde_json::json!({
@@ -251,6 +494,7 @@ fn describe(entries: &[Target], selected: Option<usize>, page: usize) -> serde_j
         "chosen": selected,
         "targets": entries.iter().map(|t| serde_json::json!({
             "name": t.display_name(),
+            "machine": t.remote_machine(),
             "kind": t.kind.label(),
             "place": t.place(),
             "status": t.status,
@@ -333,7 +577,13 @@ fn wheel() -> SessionWheel {
 }
 
 fn show(entries: &[Target], selected: Option<usize>, page: usize) -> SessionWheel {
+    show_on("", entries, selected, page)
+}
+
+/// As [`show`], with this computer named `local`, as Herdr Core would name it.
+fn show_on(local: &str, entries: &[Target], selected: Option<usize>, page: usize) -> SessionWheel {
     let wheel = wheel();
+    wheel.set_local_machine(local);
     wheel.page.set(page);
     wheel.window.present();
     wheel.update(entries, selected.map(|i| entries[i].clone()), "F12", "F9");
@@ -694,6 +944,7 @@ fn main() -> glib::ExitCode {
     ];
     let mut problems = vec![];
     let mut index = serde_json::Map::new();
+    problems.extend(across_machines_checks(&palette, &output, &mut index));
     for (name, entries, selected, page) in scenarios {
         let wheel = show(&entries, selected, page);
         problems.extend(audit(&wheel, name));

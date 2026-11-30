@@ -899,6 +899,7 @@ impl AgentVoiceController {
                     owner.render();
                     return;
                 }
+                owner.wheel.set_local_machine(&found.machine);
                 owner.update_targets(found.targets);
             }
         });
