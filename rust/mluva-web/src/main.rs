@@ -9,12 +9,24 @@ use mluva_providers::{
     credentials::CredentialStore,
     elevenlabs::{ElevenLabsClient, SCRIBE_ENDPOINT},
 };
-use mluva_web::{AppState, auth::Access, router};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use mluva_web::{AppState, auth::Access, release, router};
+use std::{collections::BTreeMap, process::ExitCode, sync::Arc, time::Duration};
 
+/// Print startup failures as sentences; systemd journals show only this line.
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("mluva-web: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|arg| arg == "--help") {
+        // Native installs recognise an installed bridge by this first line.
         println!(
             "mluva-web: private browser recorder on 127.0.0.1:8787\nRequires MLUVA_WEB_ORIGIN, MLUVA_WEB_ACCESS_TEAM and MLUVA_WEB_ACCESS_AUDIENCE.\nUses Mluva settings/history, ElevenLabs Scribe, ffmpeg and wl-copy. See docs/browser-recorder.md."
         );
@@ -22,7 +34,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let environ: BTreeMap<_, _> = std::env::vars().collect();
     let paths = AppPaths::from_environ(&environ)?;
-    let config = AppConfig::load(&paths.config.join("config.json"))?;
+    let settings = paths.config.join("config.json");
+    let installed = release::installed(&paths.data);
+    let config = AppConfig::load(&settings)
+        .map_err(|error| release::settings_error(&settings, &error, installed.as_deref()))?;
+    if let Some(warning) = release::mismatch(installed.as_deref()) {
+        eprintln!("mluva-web: {warning}");
+    }
     let origin = std::env::var("MLUVA_WEB_ORIGIN")
         .map_err(|_| "Set MLUVA_WEB_ORIGIN to your HTTPS recorder URL.")?;
     let url = reqwest::Url::parse(&origin)?;
@@ -31,8 +49,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let access = Arc::new(
         Access::new(
-            std::env::var("MLUVA_WEB_ACCESS_TEAM")?,
-            std::env::var("MLUVA_WEB_ACCESS_AUDIENCE")?,
+            std::env::var("MLUVA_WEB_ACCESS_TEAM")
+                .map_err(|_| "Set MLUVA_WEB_ACCESS_TEAM to your Cloudflare Access team URL.")?,
+            std::env::var("MLUVA_WEB_ACCESS_AUDIENCE").map_err(
+                |_| "Set MLUVA_WEB_ACCESS_AUDIENCE to your Access application audience.",
+            )?,
         )
         .await?,
     );

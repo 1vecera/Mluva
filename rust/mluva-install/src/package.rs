@@ -21,6 +21,8 @@ const BINARIES: &[&str] = &[
     "mluva-install-widget",
     "mluva-uninstall",
     "mluva-install",
+    // Installs keep an opted-in phone bridge on the app's release.
+    "mluva-web",
 ];
 
 fn main() -> ExitCode {

@@ -131,6 +131,30 @@ fn preflight(paths: &InstallPaths, migrating: bool) -> Result<()> {
     Ok(())
 }
 
+/// The bridge's help line, present in every released `mluva-web`.
+const BRIDGE_IDENTITY: &[u8] = b"mluva-web: private browser recorder";
+
+/// Find a phone bridge the user installed. The bridge stays opt-in: installs only
+/// keep an existing one on the app's release and never create one.
+fn phone_bridge(paths: &InstallPaths) -> Result<Option<PathBuf>> {
+    let path = paths.data.join("mluva-web/mluva-web");
+    if !present(&path) {
+        return Ok(None);
+    }
+    if !regular(&path)
+        || !fs::read(&path)?
+            .windows(BRIDGE_IDENTITY.len())
+            .any(|bytes| bytes == BRIDGE_IDENTITY)
+    {
+        return Err(format!(
+            "Refusing to replace an unrecognized phone bridge: {}",
+            path.display()
+        )
+        .into());
+    }
+    Ok(Some(path))
+}
+
 fn secret_root(paths: &InstallPaths) -> PathBuf {
     env::var_os("DAS_CONF_DIR")
         .filter(|value| !value.is_empty())
@@ -261,13 +285,20 @@ fn hints(paths: &InstallPaths) -> Result<()> {
     Ok(())
 }
 
+struct Prepared {
+    scoped: bool,
+    /// The replaced bridge, and whether a process still runs its previous version.
+    bridge: Option<(PathBuf, bool)>,
+}
+
 fn prepare_payload(
     source: &Path,
     paths: &InstallPaths,
     transaction: &mut Transaction,
     migrating: bool,
-) -> Result<bool> {
+) -> Result<Prepared> {
     preflight(paths, migrating)?;
+    let bridge = phone_bridge(paths)?;
     let scoped = profile(paths)?;
     let desktop = paths.data.join("applications/com.mluva.Linux.desktop");
     let icon = paths
@@ -277,6 +308,7 @@ fn prepare_payload(
         .into_iter()
         .chain(LINKS.iter().map(|(name, _)| paths.bin.join(name)))
         .chain(scoped.as_ref().map(|(path, _)| path.clone()))
+        .chain(bridge.clone())
         .collect();
     let snapshots = targets
         .iter()
@@ -321,6 +353,13 @@ fn prepare_payload(
     if let Some((path, bytes)) = &scoped {
         write(&transaction.prepare(path)?, bytes, 0o600)?;
     }
+    if let Some(path) = &bridge {
+        write(
+            &transaction.prepare(path)?,
+            &fs::read(staged.join("bin/mluva-web"))?,
+            0o755,
+        )?;
+    }
     if running(&paths.app)? {
         return Err(
             "Mluva started while preparing this upgrade. Close it before installation.".into(),
@@ -333,6 +372,11 @@ fn prepare_payload(
     ] {
         transaction.retire_owned_link(&paths.bin.join(name), &paths.app.join(target))?;
     }
+    // A running bridge keeps its old executable until restarted; check before
+    // publication moves that inode aside.
+    let bridge = bridge
+        .map(|path| running(&path).map(|restart| (path, restart)))
+        .transpose()?;
     for (path, snapshot) in &snapshots {
         transaction.publish(path, snapshot)?;
     }
@@ -341,12 +385,27 @@ fn prepare_payload(
             .arg(desktop.parent().ok_or("Missing desktop parent")?)
             .stdin(Stdio::null()))?;
     }
-    Ok(scoped.is_some())
+    Ok(Prepared {
+        scoped: scoped.is_some(),
+        bridge,
+    })
 }
 
-fn announce(paths: &InstallPaths, scoped: bool) -> Result<()> {
-    if scoped {
+fn announce(paths: &InstallPaths, prepared: &Prepared) -> Result<()> {
+    if prepared.scoped {
         println!("Configured the scoped Mluva secret profile.");
+    }
+    if let Some((path, restart)) = &prepared.bridge {
+        println!(
+            "Updated the phone bridge at {} to Mluva {}.{}",
+            path.display(),
+            env!("CARGO_PKG_VERSION"),
+            if *restart {
+                " Restart the running bridge to use it."
+            } else {
+                ""
+            }
+        );
     }
     hints(paths)?;
     checkpoint()
@@ -356,15 +415,15 @@ fn install(source: &Path) -> Result<()> {
     let paths = InstallPaths::from_environment("install")?;
     install_bundle::validate_source(source)?;
     if legacy::upgrade(source, &paths, |transaction| {
-        let scoped = prepare_payload(source, &paths, transaction, true)?;
-        announce(&paths, scoped)
+        let prepared = prepare_payload(source, &paths, transaction, true)?;
+        announce(&paths, &prepared)
     })? {
         return Ok(());
     }
     let mut transaction = Transaction::default();
-    let scoped = prepare_payload(source, &paths, &mut transaction, false)?;
+    let prepared = prepare_payload(source, &paths, &mut transaction, false)?;
     transaction.commit()?;
-    announce(&paths, scoped)
+    announce(&paths, &prepared)
 }
 
 fn main() -> ExitCode {

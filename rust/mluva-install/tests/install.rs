@@ -161,6 +161,7 @@ fn fixture_bundle(root: &Path) -> PathBuf {
         "mluva-install-widget",
         "mluva-uninstall",
         "mluva-install",
+        "mluva-web",
     ] {
         let source = if name == "mluva-install" {
             env!("CARGO_BIN_EXE_mluva-install")
@@ -260,10 +261,14 @@ fn command(root: &Path, layout: &Value, name: &str, program: &Path, native: bool
             "/run/dbus",
         ]);
     if native {
+        // bwrap cannot mount over a symlink; distributions link python3 to a
+        // versioned interpreter, and calls through the link reach the trap.
+        let interpreter = fs::canonicalize("/usr/bin/python3")
+            .unwrap_or_else(|_| PathBuf::from("/usr/bin/python3"));
         command
             .arg("--ro-bind")
             .arg(root.join("fake-bin/python-trap"))
-            .arg("/usr/bin/python3");
+            .arg(interpreter);
     }
     command
         .arg("--")
@@ -591,6 +596,7 @@ fn actual_bundle_installs_upgrades_and_starts_from_its_public_launcher() {
     let layout = setup(&root, "owned");
     let source =
         PathBuf::from(env::var_os("MLUVA_TEST_NATIVE_BUNDLE").expect("actual bundle required"));
+    let bridge = older_bridge(&root, &layout);
     positive_trap(&root, &layout, "owned");
     // Exercise the real desktop cache tool on the disposable applications dir.
     fs::remove_file(root.join("fake-bin/update-desktop-database")).unwrap();
@@ -618,6 +624,10 @@ fn actual_bundle_installs_upgrades_and_starts_from_its_public_launcher() {
     assert!(!app.join("pyproject.toml").exists());
     assert!(!app.join(".venv").exists());
     assert_eq!(
+        digest(&fs::read(&bridge).unwrap()),
+        digest(&fs::read(source.join("bin/mluva-web")).unwrap())
+    );
+    assert_eq!(
         fs::read_link(bin.join("mluva")).unwrap(),
         app.join("bin/mluva")
     );
@@ -638,6 +648,7 @@ fn actual_bundle_installs_upgrades_and_starts_from_its_public_launcher() {
     assert!(help.stderr.is_empty());
     // Reinstall from the installed copy itself; moving the old app must neither
     // invalidate its executable nor recursively consume the staging directory.
+    // The released bridge must still be recognised as one.
     let result = command(&root, &layout, "owned", &app.join("linux/install.sh"), true)
         .output()
         .unwrap();
@@ -646,6 +657,11 @@ fn actual_bundle_installs_upgrades_and_starts_from_its_public_launcher() {
         result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .contains(&format!("Updated the phone bridge at {}", bridge.display()))
     );
     assert_eq!(
         fs::read(app.join(".mluva-native.json")).unwrap(),
@@ -910,5 +926,145 @@ fn native_installer_rejects_damaged_bundles_and_running_apps_before_publication(
         );
         assert_eq!(snapshot(&root, &layout, false), before, "{name}");
         eprintln!("Refused {name} without mutation or dependency execution");
+    }
+}
+
+/// Seed an opted-in phone bridge from an older release: a runnable stand-in
+/// carrying the bridge's help line, beside the user's private tunnel files.
+fn older_bridge(root: &Path, layout: &Value) -> PathBuf {
+    let directory = data(root, layout).join("mluva-web");
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut bytes = fs::read("/usr/bin/sleep").unwrap();
+    bytes.extend_from_slice(b"\0mluva-web: private browser recorder on 127.0.0.1:8787 (2.3.0)\0");
+    let bridge = directory.join("mluva-web");
+    fs::write(&bridge, bytes).unwrap();
+    fs::set_permissions(&bridge, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(directory.join("config.json"), "private tunnel settings\n").unwrap();
+    fs::set_permissions(
+        directory.join("config.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    bridge
+}
+
+#[test]
+#[ignore = "requires a guarded disposable Linux session"]
+fn native_install_keeps_only_an_installed_phone_bridge_on_its_release() {
+    let run = private("install-phone-bridge");
+
+    // A fresh install never creates the opt-in bridge or its directory.
+    let root = run.join("fresh");
+    let layout = setup(&root, "fresh");
+    let bundle = fixture_bundle(&root);
+    let result = command(
+        &root,
+        &layout,
+        "fresh",
+        &bundle.join("linux/install.sh"),
+        true,
+    )
+    .output()
+    .unwrap();
+    logs(&root, &result);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!data(&root, &layout).join("mluva-web").exists());
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("phone bridge"));
+
+    // An installed bridge is replaced in place, even while it runs, and the
+    // installer says it needs a restart. Its private directory is otherwise kept.
+    let root = run.join("owned");
+    let layout = setup(&root, "owned");
+    let bridge = older_bridge(&root, &layout);
+    let bundle = fixture_bundle(&root);
+    let mut running = Command::new(&bridge)
+        .arg("30")
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let result = command(
+        &root,
+        &layout,
+        "owned",
+        &bundle.join("linux/install.sh"),
+        true,
+    )
+    .output()
+    .unwrap();
+    running.kill().unwrap();
+    running.wait().unwrap();
+    logs(&root, &result);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        digest(&fs::read(&bridge).unwrap()),
+        digest(&fs::read(bundle.join("bin/mluva-web")).unwrap())
+    );
+    let directory = bridge.parent().unwrap();
+    assert_eq!(
+        fs::metadata(&bridge).unwrap().permissions().mode() & 0o7777,
+        0o755
+    );
+    assert_eq!(
+        fs::metadata(directory).unwrap().permissions().mode() & 0o7777,
+        0o700
+    );
+    let mut names: Vec<_> = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["config.json", "mluva-web"]);
+    assert_eq!(
+        fs::read(directory.join("config.json")).unwrap(),
+        b"private tunnel settings\n"
+    );
+    assert!(
+        String::from_utf8(result.stdout).unwrap().contains(&format!(
+            "Updated the phone bridge at {} to Mluva {}. Restart the running bridge to use it.\n",
+            bridge.display(),
+            env!("CARGO_PKG_VERSION")
+        )),
+        "the upgrade must announce the bridge replacement"
+    );
+
+    // A failure after publication restores the previous bridge with everything
+    // else, and a foreign file at the bridge path stops the install untouched.
+    for name in ["bridge-database-failure", "bridge-foreign"] {
+        let root = run.join(name);
+        let layout = setup(&root, name);
+        let bridge = older_bridge(&root, &layout);
+        if name == "bridge-foreign" {
+            fs::write(&bridge, "unrelated program\n").unwrap();
+        }
+        let bundle = fixture_bundle(&root);
+        let before = snapshot(&root, &layout, false);
+        let result = command(&root, &layout, name, &bundle.join("linux/install.sh"), true)
+            .output()
+            .unwrap();
+        logs(&root, &result);
+        let error = String::from_utf8_lossy(&result.stderr);
+        if name == "bridge-foreign" {
+            assert_eq!(result.status.code(), Some(1), "{error}");
+            assert!(
+                error.contains(&format!(
+                    "Refusing to replace an unrecognized phone bridge: {}",
+                    bridge.display()
+                )),
+                "{error}"
+            );
+        } else {
+            assert_eq!(result.status.code(), Some(25), "{error}");
+        }
+        assert_eq!(snapshot(&root, &layout, false), before, "{name}");
+        eprintln!("Preserved the previous phone bridge for {name}");
     }
 }

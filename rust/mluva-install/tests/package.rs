@@ -24,6 +24,7 @@ const PRODUCTION: &[&str] = &[
     "mluva-install-widget",
     "mluva-uninstall",
     "mluva-install",
+    "mluva-web",
 ];
 
 fn copy_tree(source: &Path, target: &Path) {

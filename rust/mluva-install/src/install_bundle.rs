@@ -172,6 +172,7 @@ fn validate_bundle(root: &Path, extracted: bool) -> Result<()> {
         "mluva-install-widget",
         "mluva-uninstall",
         "mluva-install",
+        "mluva-web",
     ] {
         let path = root.join("bin").join(name);
         if !regular(&path) {
