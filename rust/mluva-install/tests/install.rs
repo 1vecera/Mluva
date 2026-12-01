@@ -260,10 +260,14 @@ fn command(root: &Path, layout: &Value, name: &str, program: &Path, native: bool
             "/run/dbus",
         ]);
     if native {
+        // bwrap cannot mount over a symlink; distributions link python3 to a
+        // versioned interpreter, and calls through the link reach the trap.
+        let interpreter = fs::canonicalize("/usr/bin/python3")
+            .unwrap_or_else(|_| PathBuf::from("/usr/bin/python3"));
         command
             .arg("--ro-bind")
             .arg(root.join("fake-bin/python-trap"))
-            .arg("/usr/bin/python3");
+            .arg(interpreter);
     }
     command
         .arg("--")
