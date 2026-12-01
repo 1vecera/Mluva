@@ -2,6 +2,7 @@
 
 pub mod auth;
 mod phone;
+pub mod release;
 
 use axum::{
     Json, Router,
