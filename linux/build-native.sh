@@ -56,7 +56,7 @@ fi
 cargo build --locked --release --workspace --target-dir "$target_dir" \
     --bin mluva --bin mluva-shell --bin mluva-asr-worker \
     --bin mluva-audio-cleanup --bin mluva-install-widget \
-    --bin mluva-uninstall --bin mluva-install --bin mluva-package
+    --bin mluva-uninstall --bin mluva-install --bin mluva-package --bin mluva-web
 # Cargo selects the executable directory, including a configured build target.
 # The builder uses its own siblings, never stale files in a guessed cache path.
 cargo run --locked --release -p mluva-install --bin mluva-package \
