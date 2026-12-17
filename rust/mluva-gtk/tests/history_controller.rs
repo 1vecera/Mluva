@@ -217,6 +217,8 @@ fn released_history_recovery_and_owned_shutdown() {
         };
         let config = AppConfig {
             language_code: "ces".into(),
+            // The released observations come from the release that retried with Scribe v2.
+            transcription_model: "scribe_v2".into(),
             transcription_provider: "elevenlabs".into(),
             history_retention_days: 0.into(),
             spoken_commands_enabled: true,

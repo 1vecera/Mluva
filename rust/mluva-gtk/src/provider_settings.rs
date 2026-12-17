@@ -160,7 +160,7 @@ impl ProviderSection {
             widget.add(&mode_section);
             let fixed_model_row = adw::ActionRow::builder()
                 .title("Model")
-                .subtitle("Scribe v2 · live recognition")
+                .subtitle("Scribe v3 · live recognition")
                 .build();
             widget.add(&fixed_model_row);
             let model_row = adw::ComboRow::builder()
@@ -539,7 +539,8 @@ impl ProviderSection {
         self.preview.set_visible(provider.id == "litellm");
         self.refresh_button.set_visible(provider.id == "litellm");
         self.fixed_model_row.set_visible(false);
-        self.model_row.set_visible(provider.id == "litellm");
+        self.model_row
+            .set_visible(matches!(provider.id, "litellm" | "elevenlabs"));
         self.connection.set_visible(provider.id == "litellm");
         self.connection.set_subtitle(connection_hint(
             provider.id,
@@ -550,13 +551,23 @@ impl ProviderSection {
         self.status.set_label("");
         self.status.set_visible(false);
         if provider.id == "elevenlabs" {
-            self.models.replace(vec![Model {
-                id: "scribe_v2".into(),
-                identifier: "scribe_v2".into(),
-                name: "Scribe v2".into(),
-                is_default: true,
-                hidden: false,
-            }]);
+            // Scribe v3 streams through Scribe v3 Live and v2 through Scribe v2 Realtime.
+            self.models.replace(vec![
+                Model {
+                    id: "scribe_v3".into(),
+                    identifier: "scribe_v3".into(),
+                    name: "Scribe v3 · most accurate".into(),
+                    is_default: true,
+                    hidden: false,
+                },
+                Model {
+                    id: "scribe_v2".into(),
+                    identifier: "scribe_v2".into(),
+                    name: "Scribe v2 · previous model".into(),
+                    is_default: false,
+                    hidden: false,
+                },
+            ]);
         }
         self.show_models();
         if provider.id != "litellm" {
@@ -631,7 +642,7 @@ impl ProviderSection {
             .set_model(Some(&gtk::StringList::new(&labels)));
         self.model_row.set_selected(index as u32);
         self.model_row
-            .set_sensitive(self.provider().cloud().is_none());
+            .set_sensitive(self.provider().cloud().is_none() || self.provider().id == "elevenlabs");
         self.model_entry.set_text(selected.as_deref().unwrap_or(""));
         self.model_entry.set_visible(manual);
         self.updating.set(false);

@@ -55,7 +55,7 @@ async fn released_meeting_diarization_archive_and_explicit_retry_match() {
             fs::write(audio, "keep existing audio").unwrap();
         }
         let mut peer = http::Peer::new(row["responses"].as_array().unwrap());
-        let mut config = serde_json::to_value(AppConfig::default()).unwrap();
+        let mut config = serde_json::to_value(released_config()).unwrap();
         for (key, value) in row["settings"].as_object().unwrap() {
             config[key] = value.clone();
         }
@@ -173,7 +173,7 @@ async fn dropping_inflight_incognito_meeting_erases_owned_audio_without_index_wr
         None,
     )));
     let workflow = Arc::new(MeetingWorkflow {
-        config: AppConfig::default(),
+        config: released_config(),
         store: store.clone(),
         client: Arc::new(
             ElevenLabsClient::new(
@@ -319,7 +319,7 @@ async fn joined_meeting_recording_recognition_and_archive_match_released_transac
         let owner = session(
             AppConfig {
                 language_code: "ces".into(),
-                ..AppConfig::default()
+                ..released_config()
             },
             store.clone(),
             &executable,
@@ -374,6 +374,14 @@ async fn joined_meeting_recording_recognition_and_archive_match_released_transac
     }
 }
 
+/// The recorded requests come from the release that sent every Meeting to Scribe v2.
+fn released_config() -> AppConfig {
+    AppConfig {
+        transcription_model: "scribe_v2".into(),
+        ..AppConfig::default()
+    }
+}
+
 #[tokio::test]
 async fn meeting_shutdown_waits_for_finalization_or_provider_and_prevents_late_publication() {
     use mluva_workflows::meeting_session::{MeetingPhase, MeetingSessionError};
@@ -403,7 +411,7 @@ async fn meeting_shutdown_waits_for_finalization_or_provider_and_prevents_late_p
                 None,
             )));
             let owner = session(
-                AppConfig::default(),
+                released_config(),
                 store.clone(),
                 &executable,
                 &peer.address,

@@ -265,7 +265,7 @@ impl MeetingSession {
         self.timings.lock().unwrap().recognition_seconds = Some(recognition_seconds);
         self.record(
             DiagnosticStage::Recognition,
-            DiagnosticProvider::ElevenlabsScribeV2,
+            DiagnosticProvider::scribe(&self.workflow.config.transcription_model),
             outcome.is_ok(),
             recognition_seconds,
         );

@@ -3,9 +3,9 @@ use crate::{Result, compatible::CompatibleClient, credentials::CloudProvider, mo
 use mluva_core::text;
 use std::time::Duration;
 
-/// What one audio hour costs on a cloud provider, per mode, before taxes. Checked 30 October 2026
-/// against elevenlabs.io/pricing/api, microsoft.ai/models/mai-transcribe-2 and
-/// docs.x.ai/developers/pricing; vendors change prices.
+/// What one audio hour costs on a cloud provider, per mode, before taxes. ElevenLabs checked
+/// 17 December 2026 against elevenlabs.io/pricing/api; the others 30 October 2026 against
+/// microsoft.ai/models/mai-transcribe-2 and docs.x.ai/developers/pricing; vendors change prices.
 pub struct Pricing {
     pub realtime_per_hour: f64,
     pub batch_per_hour: f64,
@@ -47,7 +47,7 @@ pub const SPEECH_PROVIDERS: [Provider; 6] = [
         label: "Microsoft MAI",
         model_field: "transcription_model",
         default_label: None,
-        description: "Suggested · Microsoft MAI-Transcribe-2 through Azure Speech. Halves the live Czech error of Scribe v2 in our benchmark, with fast live text. Needs an Azure Speech key and its region. A Microsoft preview without an SLA; the free tier allows one live stream at a time.",
+        description: "Suggested · Microsoft MAI-Transcribe-2 through Azure Speech. The lowest live Czech error on read speech in our benchmark (4.2% against 7.4% for Scribe v3 Live), with fast live text. Needs an Azure Speech key and its region. A Microsoft preview without an SLA; the free tier allows one live stream at a time.",
         suggested: true,
         pricing: Some(Pricing {
             realtime_per_hour: 0.54,
@@ -61,11 +61,11 @@ pub const SPEECH_PROVIDERS: [Provider; 6] = [
         label: "ElevenLabs",
         model_field: "transcription_model",
         default_label: None,
-        description: "Scribe v2 with live recognition and an explicit batch fallback. Best on technical Czech in our benchmark. Pricing may change. I’m not affiliated with ElevenLabs in any way—just a happy user.",
+        description: "Scribe v3 with live recognition (Scribe v3 Live) and an explicit batch fallback; Scribe v2 stays selectable. Best on technical Czech in our benchmark. Pricing may change. I’m not affiliated with ElevenLabs in any way—just a happy user.",
         suggested: false,
         pricing: Some(Pricing {
-            realtime_per_hour: 0.39,
-            batch_per_hour: 0.22,
+            realtime_per_hour: 0.22,
+            batch_per_hour: 0.20,
             batch_note: None,
             realtime_note: None,
         }),
@@ -134,24 +134,33 @@ pub const BENCHMARK_HEADER: [&str; 7] = [
     "After stop",
     "$ / audio h",
 ];
-pub const BENCHMARK_ROWS: [[&str; 7]; 8] = [
+pub const BENCHMARK_ROWS: [[&str; 7]; 10] = [
     [
-        "Scribe v2 realtime",
-        "10.8",
-        "4.1",
-        "14.8",
-        "2.2 s",
-        "0.22 s",
-        "0.39",
+        "Scribe v3 Live",
+        "7.4",
+        "3.9",
+        "11.1",
+        "0.5–1.4 s",
+        "0.16 s",
+        "0.22",
     ],
     [
         "MAI realtime",
-        "5.3",
-        "4.4",
-        "22.2",
-        "0.4–1.3 s",
-        "0.16 s",
+        "4.2",
+        "4.2",
+        "21.6",
+        "0.5–1.4 s",
+        "0.2 s",
         "0.54",
+    ],
+    [
+        "Scribe v2 realtime",
+        "11.4",
+        "4.1",
+        "14.8",
+        "2.1 s",
+        "0.16 s",
+        "0.22",
     ],
     [
         "Grok realtime",
@@ -163,15 +172,24 @@ pub const BENCHMARK_ROWS: [[&str; 7]; 8] = [
         "0.20",
     ],
     [
-        "Scribe v2 batch",
-        "4.0",
-        "5.0",
+        "Scribe v3 batch",
+        "3.6",
+        "2.8",
         "11.1",
         "–",
-        "1–4 s",
-        "0.22",
+        "0.6–0.9 s",
+        "0.20",
     ],
-    ["MAI batch", "4.2", "3.4", "22.2", "–", "0.6 s", "0.10"],
+    ["MAI batch", "4.2", "3.4", "22.2", "–", "0.4–0.6 s", "0.10"],
+    [
+        "Scribe v2 batch",
+        "4.0",
+        "5.2",
+        "11.1",
+        "–",
+        "0.6–1.1 s",
+        "0.20",
+    ],
     ["Grok batch", "9.9", "4.6", "23.5", "–", "0.7–2.5 s", "0.10"],
     [
         "Mistral realtime",
@@ -194,12 +212,12 @@ pub const BENCHMARK_ROWS: [[&str; 7]; 8] = [
 ];
 /// One line per provider on why it is offered.
 pub const WHY_LINES: [&str; 4] = [
-    "Microsoft MAI-Transcribe-2 halves Scribe v2’s live Czech error (5.3% against 10.8%), finishes fastest after Stop (0.16 s) and ties for the lowest batch price. It is weaker on Czech technical terms (22.2%).",
-    "ElevenLabs Scribe v2 is best on Czech technical terms (14.8% live, 11.1% batch) and an established service. Its live words arrive later (2.2 s).",
+    "Microsoft MAI-Transcribe-2 has the lowest live Czech error on read speech (4.2% against 7.4% for Scribe v3 Live) and ties for the lowest batch price. It is weaker on Czech technical terms (21.6%).",
+    "ElevenLabs Scribe v3 is best on Czech technical terms (11.1% live and batch), and its batch route is among the most accurate in both languages (3.6% Czech, 2.8% English). Its live words arrive in about 1.1 s, twice as fast as Scribe v2.",
     "xAI Grok Voice Transcribe 2.0 has the lowest realtime price ($0.20 per audio hour) and English on a par with the others, with weaker Czech (12.2% live).",
-    "Mistral Voxtral Small is the most accurate batch route in English (2.3% against Scribe’s 5.0%), on a par in Czech and EU-hosted. Its realtime finishes more slowly after Stop (0.66–0.92 s) and is weaker in Czech than MAI, so batch is the recommended mode.",
+    "Mistral Voxtral Small is on a par with Scribe v3 batch in English (2.3% against 2.8%) and Czech (3.8% against 3.6%) and is EU-hosted. Its realtime finishes more slowly after Stop (0.66–0.92 s) and is weaker in Czech than MAI, so batch is the recommended mode.",
 ];
-pub const WHY_NOTE: &str = "English is a tie for the realtime routes; Voxtral Small batch beats Scribe batch (95% interval of the difference −5.0 to −0.2 points). Not offered: Alibaba Fun-ASR, because its international sign-up is complex. Prices checked 30 October 2026. Microsoft’s MAI models are a preview without an SLA.";
+pub const WHY_NOTE: &str = "English is a tie for the realtime routes. Scribe v3 Live cuts Scribe v2 Realtime’s Czech error by 3.8 points (95% interval −7.4 to −0.7); against MAI its Czech error is 0.9 to 1.4 points higher over all Czech clips, a difference these clips cannot separate (intervals span zero). Scribe and MAI were measured on 17 December 2026, the other routes in November 2026. Not offered: Alibaba Fun-ASR, because its international sign-up is complex. ElevenLabs prices checked 17 December 2026, the others 30 October 2026. Microsoft’s MAI models are a preview without an SLA.";
 
 pub fn connection_hint(provider: &str, key_env: &str) -> &'static str {
     match provider {

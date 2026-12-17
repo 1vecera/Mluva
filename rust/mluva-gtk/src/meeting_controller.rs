@@ -426,7 +426,10 @@ impl MeetingController {
         }
         self.clear_clock();
         self.page.set_capture_state(false, true);
-        self.status("Finalizing microphone and system audio, then transcribing with Scribe v2…");
+        self.status(&format!(
+            "Finalizing microphone and system audio, then transcribing with {}…",
+            mluva_core::config::scribe_display_name(&self.services.config().transcription_model)
+        ));
         self.preferences.set_activity(self.activity());
         let owner = session.clone();
         let task = self
@@ -539,7 +542,7 @@ impl MeetingController {
             .borrow()
             .as_ref()
             .unwrap()
-            .retry(config, record.identifier.clone())
+            .retry(config.clone(), record.identifier.clone())
         {
             Ok(retry) => retry,
             Err(error) => {
@@ -550,7 +553,10 @@ impl MeetingController {
         self.retry.replace(Some(retry.clone()));
         self.page.record_button.set_sensitive(false);
         self.block_capture(true);
-        self.status("Retrying retained Meeting audio with ElevenLabs Scribe v2…");
+        self.status(&format!(
+            "Retrying retained Meeting audio with ElevenLabs {}…",
+            mluva_core::config::scribe_display_name(&config.transcription_model)
+        ));
         let worker = retry.clone();
         let started = Instant::now();
         let task = self
@@ -567,7 +573,7 @@ impl MeetingController {
                     &retry.identifier,
                     "meeting",
                     DiagnosticStage::Recognition,
-                    DiagnosticProvider::ElevenlabsScribeV2,
+                    DiagnosticProvider::scribe(&controller.services.config().transcription_model),
                     if matches!(result, Ok(Some(Ok(_)))) {
                         DiagnosticOutcome::Completed
                     } else {

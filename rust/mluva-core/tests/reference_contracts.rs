@@ -23,6 +23,9 @@ fn defaults_and_persisted_migrations_match_release_with_authorized_model_retirem
     let mut defaults: Value =
         serde_json::from_str(include_str!("fixtures/config-defaults.json")).unwrap();
     strip_retired(&mut defaults);
+    // Daniel moved the ElevenLabs default to Scribe v3 on 17 December 2026; the stored `scribe_v2`
+    // of every earlier release stays valid and selects the previous model.
+    defaults["transcription_model"] = Value::String("scribe_v3".into());
     let mut native_defaults = serde_json::to_value(AppConfig::default()).unwrap();
     strip_native_additions(&mut native_defaults);
     assert_eq!(native_defaults, defaults);
@@ -62,6 +65,9 @@ fn defaults_and_persisted_migrations_match_release_with_authorized_model_retirem
             ) {
                 expected["local_model"] = Value::String("qwen3-1.7b".into());
                 expected["welcome_completed"] = Value::Bool(false);
+            }
+            if persisted["transcription_model"].as_str() == Some("scribe_v2") {
+                expected["transcription_model"] = Value::String("scribe_v2".into());
             }
             strip_retired(&mut expected);
             let mut actual = serde_json::to_value(config).unwrap();

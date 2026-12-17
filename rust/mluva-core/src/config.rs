@@ -16,6 +16,17 @@ pub const ELEVENLABS_KEY_VARIABLES: [&str; 3] = [
     "DAS_ITEM_ELEVEN_LABS_API_KEY__CREDENTIAL",
     "ELEVEN_LABS_STT_TOKEN",
 ];
+/// Every value `transcription_model` accepts for ElevenLabs: Scribe v3 first, the default, and
+/// Scribe v2 for as long as ElevenLabs serves it. The realtime model is derived from the choice.
+pub const ELEVENLABS_MODELS: [&str; 2] = ["scribe_v3", "scribe_v2"];
+/// The name people read for a `transcription_model` value.
+pub fn scribe_display_name(model: &str) -> &'static str {
+    if model == "scribe_v2" {
+        "Scribe v2"
+    } else {
+        "Scribe v3"
+    }
+}
 pub const LOCAL_MODELS: [&str; 3] = ["whisper-tiny", "parakeet-v3", "qwen3-1.7b"];
 /// Every value `transcription_provider` accepts.
 pub const TRANSCRIPTION_PROVIDERS: [&str; 6] = [
@@ -98,7 +109,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             language_code: "eng".into(),
-            transcription_model: "scribe_v2".into(),
+            transcription_model: ELEVENLABS_MODELS[0].into(),
             transcription_provider: "elevenlabs".into(),
             transcription_base_url: "http://localhost:4000/v1".into(),
             transcription_api_key_env: "LITELLM_API_KEY".into(),
@@ -155,9 +166,9 @@ impl AppConfig {
                 "language_code must be 'auto' or a lowercase ISO-639-1/3 code",
             ));
         }
-        if self.transcription_model != "scribe_v2" {
+        if !ELEVENLABS_MODELS.contains(&self.transcription_model.as_str()) {
             return Err(ConfigError::Invalid(
-                "transcription_model must be 'scribe_v2'",
+                "transcription_model must be 'scribe_v3' or 'scribe_v2'",
             ));
         }
         if let Some(identifier) = &self.transcription_remote_model {
@@ -384,6 +395,11 @@ impl AppConfig {
         }
         if self.microsoft_region == defaults.microsoft_region {
             fields.remove("microsoft_region");
+        }
+        // The previous release accepts only `scribe_v2` here and falls back to it when the key is
+        // missing, so a file stays readable by it until Scribe v3 is chosen over a stored v2.
+        if self.transcription_model == defaults.transcription_model {
+            fields.remove("transcription_model");
         }
         let mut bytes = serde_json::to_vec_pretty(&document).map_err(|_| ConfigError::Fields)?;
         bytes.push(b'\n');

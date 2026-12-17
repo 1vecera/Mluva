@@ -32,7 +32,7 @@ export class CloudSpeech {
       this.endpoint ?? "wss://api.elevenlabs.io/v1/speech-to-text/realtime",
     );
     url.search = new URLSearchParams({
-      model_id: "scribe_v2_realtime",
+      model_id: "scribe_v3_live",
       token,
       audio_format: "pcm_16000",
       commit_strategy: "manual",

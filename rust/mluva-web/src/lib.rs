@@ -441,7 +441,11 @@ async fn process(
     drop(converted_audio);
     let recognition = state
         .speech
-        .transcribe(wav.path(), &state.config.language_code, "scribe_v2")
+        .transcribe(
+            wav.path(),
+            &state.config.language_code,
+            &state.config.transcription_model,
+        )
         .await;
     let (text, language, transcription_id, failed) = match recognition {
         Ok(result) if !result.text.is_empty() => (
@@ -480,7 +484,14 @@ async fn process(
             language_code: language,
             transcription_id,
             application_identifier: Some(format!("{PREFIX}{identifier}")),
-            recognition_route: Some("scribe-v2-batch".into()),
+            recognition_route: Some(
+                if state.config.transcription_model == "scribe_v2" {
+                    "scribe-v2-batch"
+                } else {
+                    "scribe-v3-batch"
+                }
+                .into(),
+            ),
             retained_audio_path: retained.clone(),
             audio_retention_policy: Some(
                 match state.config.audio_retention_policy {

@@ -99,7 +99,7 @@ async function pair(index) {
   const appReady = speech.start().then(() => timestamp() - appStart);
   const url = new URL("wss://api.elevenlabs.io/v1/speech-to-text/realtime");
   url.search = new URLSearchParams({
-    model_id: "scribe_v2_realtime",
+    model_id: "scribe_v3_live",
     token: a.value,
     audio_format: "pcm_16000",
     commit_strategy: "manual",

@@ -16,7 +16,10 @@ use crate::private_files::{atomic_write_private, resolve_path};
 use crate::screenshots::ScreenshotStore;
 use crate::text::trim;
 
-pub const RECOGNITION_ROUTES: [&str; 18] = [
+pub const RECOGNITION_ROUTES: [&str; 21] = [
+    "scribe-v3-realtime",
+    "scribe-v3-batch",
+    "scribe-v3-batch-retry",
     "scribe-v2-realtime",
     "scribe-v2-batch",
     "scribe-v2-batch-retry",
@@ -37,7 +40,8 @@ pub const RECOGNITION_ROUTES: [&str; 18] = [
     "voxtype-local-retry",
 ];
 /// Batch routes a realtime fallback can land on, one per cloud provider.
-pub const FALLBACK_BATCH_ROUTES: [&str; 4] = [
+pub const FALLBACK_BATCH_ROUTES: [&str; 5] = [
+    "scribe-v3-batch",
     "scribe-v2-batch",
     "mai-batch",
     "grok-batch",

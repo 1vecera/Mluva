@@ -91,7 +91,7 @@ async fn real_websocket_commits_results_and_callbacks_match_released_sessions() 
         let (path, headers) = handshake.await.unwrap();
         assert_eq!(
             path,
-            "/realtime?model_id=scribe_v2_realtime&audio_format=pcm_16000&commit_strategy=manual&include_language_detection=true"
+            "/realtime?model_id=scribe_v3_live&audio_format=pcm_16000&commit_strategy=manual&include_language_detection=true"
         );
         assert_eq!(headers["xi-api-key"], "synthetic-wire-credential");
         assert_eq!(headers["user-agent"], USER_AGENT);
@@ -389,6 +389,39 @@ async fn saturated_queue_never_blocks_capture_and_odd_samples_are_rejected() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn the_realtime_model_follows_the_configured_batch_model() {
+    for (batch, live) in [
+        ("scribe_v3", "scribe_v3_live"),
+        ("scribe_v2", "scribe_v2_realtime"),
+    ] {
+        let (url, handshake, server) = support::websocket(|mut socket| async move {
+            socket.send(started()).await.unwrap();
+            while let Some(Ok(message)) = socket.next().await {
+                if message.is_close() {
+                    break;
+                }
+            }
+        })
+        .await;
+        let session = client(&url)
+            .with_batch_model(batch)
+            .start("eng", None, None)
+            .await
+            .unwrap();
+        let (path, _) = handshake.await.unwrap();
+        assert!(
+            path.starts_with(&format!("/realtime?model_id={live}&")),
+            "{batch}: {path}"
+        );
+        drop(session);
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }
 
 #[tokio::test]

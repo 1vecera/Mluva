@@ -119,7 +119,7 @@ impl MeetingPage {
         summaries.append(&privacy.widget);
         body.append(&summaries);
         let boundary = gtk::Expander::new(Some("Capture boundary and cloud processing"));
-        let detail = gtk::Label::builder().label("System output is desktop-wide sink audio, not per-window capture. After Stop, audio is uploaded to ElevenLabs Scribe v2 for transcription and speaker diarization. Meeting never pastes text.").xalign(0.0).wrap(true).margin_top(8).build();
+        let detail = gtk::Label::builder().label("System output is desktop-wide sink audio, not per-window capture. After Stop, audio is uploaded to ElevenLabs Scribe for transcription and speaker diarization. Meeting never pastes text.").xalign(0.0).wrap(true).margin_top(8).build();
         boundary.set_child(Some(&detail));
         body.append(&boundary);
         content.append(&card);

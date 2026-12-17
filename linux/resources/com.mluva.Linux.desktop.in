@@ -2,7 +2,7 @@
 Type=Application
 Name=Mluva
 GenericName=Voice Dictation
-Comment=Dictate with ElevenLabs Scribe v2 and Codex
+Comment=Dictate with ElevenLabs Scribe and Codex
 Exec=@EXECUTABLE@ %u
 MimeType=x-scheme-handler/mluva;
 Icon=com.mluva.Linux
