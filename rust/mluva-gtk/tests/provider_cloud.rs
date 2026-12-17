@@ -148,6 +148,7 @@ fn cloud_providers_show_their_keys_region_prices_and_the_benchmark() {
             .iter()
             .any(|label| label.starts_with("Scribe v2"))
     );
+    ui::paint(&window, "provider-elevenlabs-model");
     choose(&section, "Scribe v2");
     assert_eq!(section.values()["transcription_model"], "scribe_v2");
     assert!(accepted(&AppConfig::default(), &section.values()));
