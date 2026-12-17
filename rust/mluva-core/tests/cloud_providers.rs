@@ -24,6 +24,52 @@ fn defaults_leave_existing_behavior_unchanged() {
 }
 
 #[test]
+fn scribe_v3_is_the_default_and_v2_stays_selectable() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.json");
+    let with_model = |model: &str| AppConfig {
+        transcription_model: model.into(),
+        ..AppConfig::default()
+    };
+    assert_eq!(AppConfig::default().transcription_model, "scribe_v3");
+    for model in ["scribe_v3", "scribe_v2"] {
+        with_model(model).validate().unwrap();
+    }
+    for model in ["scribe_v1", "scribe_v3_live", "scribe_v2_realtime", ""] {
+        assert!(with_model(model).validate().is_err(), "{model}");
+    }
+    let stored = |model: &str| {
+        with_model(model).save(&path).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        saved.get("transcription_model").cloned()
+    };
+    // The default stays out of the file, so the previous release (which accepts only scribe_v2
+    // and falls back to it) still reads it; a stored v2 is written and survives a reload.
+    assert_eq!(stored("scribe_v3"), None);
+    assert_eq!(
+        AppConfig::load(&path).unwrap().transcription_model,
+        "scribe_v3"
+    );
+    assert_eq!(stored("scribe_v2"), Some(json!("scribe_v2")));
+    assert_eq!(
+        AppConfig::load(&path).unwrap().transcription_model,
+        "scribe_v2"
+    );
+    // Every earlier release wrote scribe_v2 explicitly: those files keep selecting it.
+    std::fs::write(&path, br#"{"transcription_model": "scribe_v2"}"#).unwrap();
+    assert_eq!(
+        AppConfig::load(&path).unwrap().transcription_model,
+        "scribe_v2"
+    );
+    std::fs::write(&path, br#"{"language_code": "ces"}"#).unwrap();
+    assert_eq!(
+        AppConfig::load(&path).unwrap().transcription_model,
+        "scribe_v3"
+    );
+}
+
+#[test]
 fn every_route_and_both_modes_validate() {
     for provider in [
         "elevenlabs",
@@ -192,10 +238,14 @@ fn history_accepts_the_new_routes_and_ties_a_fallback_reason_to_a_batch_route() 
         "mistral-realtime",
         "mistral-batch",
         "mistral-batch-retry",
+        "scribe-v3-realtime",
+        "scribe-v3-batch",
+        "scribe-v3-batch-retry",
     ] {
         history.add(input(route, None)).unwrap();
     }
     for route in [
+        "scribe-v3-batch",
         "scribe-v2-batch",
         "mai-batch",
         "grok-batch",

@@ -117,7 +117,8 @@ fn realtime_protocol_and_sanitized_errors_match_released_observations() {
         assert_eq!(
             realtime::realtime_uri(
                 row["endpoint"].as_str().unwrap(),
-                row["language"].as_str().unwrap()
+                row["language"].as_str().unwrap(),
+                "scribe_v2_realtime"
             )
             .unwrap(),
             row["uri"].as_str().unwrap()

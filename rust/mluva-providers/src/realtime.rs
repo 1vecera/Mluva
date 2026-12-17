@@ -19,7 +19,18 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tokio_util::sync::CancellationToken;
 
 pub const SCRIBE_REALTIME_ENDPOINT: &str = "wss://api.elevenlabs.io/v1/speech-to-text/realtime";
-pub const SCRIBE_REALTIME_MODEL: &str = "scribe_v2_realtime";
+pub const SCRIBE_V3_LIVE_MODEL: &str = "scribe_v3_live";
+pub const SCRIBE_V2_REALTIME_MODEL: &str = "scribe_v2_realtime";
+
+/// The realtime model that pairs with a batch model: `scribe_v2` streams through
+/// `scribe_v2_realtime`; every other value, including the default `scribe_v3`, uses `scribe_v3_live`.
+pub fn scribe_realtime_model(batch_model: &str) -> &'static str {
+    if batch_model == "scribe_v2" {
+        SCRIBE_V2_REALTIME_MODEL
+    } else {
+        SCRIBE_V3_LIVE_MODEL
+    }
+}
 pub const MAX_EVENT_BYTES: usize = 1_048_576;
 pub const MANUAL_COMMIT_INTERVAL_BYTES: usize = 25 * SAMPLE_RATE as usize * SAMPLE_WIDTH_BYTES;
 const INVALID_EVENT: &str = "ElevenLabs returned an invalid realtime transcription event.";
@@ -74,6 +85,7 @@ pub struct ElevenLabsRealtimeClient {
     api_key: Secret,
     endpoint: String,
     options: RealtimeOptions,
+    model: &'static str,
 }
 impl ElevenLabsRealtimeClient {
     pub fn new(api_key: Secret, endpoint: &str, options: RealtimeOptions) -> Result<Self> {
@@ -113,7 +125,15 @@ impl ElevenLabsRealtimeClient {
             api_key,
             endpoint: endpoint.into(),
             options,
+            model: SCRIBE_V3_LIVE_MODEL,
         })
+    }
+
+    /// Stream with the realtime model that pairs with the configured batch model; new clients use
+    /// Scribe v3 Live.
+    pub fn with_batch_model(mut self, batch_model: &str) -> Self {
+        self.model = scribe_realtime_model(batch_model);
+        self
     }
 
     pub async fn start(
@@ -125,7 +145,7 @@ impl ElevenLabsRealtimeClient {
         let unreachable = || {
             ProviderError::message("ElevenLabs realtime transcription could not reach the service.")
         };
-        let uri = realtime_uri(&self.endpoint, language)?;
+        let uri = realtime_uri(&self.endpoint, language, self.model)?;
         if url::Url::parse(&uri)
             .ok()
             .is_some_and(|url| url.fragment().is_some_and(|fragment| !fragment.is_empty()))
@@ -789,7 +809,7 @@ fn join_segments<'a>(segments: impl IntoIterator<Item = &'a str>) -> String {
         .join(" ")
 }
 
-pub fn realtime_uri(endpoint: &str, language: &str) -> Result<String> {
+pub fn realtime_uri(endpoint: &str, language: &str, model: &str) -> Result<String> {
     let mut url = url::Url::parse(endpoint).map_err(|_| {
         ProviderError::message("The ElevenLabs realtime endpoint must be a ws:// or wss:// URL.")
     })?;
@@ -804,7 +824,7 @@ pub fn realtime_uri(endpoint: &str, language: &str) -> Result<String> {
         }
     }
     for (key, value) in [
-        ("model_id", SCRIBE_REALTIME_MODEL),
+        ("model_id", model),
         ("audio_format", "pcm_16000"),
         ("commit_strategy", "manual"),
     ] {

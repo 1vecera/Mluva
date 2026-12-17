@@ -276,6 +276,7 @@ public final class DictationController {
             do {
                 let started = try await core.task("realtime.start", [
                     "key": .string(session.key), "language": .string(session.config.language_code),
+                    "model": .string(session.config.transcription_model),
                 ])
                 guard let id = started["session"]?.string else { throw BridgeError("No realtime session.") }
                 let pending = session.lock.withLock { () -> Data in

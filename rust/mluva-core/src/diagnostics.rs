@@ -32,6 +32,7 @@ pub enum DiagnosticStage {
 pub enum DiagnosticProvider {
     Pipewire,
     ElevenlabsScribeV2,
+    ElevenlabsScribeV3,
     MicrosoftMai,
     XaiGrok,
     MistralVoxtral,
@@ -63,10 +64,19 @@ impl DiagnosticStage {
     }
 }
 impl DiagnosticProvider {
+    /// The ElevenLabs entry for the configured `transcription_model`.
+    pub fn scribe(model: &str) -> Self {
+        if model == "scribe_v2" {
+            Self::ElevenlabsScribeV2
+        } else {
+            Self::ElevenlabsScribeV3
+        }
+    }
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pipewire => "pipewire",
             Self::ElevenlabsScribeV2 => "elevenlabs-scribe-v2",
+            Self::ElevenlabsScribeV3 => "elevenlabs-scribe-v3",
             Self::MicrosoftMai => "microsoft-mai",
             Self::XaiGrok => "xai-grok",
             Self::MistralVoxtral => "mistral-voxtral",
@@ -353,7 +363,7 @@ impl DiagnosticsStore {
             "schema": "mluva-diagnostics-v1", "generated_at": generated_at,
             "configuration": {
                 "language_code": if LANGUAGE.is_match(&config.language_code) { &config.language_code } else { "custom" },
-                "transcription_model": if config.transcription_model == "scribe_v2" { "scribe_v2" } else { "custom" },
+                "transcription_model": if crate::config::ELEVENLABS_MODELS.contains(&config.transcription_model.as_str()) { config.transcription_model.as_str() } else { "custom" },
                 "microphone_target_configured": config.microphone_target.is_some(),
                 "system_audio_target_configured": config.system_audio_target.is_some(),
                 "global_recording_key": config.global_recording_key,

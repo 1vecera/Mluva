@@ -101,7 +101,7 @@ private struct SpeechSettings: View {
     var body: some View {
         Form {
             Section {
-                LabeledContent("Provider", value: "ElevenLabs Scribe v2")
+                LabeledContent("Provider", value: "ElevenLabs Scribe v3")
                 SecureField("API key", text: $key, prompt: Text(stored ? "Saved in your Keychain" : "Paste your ElevenLabs key"))
                 HStack {
                     Button("Save key") { saveKey() }.disabled(key.isEmpty)

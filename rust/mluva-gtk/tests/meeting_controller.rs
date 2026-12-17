@@ -228,6 +228,8 @@ fn released_meeting_capture_retry_and_idle_transitions_match() {
         fs::create_dir_all(&paths.config).unwrap();
         AppConfig {
             language_code: "ces".into(),
+            // The released observations come from the release that sent every Meeting to Scribe v2.
+            transcription_model: "scribe_v2".into(),
             incognito_mode: case["incognito"] == true,
             ..AppConfig::default()
         }

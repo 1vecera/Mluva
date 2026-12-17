@@ -69,8 +69,8 @@ fn cloud_providers_show_their_keys_region_prices_and_the_benchmark() {
             "elevenlabs",
             "ElevenLabs API key",
             false,
-            "Realtime · $0.39 / audio hour",
-            "Batch · $0.22 / audio hour",
+            "Realtime · $0.22 / audio hour",
+            "Batch · $0.20 / audio hour",
         ),
         (
             "xai",
@@ -114,10 +114,46 @@ fn cloud_providers_show_their_keys_region_prices_and_the_benchmark() {
         );
         section.mode_row.set_selected(0);
         assert_eq!(section.values()["transcription_mode"], "realtime");
-        // No model picker for the fixed cloud models.
-        assert!(!section.model_row.get_visible());
+        // Only ElevenLabs offers a model choice (Scribe v3 or v2); the other cloud models are fixed.
+        assert_eq!(section.model_row.get_visible(), id == "elevenlabs", "{id}");
         assert!(!section.advanced.get_visible());
     }
+
+    // ElevenLabs defaults to Scribe v3 and keeps Scribe v2 selectable.
+    section.select_provider("elevenlabs");
+    ui::settle(0.05);
+    let model_labels = |section: &ProviderSection| {
+        let list = section
+            .model_row
+            .model()
+            .unwrap()
+            .downcast::<gtk::StringList>()
+            .unwrap();
+        (0..list.n_items())
+            .map(|i| list.string(i).unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let choose = |section: &ProviderSection, name: &str| {
+        let index = model_labels(section)
+            .iter()
+            .position(|label| label.starts_with(name))
+            .unwrap_or_else(|| panic!("{name} is offered"));
+        section.model_row.set_selected(index as u32);
+    };
+    assert!(section.model_row.is_sensitive());
+    assert_eq!(section.values()["transcription_model"], "scribe_v3");
+    assert!(model_labels(&section)[0].starts_with("Scribe v3"));
+    assert!(
+        model_labels(&section)
+            .iter()
+            .any(|label| label.starts_with("Scribe v2"))
+    );
+    ui::paint(&window, "provider-elevenlabs-model");
+    choose(&section, "Scribe v2");
+    assert_eq!(section.values()["transcription_model"], "scribe_v2");
+    assert!(accepted(&AppConfig::default(), &section.values()));
+    choose(&section, "Scribe v3");
+    assert_eq!(section.values()["transcription_model"], "scribe_v3");
 
     // The Azure region is typed as Azure shows it and stored as its name.
     section.select_provider("microsoft");
@@ -157,8 +193,9 @@ fn cloud_providers_show_their_keys_region_prices_and_the_benchmark() {
     ui::settle(0.2);
     let explanation = texts(&section.why).join("\n");
     for needle in [
-        "5.3% against 10.8%",
-        "Mistral Voxtral Small is the most accurate batch route",
+        "4.2% against 7.4% for Scribe v3 Live",
+        "Scribe v3 batch",
+        "Mistral Voxtral Small is on a par with Scribe v3 batch",
         "Alibaba Fun-ASR",
         "MAI realtime",
         "Czech technical",

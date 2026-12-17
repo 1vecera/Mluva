@@ -496,6 +496,9 @@ impl HistoryPage {
             details.add_row(&action_row("Captured application scope", application));
         }
         let route = match entry.recognition_route.as_deref() {
+            Some("scribe-v3-realtime") => "Scribe v3 Live",
+            Some("scribe-v3-batch") => "Scribe v3 batch",
+            Some("scribe-v3-batch-retry") => "Scribe v3 batch retry",
             Some("scribe-v2-realtime") => "Scribe v2 Realtime",
             Some("scribe-v2-batch") => "Scribe v2 batch",
             Some("scribe-v2-batch-retry") => "Scribe v2 batch retry",

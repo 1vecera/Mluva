@@ -81,7 +81,7 @@ impl Default for CaptureOptions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptureReady {
     pub fallback_reason: Option<String>,
-    /// The model a fallback names, such as "Scribe v2".
+    /// The model a fallback names, such as "Scribe v3".
     pub fallback_model: &'static str,
 }
 impl CaptureReady {

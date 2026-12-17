@@ -186,7 +186,7 @@ impl DictationWorkflow {
             "microsoft" => DiagnosticProvider::MicrosoftMai,
             "xai" => DiagnosticProvider::XaiGrok,
             "mistral" => DiagnosticProvider::MistralVoxtral,
-            _ => DiagnosticProvider::ElevenlabsScribeV2,
+            _ => DiagnosticProvider::scribe(&self.config.transcription_model),
         }
     }
 
@@ -197,15 +197,22 @@ impl DictationWorkflow {
             provider @ (DiagnosticProvider::MicrosoftMai
             | DiagnosticProvider::XaiGrok
             | DiagnosticProvider::MistralVoxtral) => provider,
-            _ => DiagnosticProvider::ElevenlabsScribeV2,
+            _ => DiagnosticProvider::scribe(&self.config.transcription_model),
         }
     }
 
-    /// The model a batch fallback names, such as "Scribe v2".
+    /// The model a batch fallback names, such as "Scribe v3".
     pub fn fallback_model_name(&self) -> &'static str {
-        cloud_routes(&self.config.transcription_provider)
-            .unwrap_or(&ELEVENLABS_ROUTES)
-            .name
+        self.cloud_routes().name
+    }
+
+    /// The route names of the configured cloud provider; ElevenLabs follows the Scribe model.
+    fn cloud_routes(&self) -> &'static CloudRoutes {
+        cloud_routes(
+            &self.config.transcription_provider,
+            &self.config.transcription_model,
+        )
+        .unwrap_or(&ELEVENLABS_V3_ROUTES)
     }
 
     pub fn freeze_transcript_preparation(
@@ -243,8 +250,7 @@ impl DictationWorkflow {
         let mut progress = Progress::default();
         let mut used_fallback = request.recognition_used_batch_fallback;
         let recognition: WorkflowOutcome<(TranscriptionResult, f64)> = async {
-            let routes =
-                cloud_routes(&self.config.transcription_provider).unwrap_or(&ELEVENLABS_ROUTES);
+            let routes = self.cloud_routes();
             let (route, reason) = resolve_recognition_metadata(
                 request.recognized_transcription.is_some(),
                 used_fallback,
@@ -253,7 +259,12 @@ impl DictationWorkflow {
             )?;
             progress.recognition_route = Some(route.into());
             progress.recognition_fallback_reason = reason;
-            if cloud_routes(&self.config.transcription_provider).is_none() {
+            if cloud_routes(
+                &self.config.transcription_provider,
+                &self.config.transcription_model,
+            )
+            .is_none()
+            {
                 progress.recognition_route = Some(
                     if self.config.transcription_provider == "local" {
                         "managed-local"
@@ -658,11 +669,7 @@ impl DictationWorkflow {
         let route = match self.config.transcription_provider.as_str() {
             "local" => "managed-local-retry",
             "litellm" => "litellm-batch-retry",
-            provider => {
-                cloud_routes(provider)
-                    .unwrap_or(&ELEVENLABS_ROUTES)
-                    .batch_retry
-            }
+            _ => self.cloud_routes().batch_retry,
         };
         Ok(self.history.mark_retry_ready(
             identifier,
@@ -731,7 +738,13 @@ struct CloudRoutes {
     /// The model's name in wording: "batch {name}" and "{name} batch".
     name: &'static str,
 }
-const ELEVENLABS_ROUTES: CloudRoutes = CloudRoutes {
+const ELEVENLABS_V3_ROUTES: CloudRoutes = CloudRoutes {
+    realtime: "scribe-v3-realtime",
+    batch: "scribe-v3-batch",
+    batch_retry: "scribe-v3-batch-retry",
+    name: "Scribe v3",
+};
+const ELEVENLABS_V2_ROUTES: CloudRoutes = CloudRoutes {
     realtime: "scribe-v2-realtime",
     batch: "scribe-v2-batch",
     batch_retry: "scribe-v2-batch-retry",
@@ -755,14 +768,16 @@ const XAI_ROUTES: CloudRoutes = CloudRoutes {
     batch_retry: "grok-batch-retry",
     name: "Grok",
 };
-/// None for local and compatible routes, which have no realtime/batch pair.
-fn cloud_routes(provider: &str) -> Option<&'static CloudRoutes> {
+/// None for local and compatible routes, which have no realtime/batch pair. `model` only picks
+/// between the ElevenLabs Scribe versions.
+fn cloud_routes(provider: &str, model: &str) -> Option<&'static CloudRoutes> {
     match provider {
         "local" | "litellm" => None,
         "microsoft" => Some(&MICROSOFT_ROUTES),
         "xai" => Some(&XAI_ROUTES),
         "mistral" => Some(&MISTRAL_ROUTES),
-        _ => Some(&ELEVENLABS_ROUTES),
+        _ if model == "scribe_v2" => Some(&ELEVENLABS_V2_ROUTES),
+        _ => Some(&ELEVENLABS_V3_ROUTES),
     }
 }
 
@@ -831,4 +846,46 @@ fn remove_audio(path: &Path) -> std::io::Result<()> {
 }
 fn invalid(message: impl Into<String>) -> WorkflowError {
     WorkflowError::Invalid(message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cloud_routes;
+
+    #[test]
+    fn elevenlabs_routes_follow_the_scribe_model_and_other_providers_ignore_it() {
+        let named = |model| {
+            let routes = cloud_routes("elevenlabs", model).unwrap();
+            (
+                routes.realtime,
+                routes.batch,
+                routes.batch_retry,
+                routes.name,
+            )
+        };
+        assert_eq!(
+            named("scribe_v3"),
+            (
+                "scribe-v3-realtime",
+                "scribe-v3-batch",
+                "scribe-v3-batch-retry",
+                "Scribe v3"
+            )
+        );
+        assert_eq!(
+            named("scribe_v2"),
+            (
+                "scribe-v2-realtime",
+                "scribe-v2-batch",
+                "scribe-v2-batch-retry",
+                "Scribe v2"
+            )
+        );
+        assert_eq!(
+            cloud_routes("microsoft", "scribe_v2").unwrap().batch,
+            "mai-batch"
+        );
+        assert!(cloud_routes("local", "scribe_v3").is_none());
+        assert!(cloud_routes("litellm", "scribe_v3").is_none());
+    }
 }

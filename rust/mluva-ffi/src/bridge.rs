@@ -524,7 +524,7 @@ impl Bridge {
         let key = Secret::new(param::<String>(params, "key")?);
         let path: PathBuf = param(params, "path")?;
         let language: String = param(params, "language")?;
-        let model: String = optional(params, "model")?.unwrap_or_else(|| "scribe_v2".into());
+        let model: String = optional(params, "model")?.unwrap_or_else(|| "scribe_v3".into());
         self.task(async move {
             let client = ElevenLabsClient::new(key, SCRIBE_ENDPOINT, Duration::from_secs(120))
                 .map_err(text)?;
@@ -540,12 +540,14 @@ impl Bridge {
         let key = Secret::new(param::<String>(params, "key")?);
         let language: String = param(params, "language")?;
         let session_id = uuid::Uuid::new_v4().to_string();
+        let model: String = optional(params, "model")?.unwrap_or_else(|| "scribe_v3".into());
         let client = ElevenLabsRealtimeClient::new(
             key,
             SCRIBE_REALTIME_ENDPOINT,
             RealtimeOptions::default(),
         )
-        .map_err(text)?;
+        .map_err(text)?
+        .with_batch_model(&model);
         let emit = self.emit.clone();
         let preview_session = session_id.clone();
         let preview = Box::new(move |preview: mluva_providers::realtime::RealtimePreview| {

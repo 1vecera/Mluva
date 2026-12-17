@@ -349,7 +349,10 @@ impl HistoryController {
             "microsoft" => "Microsoft MAI-Transcribe-2",
             "xai" => "xAI Grok Voice Transcribe",
             "mistral" => "Mistral Voxtral",
-            _ => "ElevenLabs Scribe v2",
+            _ => match self.services.config().transcription_model.as_str() {
+                "scribe_v2" => "ElevenLabs Scribe v2",
+                _ => "ElevenLabs Scribe v3",
+            },
         };
         self.status(&format!(
             "Retrying transcription from retained audio with {engine}…"

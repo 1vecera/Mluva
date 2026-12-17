@@ -70,6 +70,7 @@ For LiteLLM, cleanup, titles, normal rewrites and Live rewrite use the configure
 | --- | --- | --- |
 | `transcription_provider` | `"elevenlabs"` | `elevenlabs`, `microsoft`, `xai`, `mistral`, `local` or `litellm`. Existing installations keep their saved value. |
 | `transcription_mode` | `"realtime"` | `realtime` or `batch`; applies to the cloud providers (`elevenlabs`, `microsoft`, `xai`, `mistral`). Batch sends the finished recording at Stop and is not reported as a fallback. |
+| `transcription_model` | `"scribe_v3"` | The ElevenLabs Scribe model: `scribe_v3` (live through `scribe_v3_live`) or `scribe_v2` (live through `scribe_v2_realtime`). The default is omitted from the file, so releases before Scribe v3 still read it; every earlier release wrote `scribe_v2`, and that value keeps selecting Scribe v2. Meeting and the browser inbox use it too. |
 | `microsoft_region` | `""` | Azure Speech region name for `microsoft`, such as `swedencentral`; lowercase letters and digits only. Empty falls back to `AZURE_SPEECH_REGION`. |
 | `transcription_base_url` | `"http://localhost:4000/v1"` | Speech API base URL, independent of rewriting. |
 | `transcription_remote_model` | `"whisper"` | Speech deployment alias on the server; replace with your configured alias. |

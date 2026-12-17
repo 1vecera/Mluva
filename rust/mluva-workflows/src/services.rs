@@ -472,7 +472,8 @@ impl CaptureServices {
                             key(),
                             SCRIBE_REALTIME_ENDPOINT,
                             RealtimeOptions::default(),
-                        )?,
+                        )?
+                        .with_batch_model(&self.config.transcription_model),
                     )),
                 })
             }
