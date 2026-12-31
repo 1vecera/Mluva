@@ -250,7 +250,7 @@ priv fn dock(mut v: ui.View<Msg>, s: State) {
 priv fn commands(mut v: ui.View<Msg>, s: State) {
     let l = s.look
     let found = matching(s)
-    mluva.look.sheet(mut v, l, "commands", .Commands(false)) { mut v =>
+    mluva.look.sheet(mut v, l, "commands", .Commands(false), .CommandStep(0)) { mut v =>
             mluva.look.field(mut v, l, "query", "Search commands", s.command_query, .Fill, { move t => .CommandQuery(move t) })
             for n in 0..found.len() {
                 let c = command(s, found[n])

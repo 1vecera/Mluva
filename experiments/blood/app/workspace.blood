@@ -35,6 +35,7 @@ pub enum Msg {
     Delete
     DeleteNow
     CloseSheet
+    StaySheet
 }
 
 /// Edits are saved when the typing has paused for this long.
@@ -111,7 +112,7 @@ priv fn heading(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
 /// The questions that lie over the window: which conversation to merge with, and whether to delete this one.
 pub fn sheets(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
     if s.merging is .Some(query) {
-        mluva.look.sheet(mut v, l, "merge", .CloseSheet) { mut v =>
+        mluva.look.sheet(mut v, l, "merge", .CloseSheet, .StaySheet) { mut v =>
             mluva.look.heading(mut v, l, "title", "Merge conversations", .Title)
             mluva.look.text(mut v, l, "about", "Choose the chat to keep. “${s.open.title}” is added after it, using its title. Originals and saved rewrites are kept. This cannot be undone.", .Small)
             mluva.look.field(mut v, l, "query", "Find a conversation", query, .Fill, { move t => .FindTarget(move t) })
@@ -130,7 +131,7 @@ pub fn sheets(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
             }
         }
     } else if s.deleting {
-        mluva.look.sheet(mut v, l, "delete", .CloseSheet) { mut v =>
+        mluva.look.sheet(mut v, l, "delete", .CloseSheet, .StaySheet) { mut v =>
             mluva.look.heading(mut v, l, "title", "Delete conversation?", .Title)
             mluva.look.text(mut v, l, "about", "Its original, saved rewrites and retained recovery audio will be permanently deleted.", .Body)
             v.key(.Escape, ui.Mods {}, .CloseSheet)
@@ -219,6 +220,7 @@ pub fn update(mut s: State, move m: Msg, now_ns: u64, mut asks: Vec<mluva.window
             asks.push(.Library(.Delete(s.open.id.clone())))
             s.show(mluva.desk.Conversation {})
         }
+        .StaySheet => {}
         .CloseSheet => {
             s.merging = .None
             s.deleting = false
