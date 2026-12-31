@@ -228,6 +228,8 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         camera: std.sync.Channel.unbounded<mluva.ink.Job>()
         returned: std.sync.Channel.unbounded<str>()
         phone_sound: std.sync.Channel.unbounded<Vec<u8>>()
+        wishes: std.sync.Channel.unbounded<str>()
+        wished: std.sync.Channel.unbounded<str>()
         sketches: std.sync.Channel.unbounded<mluva.ink.Sketch>()
         desk: std.sync.Channel.unbounded<mluva.desk.Ask>()
         shown: std.sync.Mutex.new(mluva.engine.Shown {})
@@ -239,9 +241,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
     let agent_file = std.path.join(paths.config, "agent-voice.json")
     let (agent_settings, chosen, agent_trouble) = mluva.agent.load(agent_file)
     if !agent_trouble.is_empty() { trouble = agent_trouble }
-    let environ = Map.new<str, str>()
-    for name in agents.ENVIRONMENT { if std.sys.Env.var(name) is .Some(value) { environ.insert(name.clone(), value.clone()) } }
-    let places = agents.Places.from_environ(environ)
+    let places = mluva.recipient.here()
     let jobs = std.sync.Channel.unbounded<mluva.agent.Job>()
     let words = std.sync.Channel.unbounded<mluva.agent.Word>()
     let stop = std.sync.Atomic.new(false)
@@ -376,6 +376,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                             quit = now.quit
                         }
                         while shared.places.try_recv() is .Ok(c) { a.command(c) }
+                        while shared.wishes.try_recv() is .Ok(w) { let _ = shared.wished.send(mluva.recipient.obey(mut a.window.agent, w, a.window.settings.config.incognito_mode)) }
                         // The clock below stands still while nothing moves; a message counts its time from now.
                         a.window.now_ns = std.sys.Clock.now()
                         while news.try_recv() is .Ok(n) {
@@ -577,10 +578,11 @@ pub fn main() -> u8 {
             mluva.control.watch()
             return 0
         }
+        if args[0] == "agents" { return mluva.recipient.run(args[1..]) }
         // A Mac's recorder, keys and paste are this program again.
         if desktop.helper(args) is .Some(code) { return code }
         if !mluva.control.known(args[0]) {
-            std.sys.Stdio.eprintln("usage: mluva-blood [background|show|history|settings|commands|agent|keep|press|release|toggle|cancel|watch|quit]")
+            std.sys.Stdio.eprintln("usage: mluva-blood [background|show|history|settings|commands|agent|agents|keep|latest|press|release|toggle|cancel|watch|quit]")
             return 2
         }
         if (try mluva.control.send(args[0])).is_ok() { return 0 }

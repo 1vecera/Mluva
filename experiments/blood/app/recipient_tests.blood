@@ -1,0 +1,31 @@
+namespace mluva.recipient
+
+test "a malformed command never reaches the running app" {
+    for args in [["select"].to_vec(), ["select", ""].to_vec(), ["select", "cos", "--socket", "relative"].to_vec(), ["status", "--socket", "/tmp/a"].to_vec(), ["clear", "cos"].to_vec(), ["send"].to_vec()] {
+        assert (try parse(args)) is .Err(_)
+    }
+    assert (try parse(["select", "cos", "--socket", "/tmp/a"])) == .Ok(.Select { query: "cos", socket: "/tmp/a" })
+    assert (try parse(["list"])) == .Ok(.List(""))
+    assert (try parse([])) == .Ok(.Help)
+}
+
+priv fn session(name: str, status: agents.Status) -> agents.Target {
+    agents.Target { name: name.clone(), title: "Portal test", kind: .ClaudeCode, status, herdr: .Some(agents.Pane { socket: "/tmp/herdr.sock", id: "w1:p2", guard: "g" }) }
+}
+
+test "only one session that can receive is chosen" {
+    let all = [session("cos", .Idle), session("twin", .Idle), session("twin", .Idle), session("asks", .Blocked)]
+    assert pick(all, "cos")?.name == "cos"
+    for query in ["twin", "w1:p2", "asks", "Portal test"] { assert (try pick(all, query)) is .Err(_) }
+}
+
+test "the running app takes a recipient, says so and gives it back" {
+    let s = mluva.agent.State { wheel: mluva.wheel.State { motion: mluva.dial.Motion {} } }
+    let told = std.json.Value.parse(obey(mut s, "agents choose ${session("cos", .Idle).saved()}", false))?
+    assert flag(told, "enabled") && text(told, "socket") == "/tmp/herdr.sock" && text(told, "delivery") == "idle"
+    assert s.target() is .Some(t) && t.name == "cos"
+    assert text(std.json.Value.parse(obey(mut s, "agents record", false))?, "delivery") == "recording"
+    let none = mluva.agent.State { wheel: mluva.wheel.State { motion: mluva.dial.Motion {}, selected: .Some(session("cos", .Idle)) } }
+    let _ = obey(mut none, "agents clear", false)
+    assert none.target() is .None && !text(std.json.Value.parse(obey(mut none, "agents record", false))?, "error").is_empty()
+}

@@ -1,0 +1,225 @@
+/// `mluva-blood agents …`: looks at, chooses and talks to agent sessions from a command line, in the installed app's
+/// words and JSON. This process searches for the sessions; the running app keeps the choice.
+namespace mluva.recipient
+
+priv const HELP: str = """
+Usage: mluva-blood agents list [--socket PATH]
+       mluva-blood agents status
+       mluva-blood agents select NAME_PANE_OR_SESSION [--socket PATH]
+       mluva-blood agents clear
+       mluva-blood agents record
+
+Prints JSON. Mluva must be running; commands never open a window.
+Record toggles dictation and delivers its final text to the selected agent: sent,
+queued or placed in its composer, as each session's `delivery` says.
+List, status, select and clear never deliver anything.
+Select switches the live recipient and enables routing; it accepts only sessions Mluva
+can deliver to. Clear removes the recipient.
+Use --socket when names or pane IDs occur on multiple local Herdr servers.
+Shortcuts and the speech provider are unchanged. Incognito selections are not saved.
+"""
+
+/// What the running app is asked. `Choose` carries a session as it is saved.
+priv const TELL: str = "agents tell"
+priv const CHOOSE: str = "agents choose "
+priv const CLEAR: str = "agents clear"
+priv const RECORD: str = "agents record"
+
+/// Whether a word on the control socket belongs here.
+pub fn mine(word: str) -> bool { word.starts_with("agents ") }
+
+@derive(Eq)
+enum Request { Help, List(str), Status, Record, Select { query: str, socket: str }, Clear }
+
+fn parse(args: [str]) -> Request fails { Trouble } {
+    let n = args.len()
+    let word = if n > 0 { args[0].clone() } else { "" }
+    if n == 0 || (n == 1 && (word is "--help" | "-h")) { return .Help }
+    let flagged = n >= 3 && args[n - 2] == "--socket"
+    let socket = if flagged { args[n - 1].clone() } else { "" }
+    if flagged && (!socket.starts_with("/") || socket.len() > 103 || socket.contains("\u{0}")) { fail Trouble { why: "Use an absolute local Herdr socket path of at most 103 bytes." } }
+    let rest = if flagged { n - 2 } else { n }
+    if word == "list" && rest == 1 { return .List(socket) }
+    if word == "select" && rest == 2 {
+        let query = args[1].clone()
+        if query.trim().is_empty() || query.len() > 128 || control(query) { fail Trouble { why: "Choose an agent name, pane or session ID." } }
+        return .Select { query, socket }
+    }
+    if n != 1 { fail Trouble { why: HELP.trim() } }
+    match word {
+        "status" => .Status
+        "record" => .Record
+        "clear" => .Clear
+        _ => fail Trouble { why: HELP.trim() }
+    }
+}
+
+@derive(Eq)
+struct Trouble { pub why: str }
+
+priv fn control(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b < 32 || b == 127 { return true } }
+    false
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("$text\n")) }
+
+fn summary(t: agents.Target) -> std.json.Value {
+    let empty = agents.Pane {}
+    let pane: view agents.Pane = if t.herdr is .Some(p) { p } else { empty }
+    let o = std.json.object()
+    for (key, value) in [
+        ("name", t.name.clone()), ("title", t.title.clone()), ("display_name", t.display_name()), ("pane", pane.id.clone()), ("kind", t.kind.id()),
+        ("project", t.project.clone()), ("socket", pane.socket.clone()), ("status", t.status.id()), ("session", t.session_id.clone()),
+        ("route", t.route().id()), ("delivery", t.delivery().id()),
+    ] { o.push(key, .Str { value: value.clone() }) }
+    o.push("available", .Bool { value: t.can_receive() })
+    o.finish()
+}
+
+/// The one session that answers to `query`, or why there is none.
+fn pick(found: [agents.Target], query: str) -> agents.Target fails { Trouble } {
+    let hits: Vec<agents.Target> = []
+    for t in found { if t.answers_to(query) { hits.push(t.clone()) } }
+    if hits.len() > 1 { fail Trouble { why: "Multiple recipients match. Use an exact pane or session ID and, if needed, --socket." } }
+    if hits.is_empty() || !hits[0].can_receive() { fail Trouble { why: "No matching recipient Mluva can deliver to. Use 'mluva-blood agents list' to check the session." } }
+    hits[0].clone()
+}
+
+priv fn text(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+priv fn flag(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false } }
+
+/// Asks the running app and reads its JSON.
+priv fn ask(word: str) -> std.json.Value needs { std.sys.Env, std.os.Libc } fails { Trouble } {
+    let gone = Trouble { why: "Mluva did not confirm this command. Make sure it is running; use 'mluva-blood agents status' before retrying a switch." }
+    let answer = mluva.control.ask(word) catch { _ => fail gone }
+    let v = std.json.Value.parse(answer) catch { _ => fail gone }
+    if !text(v, "error").is_empty() { fail Trouble { why: text(v, "error") } }
+    v
+}
+
+priv fn discover(places: agents.Places, socket: str) -> agents.Found needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let finder = agents.Finder.new(places, socket)
+    let never = std.sync.Atomic.new(false)
+    finder.discover(never)
+}
+
+priv fn list(items: [std.json.Value]) -> std.json.Value {
+    let parts: Vec<str> = []
+    for i in items { parts.push(i.encode()) }
+    std.json.Value.parse("[${std.text.join(parts, ",")}]") ?? .Null
+}
+
+priv fn answer(r: Request, places: agents.Places) -> std.json.Value needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Trouble } {
+    let state = ask(TELL)?
+    let o = std.json.object()
+    o.push("ok", .Bool { value: true })
+    match r {
+        .List(socket) => {
+            let found = discover(places, if socket.is_empty() { text(state, "socket") } else { socket })
+            let rows: Vec<std.json.Value> = []
+            for t in found.targets { rows.push(summary(t)) }
+            o.push("recipients", list(rows))
+            o.push("errors", errors(found))
+        }
+        .Status => {
+            let chosen = agents.Target.from_saved(text(state, "selected"))
+            let pane = if chosen is .Some(t) { if t.herdr is .Some(p) { p.socket.clone() } else { "" } } else { "" }
+            let found = discover(places, if pane.is_empty() { text(state, "socket") } else { pane })
+            let live: Option<agents.Target> = .None
+            if chosen is .Some(t) { for f in found.targets { if f.same_instance(t) { live = .Some(f.clone()) } } }
+            let ready = live is .Some(t) && t.can_receive()
+            o.push("running", .Bool { value: true })
+            o.push("enabled", .Bool { value: flag(state, "enabled") })
+            o.push("selected", if live is .Some(t) { summary(t) } else if chosen is .Some(t) { let gone = t.clone(); gone.missing = true; summary(gone) } else { .Null })
+            o.push("connected", .Bool { value: flag(state, "enabled") && ready })
+            for key in ["hold_key", "draft_key", "delivery"] { o.push(key, .Str { value: text(state, key) }) }
+            o.push("incognito", .Bool { value: flag(state, "incognito") })
+            o.push("errors", errors(found))
+        }
+        .Select { query, socket } => {
+            let found = discover(places, if socket.is_empty() { text(state, "socket") } else { socket })
+            let t = pick(found.targets, query)?
+            let _ = ask("$CHOOSE${t.saved()}")?
+            o.push("connected", .Bool { value: true })
+            o.push("selected", summary(t))
+            o.push("persisted", .Bool { value: !flag(state, "incognito") })
+        }
+        .Clear => {
+            let _ = ask(CLEAR)?
+            o.push("connected", .Bool { value: false })
+            o.push("selected", .Null)
+            o.push("persisted", .Bool { value: !flag(state, "incognito") })
+        }
+        .Record | .Help => o.push("delivery", .Str { value: text(ask(RECORD)?, "delivery") })
+    }
+    o.finish()
+}
+
+priv fn errors(found: agents.Found) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for e in found.errors { rows.push(.Str { value: e.clone() }) }
+    list(rows)
+}
+
+/// Where this computer keeps what the search for sessions needs. For the main thread.
+pub fn here() -> agents.Places needs { std.sys.Env } {
+    let environ = Map.new<str, str>()
+    for name in agents.ENVIRONMENT { if std.sys.Env.var(name) is .Some(value) { environ.insert(name.clone(), value.clone()) } }
+    agents.Places.from_environ(environ)
+}
+
+/// Runs one command and returns the exit code.
+pub fn run(args: [str]) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } {
+    let done: Result<std.json.Value, Trouble> = try {
+        let r = parse(args)?
+        if r is .Help { say(HELP.trim()); return 0 }
+        answer(r, here())?
+    }
+    match done {
+        .Ok(v) => { say(std.json.encode_pretty(v)); 0 }
+        .Err(e) => {
+            let o = std.json.object()
+            o.push("ok", .Bool { value: false })
+            o.push("error", .Str { value: e.why.clone() })
+            say(std.json.encode_pretty(o.finish()))
+            1
+        }
+    }
+}
+
+/// What the running app answers to one word, and does for it.
+pub fn obey(mut s: mluva.agent.State, word: str, incognito: bool) -> str {
+    let trouble = ""
+    if word.starts_with(CHOOSE) {
+        if agents.Target.from_saved(word[CHOOSE.len()..]) is .Some(t) { s.choose(.Some(t.clone())) } else { trouble = "Mluva could not read that recipient." }
+    } else if word == CLEAR { s.choose(.None) } else if word == RECORD {
+        // A second one ends the recording, like the key.
+        if s.busy && !(s.attempt.phase is .Recording) { trouble = "Capture is not ready. Check Mluva's speech settings or finish active work." }
+        else if s.record() is .Some(why) { trouble = why }
+    }
+    let o = std.json.object()
+    if !trouble.is_empty() { o.push("error", .Str { value: trouble }) }
+    o.push("enabled", .Bool { value: s.settings.enabled })
+    o.push("incognito", .Bool { value: incognito })
+    for (key, value) in [
+        ("socket", s.settings.socket.clone()), ("hold_key", s.settings.agent_key.clone()), ("draft_key", s.settings.draft_key.clone()),
+        ("selected", if s.target() is .Some(t) { t.saved() } else { "" }), ("delivery", delivery(s.attempt)),
+    ] { o.push(key, .Str { value: value.clone() }) }
+    o.finish().encode()
+}
+
+priv fn delivery(a: mluva.agent.Attempt) -> str {
+    match a.phase {
+        .Nothing => "idle"
+        .Recording => "recording"
+        .Finalizing => "transcribing"
+        .Grace { .. } => "countdown"
+        .Submitting => "sending"
+        .Delivered => if a.taken { "delivered" } else { a.target.delivery().outcome() }
+        .Held => "held"
+        .Unconfirmed => "unconfirmed"
+        .Draft(_) => "draft"
+    }
+}

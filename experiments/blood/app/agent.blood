@@ -191,6 +191,20 @@ pub fn State.press(mut s: State) -> Option<str> {
     .None
 }
 
+/// Takes another recipient, or none, from outside the wheel. A message that waits for the old one stays a draft.
+pub fn State.choose(mut s: State, move t: Option<agents.Target>) {
+    let _ = s.disarm(.Interrupted)
+    if t is .Some(now) {
+        s.settings.enabled = true
+        // A Herdr session is on one server.
+        if now.herdr is .Some(pane) { s.settings.socket = pane.socket.clone() }
+    }
+    s.wheel.selected = move t
+    s.reply = ""
+    s.asks.push(.Remember)
+    s.look()
+}
+
 /// The recorder stopped; its words are on their way.
 pub fn State.released(mut s: State) { if s.attempt.phase is .Recording { s.enter(.Finalizing) } }
 

@@ -89,17 +89,22 @@ pub struct Shared {
     /// Addresses with which the browser came back from a sign-in.
     pub returned: std.sync.Channel<str>
     pub sketches: std.sync.Channel<mluva.ink.Sketch>
+    /// What a command line asks about agents, and the window's answers.
+    pub wishes: std.sync.Channel<str>
+    pub wished: std.sync.Channel<str>
     /// What a phone records, as it comes. An empty piece is the end.
     pub phone_sound: std.sync.Channel<Vec<u8>>
 }
 
 pub fn Shared.release(move a: Shared) needs { std.os.Libc } {
-    let Shared { phone_sound, returned, orders, desk, shown, config, keys, fields, places, paper, camera, sketches, drawing, .. } = move a
+    let Shared { wishes, wished, phone_sound, returned, orders, desk, shown, config, keys, fields, places, paper, camera, sketches, drawing, .. } = move a
     let _ = std.sync.Mutex.into_inner(move drawing)
     let _ = std.sync.Mutex.into_inner(move paper)
     std.sync.Channel.release(move camera)
     std.sync.Channel.release(move returned)
     std.sync.Channel.release(move phone_sound)
+    std.sync.Channel.release(move wishes)
+    std.sync.Channel.release(move wished)
     std.sync.Channel.release(move sketches)
     std.sync.Channel.release(move orders)
     std.sync.Channel.release(move desk)

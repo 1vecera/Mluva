@@ -70,13 +70,18 @@ pub fn watch() needs { std.sys.Env, std.os.Libc, std.sys.Clock, std.sys.Stdio } 
 }
 
 /// Sends one word and reads the answer until the app hangs up.
-priv fn ask(word: str) -> str needs { std.sys.Env, std.os.Libc } fails { std.os.Errno } {
+pub fn ask(word: str) -> str needs { std.sys.Env, std.os.Libc } fails { std.os.Errno } {
     let fd = std.os.unix_connect(path())?
     defer std.os.close_quiet(move fd)
     std.os.write_all(fd, std.bytes.of_str(word))?
-    let buf: [u8; 128] = [0; 128]
-    let n = fd.read(mut buf)?
-    std.text.from_utf8_slice(buf[0..n]) catch { _ => "" }
+    let heard: Vec<u8> = []
+    loop {
+        let buf: [u8; 1024] = [0; 1024]
+        let n = fd.read(mut buf)?
+        if n == 0 { break }
+        heard.push_bytes(buf[0..n])
+    }
+    std.text.from_utf8_slice(heard.view_of()) catch { _ => "" }
 }
 
 /// A key records for the field in front, so its words may be inserted there.
@@ -121,6 +126,9 @@ pub fn watch_breaks(b: desktop.Breaks, a: mluva.engine.Shared, bell: std.os.Fd) 
     })
 }
 
+/// A window that is busy answers later than this only when something is wrong.
+priv const ANSWER_NS: u64 = 2_000_000_000
+
 /// Receives words until `quit`.
 pub fn serve(listener: std.os.Fd, a: mluva.engine.Shared, bell: std.os.Fd) needs { std.os.Libc, std.sys.Clock } {
     let more = true
@@ -132,6 +140,11 @@ pub fn serve(listener: std.os.Fd, a: mluva.engine.Shared, bell: std.os.Fd) needs
         if word.starts_with("mluva://account") {
             let _ = a.returned.send(word.trim())
             let _ = try std.os.write_all(bell, [1])
+        } else if mluva.recipient.mine(word) {
+            // Only the window's thread knows the recipient.
+            let _ = a.wishes.send(word.clone())
+            let _ = try std.os.write_all(bell, [1])
+            let _ = try std.os.write_all(fd, std.bytes.of_str(a.wished.recv_timeout(ANSWER_NS).ok() ?? ""))
         } else if word.trim() == "status" {
             let line = a.shown.with { mut s => status(s, std.sys.Clock.now()) }
             // The phone's microphone counts as well.
