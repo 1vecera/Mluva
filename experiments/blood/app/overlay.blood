@@ -13,11 +13,38 @@ pub struct State {
     pub lines: u64 = 5
     pub opacity: f32 = 0.82
     pub colors: mluva.theme.Colors
+    /// The words of `preview` that replaced others in the last change, and how often that has happened.
+    revised: Vec<words.Revision> = []
+    revisions: u64 = 0
+    /// How much was said when, over the last seconds, to scroll ahead of the speaker.
+    pace: Vec<words.PaceSample> = []
+}
+
+/// Takes in the newest words. New speech appears at once; only corrected words settle into place.
+pub fn State.hear(mut s: State, preview: str, now_ns: u64) {
+    if preview == s.preview { return }
+    s.revised = []
+    if s.preview.is_empty() || preview.is_empty() { s.pace = [] } else if !preview.starts_with(s.preview) {
+        s.revised = words.changes(s.preview, preview)
+        s.revisions += 1
+    }
+    s.preview = preview.clone()
+    let now = now_ns.to_f64() / 1_000_000.0
+    let said = words.scalars(preview).len().to_f64()
+    let recent: Vec<words.PaceSample> = []
+    for p in s.pace { if p.milliseconds > now - PACE_MS { recent.push(p) } }
+    let most = if recent.is_empty() { said } else { std.num.max(recent[recent.len() - 1].characters, said) }
+    recent.push(words.PaceSample { milliseconds: now, characters: most })
+    s.pace = recent
 }
 
 pub const WIDTH: f32 = 500.0
 priv const LINE: f32 = 22.0
 priv const HEADER: f32 = 20.0
+priv const PACE_MS: f64 = 4_000.0
+/// The view moves to where the speaker will be when the movement ends, at most this many rows ahead.
+priv const HORIZON_S: f64 = 1.05
+priv const LOOK_AHEAD: f64 = 2.0
 priv const BREATH_NS: u64 = 3_400_000_000
 
 pub fn height(lines: u64) -> f32 { HEADER + 20.0 + LINE * lines.to_f32() }
@@ -64,6 +91,46 @@ pub fn light<Msg>(mut v: ui.View<Msg>, phase: Phase, ink: ui.Color) {
     v.canvas("light", ui.Size { w: 20.0, h: 20.0 }) { mut c, t => paint_light(mut c, t.ns, recording, ink) }
 }
 
+/// One row. Words that were just corrected rise three points into place at full strength.
+priv fn row<Msg>(mut v: ui.View<Msg>, s: State, r: mluva.wrap.Row, still: ui.StyleId, settling: ui.StyleId) {
+    let at = r.start
+    for c in s.revised {
+        let from = std.num.max(c.new_start, at)
+        let to = std.num.min(c.new_end, r.end)
+        if from >= to { continue }
+        if from > at { v.text("s$at", s.preview[at..from], still) }
+        v.text("c$from-${s.revisions}", s.preview[from..to], settling)
+        at = to
+    }
+    if at < r.end { v.text("s$at", s.preview[at..r.end], still) }
+}
+
+/// The last rows of the transcript, gliding upwards as it grows.
+priv fn transcript<Msg>(mut v: ui.View<Msg>, s: State, mono: ui.Font) {
+    let cell = v.measure_text("M", mono)
+    let columns: u64 = if cell > 0.0 { ((WIDTH - 20.0) / cell).to_u64() } else { 56 }
+    let rows = mluva.wrap.rows(s.preview, columns)
+    let count = rows.len()
+    let ahead: f64 = if s.phase is .Recording && count >= s.lines && count > 0 {
+        let fill = words.scalars(s.preview[rows[count - 1].start..rows[count - 1].end]).len().to_f64() / columns.to_f64()
+        words.forecast(s.pace, columns.to_f64(), fill, HORIZON_S, LOOK_AHEAD)
+    } else { 0.0 }
+    let target = std.num.max(0.0, count.to_f32() + ahead.to_f32() - s.lines.to_f32()) * LINE
+    // A new recording starts at the top instead of gliding back there.
+    v.col("take-${s.started_ns}", ui.Box { pad: ui.Insets.all(10.0) }) { mut v =>
+        let offset = v.spring("scroll", target, motion.DRIFT)
+        let first = std.num.min((offset / LINE).to_u64(), count)
+        let still = v.style(ui.Style { color: .Some(s.colors.ink), font: mono, ..ui.Style.plain() })
+        let settling = v.style(ui.Style { color: .Some(s.colors.ink), font: mono, enter_dy: 3.0, transition: .Curve(motion.SWIFT.enter), ..ui.Style.plain() })
+        let window = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
+        v.col("window", ui.Box { style: window, h: .Fixed(LINE * s.lines.to_f32()), pad: ui.Insets { left: 0.0, top: first.to_f32() * LINE - offset, right: 0.0, bottom: 0.0 } }) { mut v =>
+            for i in first..std.num.min(count, first + s.lines + 1) {
+                v.row_ix(i, ui.Box { h: .Fixed(LINE) }) { mut v => row(mut v, s, rows[i], still, settling) }
+            }
+        }
+    }
+}
+
 pub fn draw<Msg>(s: State, mut v: ui.View<Msg>) {
     let mono = ui.Font { face: mluva.look.REGULAR, explicit_face: true, size_pt: 14.0, line_height: LINE }
     let text = v.style(ui.Style { color: .Some(s.colors.ink), font: mono, ..ui.Style.plain() })
@@ -73,25 +140,16 @@ pub fn draw<Msg>(s: State, mut v: ui.View<Msg>) {
         v.row("header", ui.Box { h: .Fixed(HEADER), gap: 8.0, align: .Center }) { mut v =>
             light(mut v, s.phase, ink)
             v.text("status", status(s.phase), text)
-            v.rect("gap", ui.Box {})
+            v.space()
             if recording { v.text("time", clock(s.now_ns - std.num.min(s.started_ns, s.now_ns)), text) }
         }
+        if !recording && s.preview.is_empty() { return }
         let panel = v.style(ui.Style {
             bg: .Some(s.colors.canvas.with_alpha(s.opacity)), border: .Some(s.colors.action), border_w: 1.0
             clip_children: true, ..ui.Style.plain()
         })
         v.stack("panel", ui.Box { h: .Fixed(height(s.lines) - HEADER), style: panel }) { mut v =>
-            v.col("lines", ui.Box { pad: ui.Insets.all(10.0) }) { mut v =>
-                let cell = v.measure_text("M", mono)
-                let width = if cell > 0.0 { ((WIDTH - 20.0) / cell).to_u64() } else { 56 }
-                let all = mluva.wrap.lines(s.preview, width)
-                let first = if all.len() > s.lines { all.len() - s.lines } else { 0 }
-                // A line keeps its number as its key, so a new line slides the older ones up.
-                let slide = v.style(ui.Style { color: .Some(s.colors.ink), font: mono, animate: true, fade_enter: true, ..ui.Style.plain() })
-                for i in first..all.len() {
-                    v.row_ix(i, ui.Box { h: .Fixed(LINE) }) { mut v => v.text("t", all[i], slide) }
-                }
-            }
+            transcript(mut v, s, mono)
             if recording {
                 let bar = v.style(ui.Style.plain().with_bg(s.colors.action))
                 v.col("level", ui.Box { h: .Fill, justify: .End }) { mut v =>

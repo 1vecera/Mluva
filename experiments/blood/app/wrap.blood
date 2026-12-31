@@ -1,42 +1,49 @@
-/// Word wrapping for the monospaced transcript, so the overlay can show its last lines.
+/// Word wrapping for the monospaced transcript. A row is a range of bytes, so changed words can be found in it.
 namespace mluva.wrap
 
-priv fn cells(s: str) -> u64 {
-    let n: u64 = 0
-    for _c in s.chars() { n += 1 }
-    n
-}
+@derive(Copy, Eq, Show)
+pub struct Row { pub start: u64, pub end: u64 }
 
-/// Splits `text` into lines of at most `width` characters, breaking inside a word only when it is longer than a line.
-pub fn lines(text: str, width: u64) -> Vec<str> {
-    let out: Vec<str> = []
-    let line = ""
+/// Splits `text` into rows of at most `width` characters, breaking inside a word only when it is longer than a row.
+pub fn rows(text: str, width: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let row = Row { start: 0, end: 0 }
     let used: u64 = 0
-    for word in text.split(" ") {
-        let n = cells(word)
-        if n == 0 { continue }
-        if used > 0 && used + 1 + n > width {
-            out.push(std.mem.replace(mut line, ""))
-            used = 0
-        }
-        if used > 0 {
-            line.push(" ")
-            used += 1
-        }
-        if n <= width {
-            line.push(word)
-            used += n
-            continue
-        }
-        for c in word.chars() {
-            if used == width {
-                out.push(std.mem.replace(mut line, ""))
+    // The word being read: where it starts and how many characters it has.
+    let word: u64 = 0
+    let cells: u64 = 0
+    for (at, c) in std.text.char_indices(text) {
+        if c == ' ' || c == '\n' {
+            place(mut out, mut row, mut used, word, at, cells, width)
+            if c == '\n' && used > 0 {
+                out.push(row)
                 used = 0
             }
-            std.text.push_char(mut line, c)
-            used += 1
+            word = at + 1
+            cells = 0
+        } else {
+            if cells == width {
+                place(mut out, mut row, mut used, word, at, cells, width)
+                word = at
+                cells = 0
+            }
+            cells += 1
         }
     }
-    if used > 0 { out.push(line) }
+    place(mut out, mut row, mut used, word, text.len(), cells, width)
+    if used > 0 { out.push(row) }
     out
+}
+
+/// Adds a finished word to the row, or starts the next row with it.
+priv fn place(mut out: Vec<Row>, mut row: Row, mut used: u64, start: u64, end: u64, cells: u64, width: u64) {
+    if cells == 0 { return }
+    if used > 0 && used + 1 + cells <= width {
+        row.end = end
+        used += 1 + cells
+        return
+    }
+    if used > 0 { out.push(row) }
+    row = Row { start, end }
+    used = cells
 }

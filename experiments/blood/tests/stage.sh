@@ -9,7 +9,7 @@ export MLUVA_TEST_PCM="${MLUVA_TEST_PCM:?a raw 16 kHz mono PCM file}" HOLD="${HO
 log=$(mktemp)
 url() { while ! grep -m1 '^ws://' "$log"; do sleep 0.2; done; }
 if [ -z "${ELEVENLABS_API_KEY:-}" ]; then
-  uv run "$here/speech/tests/fake_scribe.py" >"$log" 2>&1 & server=$!
+  uv run "$here/tests/talker.py" >"$log" 2>&1 & server=$!
   export ELEVENLABS_API_KEY=stand-in-key MLUVA_BLOOD_ENDPOINT="$(url)"
 fi
 trap 'kill ${server:-} 2>/dev/null || :; rm -f "$log"' EXIT

@@ -3,11 +3,15 @@
 namespace mluva
 
 @derive(Copy, Eq)
-priv enum Win { Overlay, Main }
+priv enum Win {
+    /// The number grows when the overlay needs a new place or size, which takes a new window.
+    Overlay(u64)
+    Main
+}
 
 priv enum Msg { Bell, Second, Hide, Window(mluva.window.Msg) }
 
-priv struct App { window: mluva.window.State, overlay: mluva.overlay.State, visible: bool }
+priv struct App { window: mluva.window.State, overlay: mluva.overlay.State, visible: bool, place: str, places: u64 = 0 }
 
 /// The layer-shell request that `ui.Window.open_layer` stages for the next window of this thread.
 @repr(C) @derive(Copy)
@@ -21,6 +25,12 @@ priv struct Layer {
     zone: i32
     keyboard: u32
     output: u32
+}
+
+/// The recorder's place: above every window, 48 points over the bottom edge and never focused.
+fn layer(position: str) -> Layer {
+    let side: u32 = match position { "bottom-left" => 4, "bottom-right" => 8, _ => 0 }
+    Layer { layer: 3, anchors: 2 + side, top: 0, right: 24, bottom: 48, left: 24, zone: 0, keyboard: 0, output: std.u32.MAX }
 }
 
 priv extern service LayerHost {
@@ -47,6 +57,16 @@ priv fn App.command(mut a: App, place: mluva.control.Place) {
         .Commands => mluva.window.update(mut a.window, .Commands(true))
         .Window => ()
     }
+}
+
+/// Follows the recorder's settings, but never moves it during a recording.
+priv fn App.place_overlay(mut a: App) {
+    let c = a.window.settings.config
+    a.overlay.opacity = c.widget_opacity.to_f32() / 100.0
+    if !(a.overlay.phase is .Idle) || (a.place == c.widget_position && a.overlay.lines == c.widget_lines.to_u64()) { return }
+    a.place = c.widget_position.clone()
+    a.overlay.lines = c.widget_lines.to_u64()
+    a.places += 1
 }
 
 priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, speech.Socket, words.LocalTime, ui.WindowHost, LayerHost } {
@@ -83,7 +103,8 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
     let shows = std.sync.Channel.unbounded<mluva.control.Place>()
     let colors = mluva.theme.load()
     let app = App {
-        overlay: mluva.overlay.State { colors }
+        overlay: mluva.overlay.State { colors, lines: config.widget_lines.to_u64(), opacity: config.widget_opacity.to_f32() / 100.0 }
+        place: config.widget_position.clone()
         window: mluva.window.State {
             look: mluva.look.Look { c: colors }, sidebar: config.history_sidebar_visible
             settings: mluva.settings.State { config: config.clone() }
@@ -96,18 +117,20 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         let ears = fork { mluva.control.serve(listener, shared.orders, shows, bell_out) }
         let worker = fork { mluva.engine.run(shared, bell_out) }
         let desk = fork { mluva.desk.run(paths, shared.desk, news, shared.config, bell_out) }
-        // Bottom centre, 48 points above the edge, over every window and never focused.
-        LayerHost.stage([Layer { layer: 3, anchors: 2, top: 0, right: 0, bottom: 48, left: 0, zone: 0, keyboard: 0, output: std.u32.MAX }])
         let r = ui.app.Runner.open<Win, Msg>()
         defer r.close()
         r.set_quit_policy(.Explicit)
         load_fonts(mut r)
         let quit = false
         let bell_fd = bell_in.borrow().raw_fd()
-        while !quit && r.next(
+        let placed = std.u64.MAX
+        while !quit && {
+            if placed != app.places { LayerHost.stage([layer(app.place)]) }
+            placed = app.places
+            r.next(
             mut app,
             { a, mut sh =>
-                sh.window_with(.Overlay, "Mluva Blood recorder", ui.app.WindowSpec { kind: .OverlayHud {
+                sh.window_with(.Overlay(a.places), "Mluva Blood recorder", ui.app.WindowSpec { kind: .OverlayHud {
                     size: ui.Size { w: mluva.overlay.WIDTH, h: mluva.overlay.height(a.overlay.lines) }
                     visible: !(a.overlay.phase is .Idle)
                 } })
@@ -121,7 +144,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                 if a.overlay.phase is .Recording || a.window.notice.len() > 0 || a.window.settings.unsaved > 0 { sh.every("clock", std.time.millis(200), .Second) }
             },
             { w, a, mut v => match w {
-                .Overlay => mluva.overlay.draw(a.overlay, mut v)
+                .Overlay(_) => mluva.overlay.draw(a.overlay, mut v)
                 .Main => v.scope("main", .Window) { mut v => mluva.window.draw(mut v, a.window) }
             } },
             { mut a, move msg, mut _cmds =>
@@ -131,7 +154,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                         let _ = try bell_in.read(mut drop)
                         shared.shown.with { mut now =>
                             a.overlay.phase = now.phase
-                            a.overlay.preview = now.preview.clone()
+                            a.overlay.hear(now.preview, std.sys.Clock.now())
                             a.overlay.level = now.level
                             a.overlay.started_ns = now.started_ns
                             a.window.live = now.clone()
@@ -144,6 +167,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                     .Hide => a.visible = false
                     .Window(m) => mluva.window.update(mut a.window, move m)
                 }
+                a.place_overlay()
                 let t = std.sys.Clock.now()
                 a.overlay.now_ns = t
                 a.window.now_ns = t
@@ -159,7 +183,8 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                     }
                 }
             },
-        ) {
+            )
+        } {
             // Only a message sent to the window itself may move its keyboard focus.
             if app.window.focus is .Some(id) {
                 app.window.focus = .None

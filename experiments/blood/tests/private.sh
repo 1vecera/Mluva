@@ -5,7 +5,7 @@ set -eu
 here=$(dirname "$(readlink -f "$0")")/..
 out=$1; shift; rm -rf "$out"; mkdir -p "$out/home/.local/state/omarchy/current/theme"; out=$(readlink -f "$out")
 run=$(mktemp -d) # short, because a socket path has little room
-trap 'rm -rf "$run"' EXIT
+trap 'for m in gvfs doc; do fusermount3 -qu "$run/$m" 2>/dev/null || :; done; rm -rf "$run"' EXIT
 theme="$HOME/.local/state/omarchy/current/theme/colors.toml"
 [ "${THEME:-}" = none ] || cp "${THEME:-$theme}" "$out/home/.local/state/omarchy/current/theme/colors.toml" 2>/dev/null || :
 cat > "$out/sway.conf" <<C
@@ -20,5 +20,5 @@ C
 unset DISPLAY WAYLAND_DISPLAY SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE
 APP="${APP:-$here/build/mluva-blood}" OUT="$out" PATH="$here/tests:$PATH" HOME="$out/home" XDG_RUNTIME_DIR="$run" \
   XDG_CONFIG_HOME="$out/home/.config" XDG_CACHE_HOME="$out/home/.cache" XDG_DATA_HOME="$out/home/.local/share" XDG_STATE_HOME="$out/home/.local/state" \
-  WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 GTK_A11Y=none GSK_RENDERER=cairo \
+  WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 GTK_A11Y=none GIO_USE_VFS=local GSK_RENDERER=cairo \
   timeout "${LIMIT:-90}" dbus-run-session -- sway -c "$out/sway.conf" >"$out/sway.log" 2>&1 || :

@@ -10,5 +10,7 @@ sleep "$(awk "BEGIN{print $HOLD/1000 - 2}")"; grim "$OUT/2-words.png"
 sleep 0.8; grim "$OUT/3-released.png"
 sleep 4; grim "$OUT/4-landed.png"
 ps -o rss=,pcpu= -p "$app" > "$OUT/usage.txt"
-"$APP" quit; sleep 1
-kill -0 "$app" 2>/dev/null && echo "still running after quit" >> "$OUT/app.log"
+"$APP" quit
+for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$app" 2>/dev/null || exit 0; sleep 0.3; done
+echo "still running three seconds after quit" >> "$OUT/app.log"
+for f in /proc/"$app"/task/*; do echo "$(cat "$f/comm") $(cat "$f/wchan")" >> "$OUT/app.log"; done
