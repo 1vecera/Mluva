@@ -1,0 +1,46 @@
+/// The control socket. A desktop key binding runs `mluva-blood press` and `mluva-blood release`,
+/// and those reach the running app here.
+namespace mluva.control
+
+@derive(Copy, Eq, Show)
+pub enum Command { Press, Release, Toggle, Cancel, Quit }
+
+pub fn parse(word: str) -> Option<Command> {
+    match word {
+        "press" => .Some(.Press)
+        "release" => .Some(.Release)
+        "toggle" => .Some(.Toggle)
+        "cancel" => .Some(.Cancel)
+        "quit" => .Some(.Quit)
+        _ => .None
+    }
+}
+
+/// `$XDG_RUNTIME_DIR` is private to the user, so the socket is too.
+pub fn path() -> str needs { std.sys.Env } {
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    "$dir/mluva-blood.sock"
+}
+
+/// Sends one command to the running app.
+pub fn send(word: str) needs { std.sys.Env, std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.unix_connect(path())?
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, std.bytes.of_str(word))?
+}
+
+/// Receives commands until `Quit`.
+pub fn serve(listener: std.os.Fd, out: std.sync.Channel<Command>) needs { std.os.Libc } {
+    loop {
+        let .Ok(fd) = (try std.os.unix_accept(listener)) else { break }
+        let buf: [u8; 16] = [0; 16]
+        let n = (try fd.read(mut buf)).ok() ?? 0
+        std.os.close_quiet(move fd)
+        let word = std.text.from_utf8_slice(buf[0..n]) catch { _ => "" }
+        if parse(word.trim()) is .Some(c) {
+            let _ = out.send(c)
+            if c is .Quit { break }
+        }
+    }
+    out.close()
+}

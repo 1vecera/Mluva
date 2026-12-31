@@ -1,0 +1,20 @@
+namespace mluva.wrap
+
+test "breaks between words and keeps the rest" {
+    let l = lines("one two three four", 9)
+    assert l.len() == 3
+    assert l[0] == "one two"
+    assert l[1] == "three"
+    assert l[2] == "four"
+}
+
+test "counts characters, not bytes, and splits a word longer than a line" {
+    let l = lines("příliš žluťoučký", 6)
+    assert l[0] == "příliš"
+    assert l[1] == "žluťou"
+    assert l[2] == "čký"
+}
+
+test "empty text has no lines" {
+    assert lines("  ", 5).len() == 0
+}

@@ -1,0 +1,119 @@
+/// `mluva-blood` runs the app; `mluva-blood press|release|toggle|cancel|quit` steers the running one.
+namespace mluva
+
+@derive(Copy, Eq)
+priv enum Win { Overlay }
+
+@derive(Copy, Eq)
+priv enum Msg { Bell, Second }
+
+/// The layer-shell request that `ui.Window.open_layer` stages for the next window of this thread.
+@repr(C) @derive(Copy)
+priv struct Layer {
+    layer: u32
+    anchors: u32
+    top: i32
+    right: i32
+    bottom: i32
+    left: i32
+    zone: i32
+    keyboard: u32
+    output: u32
+}
+
+priv extern service LayerHost {
+    fn stage(request: [Layer]) = "blood_linux_stage_layer"
+}
+
+/// Mluva's own font file beside the program, or the installed family.
+priv fn font_spec() -> str needs { std.sys.Fs, std.sys.Process } {
+    let exe = std.sys.Process.self_path() catch { _ => "" }
+    let file = std.path.join(std.path.parent(exe) catch { _ => "." }, "JetBrainsMono-Regular.ttf")
+    if std.sys.Fs.exists(file) catch { _ => false } { file } else { "JetBrains Mono" }
+}
+
+priv fn run_app() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, speech.Socket, ui.WindowHost, LayerHost } {
+    let path = mluva.control.path()
+    if (try std.os.unix_connect(path)) is .Ok(fd) {
+        std.os.close_quiet(move fd)
+        std.os.write_stderr(std.bytes.of_str("mluva-blood is already running\n"))
+        return 1
+    }
+    let _ = try std.sys.Fs.remove(path)
+    let .Ok(listener) = (try std.os.unix_listen_with_mode(path, 8, 0o600)) else { return 1 }
+    defer std.os.close_quiet(move listener)
+    let .Ok((bell_in, bell_out)) = (try std.os.unix_pair_nonblocking()) else { return 1 }
+    defer std.os.close_quiet(move bell_in)
+    defer std.os.close_quiet(move bell_out)
+    let settings = mluva.engine.Settings {
+        endpoint: std.sys.Env.var("MLUVA_BLOOD_ENDPOINT") ?? "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
+        language: std.sys.Env.var("MLUVA_BLOOD_LANGUAGE") ?? "auto"
+        microphone: std.sys.Env.var("MLUVA_BLOOD_MICROPHONE") ?? ""
+    }
+    // Read here because the environment may only be read on the main thread. It stays in memory only.
+    let key = try speech.key()
+    let commands = std.sync.Channel.unbounded<mluva.control.Command>()
+    let shared = std.sync.Mutex.new(mluva.engine.Shown {})
+    let view = mluva.overlay.State { colors: mluva.theme.load() }
+    scope {
+        let ears = fork { mluva.control.serve(listener, commands) }
+        let worker = fork { mluva.engine.run(settings, key, commands, shared, bell_out) }
+        // Bottom centre, 48 points above the edge, over every window and never focused.
+        LayerHost.stage([Layer { layer: 3, anchors: 2, top: 0, right: 0, bottom: 48, left: 0, zone: 0, keyboard: 0, output: std.u32.MAX }])
+        let r = ui.app.Runner.open<Win, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        r.font(ui.FACE_USER, font_spec(), 0)
+        let quit = false
+        let bell_fd = bell_in.borrow().raw_fd()
+        while !quit && r.next(
+            mut view,
+            { s, mut sh =>
+                sh.window_with(.Overlay, "Mluva Blood", ui.app.WindowSpec { kind: .OverlayHud {
+                    size: ui.Size { w: mluva.overlay.WIDTH, h: mluva.overlay.height(s.lines) }
+                    visible: !(s.phase is .Idle)
+                } })
+                sh.fd(bell_fd, .Bell)
+                if s.phase is .Recording { sh.every("clock", std.time.millis(200), .Second) }
+            },
+            { _w, s, mut v => mluva.overlay.draw(s, mut v) },
+            { mut s, move msg, mut _cmds =>
+                if msg is .Bell {
+                    let drop: [u8; 256] = [0; 256]
+                    let _ = try bell_in.read(mut drop)
+                    shared.with { mut now =>
+                        s.phase = now.phase
+                        s.preview = now.preview.clone()
+                        s.level = now.level
+                        s.started_ns = now.started_ns
+                        quit = now.quit
+                    }
+                }
+                s.now_ns = std.sys.Clock.now()
+            },
+        ) {}
+        commands.close()
+        let _ = try mluva.control.send("quit")
+        std.tasks.Task.join_ok(move worker)
+        std.tasks.Task.join_ok(move ears)
+    }
+    std.sync.Channel.release(move commands)
+    let _ = std.sync.Mutex.into_inner(move shared)
+    let _ = try std.sys.Fs.remove(path)
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, speech.Socket, ui.WindowHost, LayerHost } {
+        std.sys.Process.ignore_sigpipe()
+        let args = std.os.args()
+        if args.len() == 0 { return run_app() }
+        if mluva.control.parse(args[0]) is .None {
+            std.sys.Stdio.eprintln("usage: mluva-blood [press|release|toggle|cancel|quit]")
+            return 2
+        }
+        if (try mluva.control.send(args[0])).is_ok() { return 0 }
+        std.sys.Stdio.eprintln("mluva-blood is not running")
+        1
+    }
+}

@@ -1,0 +1,38 @@
+#!/bin/sh
+# Puts the pinned Blood release, wgpu-native and Blood's own `ui` source in the user's folder.
+# Nothing is installed system-wide and nothing downloaded is run before its checksum matches.
+set -eu
+here=$(dirname "$(readlink -f "$0")")
+root="$HOME/.local/share/blood"
+ver=0.0.28
+commit=c3b7430d145ebedb7248e0b92a86780d14c8c211
+mkdir -p "$root/dl"
+
+fetch() { # url file sha256
+  [ -f "$root/dl/$2" ] || curl -fsSL "$1" -o "$root/dl/$2"
+  echo "$3  $root/dl/$2" | sha256sum -c --quiet -
+}
+
+if [ ! -x "$root/$ver/blood" ]; then
+  fetch "https://github.com/anomalyco/blood/releases/download/v$ver/blood-$ver-linux-x86_64.tar.gz" \
+    "blood-$ver-linux-x86_64.tar.gz" 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+  mkdir -p "$root/$ver"
+  tar xzf "$root/dl/blood-$ver-linux-x86_64.tar.gz" -C "$root/$ver" --no-same-owner
+fi
+if [ ! -f "$root/wgpu-29/lib/libwgpu_native.so" ]; then
+  fetch https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip \
+    wgpu-linux-x86_64-release.zip 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
+  unzip -qo "$root/dl/wgpu-linux-x86_64-release.zip" -d "$root/wgpu-29"
+fi
+[ -d "$root-src" ] || git clone -q --depth 1 --branch "v$ver" https://github.com/anomalyco/blood "$root-src"
+[ "$(git -C "$root-src" rev-parse HEAD)" = "$commit" ] || { echo "unexpected Blood source commit" >&2; exit 1; }
+
+# A fetched package may not include headers outside itself, and `ui` needs wgpu's.
+# As workspace members its packages may, so their source is copied here (ignored by git).
+rm -rf "$here/../vendor"
+mkdir -p "$here/../vendor"
+for p in $(cat "$here/vendored"); do
+  mkdir -p "$here/../vendor/$(dirname "$p")"
+  cp -r "$root-src/pkg/$p" "$here/../vendor/$p"
+done
+echo "ready: $("$root/$ver/blood" --version)"

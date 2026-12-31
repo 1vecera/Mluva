@@ -1,0 +1,10 @@
+#!/bin/sh
+# Stands in for the microphone: plays the PCM file in $MLUVA_TEST_PCM at real pace, then silence.
+exec python3 -c '
+import os, sys, time
+data = open(os.environ["MLUVA_TEST_PCM"], "rb").read()
+out, step, start, i = sys.stdout.buffer, 640, time.monotonic(), 0
+while True:
+    out.write(data[i * step:(i + 1) * step].ljust(step, b"\0")); out.flush(); i += 1
+    time.sleep(max(0, start + i * 0.02 - time.monotonic()))
+'

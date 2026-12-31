@@ -1,0 +1,42 @@
+/// Word wrapping for the monospaced transcript, so the overlay can show its last lines.
+namespace mluva.wrap
+
+priv fn cells(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1 }
+    n
+}
+
+/// Splits `text` into lines of at most `width` characters, breaking inside a word only when it is longer than a line.
+pub fn lines(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    let used: u64 = 0
+    for word in text.split(" ") {
+        let n = cells(word)
+        if n == 0 { continue }
+        if used > 0 && used + 1 + n > width {
+            out.push(std.mem.replace(mut line, ""))
+            used = 0
+        }
+        if used > 0 {
+            line.push(" ")
+            used += 1
+        }
+        if n <= width {
+            line.push(word)
+            used += n
+            continue
+        }
+        for c in word.chars() {
+            if used == width {
+                out.push(std.mem.replace(mut line, ""))
+                used = 0
+            }
+            std.text.push_char(mut line, c)
+            used += 1
+        }
+    }
+    if used > 0 { out.push(line) }
+    out
+}

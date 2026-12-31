@@ -1,0 +1,7 @@
+/// Dictates PCM from standard input through `speech`. A package of its own, because only the
+/// program at the root may provide the host and the C socket.
+Package {
+    name: "speech.stream"
+    entry: "speech.stream.main"
+    deps: [Dep { name: "speech", caps: [.Env, .Process, .Stdio], allow_ffi: true }]
+}

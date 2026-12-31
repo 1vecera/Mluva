@@ -1,0 +1,49 @@
+/// The colours of the running Omarchy theme.
+namespace mluva.theme
+
+@derive(Copy)
+pub struct Colors {
+    pub background: ui.Color
+    pub text: ui.Color
+    pub border: ui.Color
+    pub accent: ui.Color
+    pub urgent: ui.Color
+}
+
+priv fn hex_color(s: str) -> Option<ui.Color> {
+    if s.len() != 7 || !s.starts_with("#") { return .None }
+    let rgb: u32 = 0
+    for i in 1..7u64 {
+        let b = s.byte(i)
+        let digit: u8 = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else if b >= 65 && b <= 70 { b - 55 } else { return .None }
+        rgb = rgb * 16 + digit.to_u32()
+    }
+    .Some(ui.Color.from_rgb(rgb, 1.0))
+}
+
+/// Reads `name = "#rrggbb"` from the theme file, or gives `fallback`.
+pub fn color(file: str, name: str, fallback: u32) -> ui.Color {
+    for line in file.lines() {
+        let parts = line.split("=")
+        if parts.len() < 2 || parts[0].trim() != name { continue }
+        let value = parts[1].trim().replace("\"", "")
+        if hex_color(value) is .Some(c) { return c }
+    }
+    ui.Color.from_rgb(fallback, 1.0)
+}
+
+pub fn from_text(file: str) -> Colors {
+    Colors {
+        background: color(file, "background", 0x2e3440)
+        text: color(file, "foreground", 0xd8dee9)
+        border: color(file, "accent", 0x81a1c1)
+        accent: color(file, "accent", 0x81a1c1)
+        urgent: color(file, "red", 0xbf616a)
+    }
+}
+
+pub fn load() -> Colors needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let text = try { std.sys.Fs.read_text("$home/.local/state/omarchy/current/theme/colors.toml")? } catch { _ => "" }
+    from_text(text)
+}

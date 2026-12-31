@@ -1,0 +1,97 @@
+/// The recording overlay: a breathing light, the time, and the last lines of what was heard.
+namespace mluva.overlay
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Idle, Preparing, Recording, Processing, Failed }
+
+pub struct State {
+    pub phase: Phase = .Idle
+    pub preview: str = ""
+    pub level: f32 = 0.0
+    pub started_ns: u64 = 0
+    pub now_ns: u64 = 0
+    pub lines: u64 = 5
+    pub opacity: f32 = 0.82
+    pub colors: mluva.theme.Colors
+}
+
+pub const WIDTH: f32 = 500.0
+priv const LINE: f32 = 22.0
+priv const HEADER: f32 = 20.0
+priv const BREATH_NS: u64 = 3_400_000_000
+
+pub fn height(lines: u64) -> f32 { HEADER + 20.0 + LINE * lines.to_f32() }
+
+priv fn status(p: Phase) -> str {
+    match p {
+        .Preparing => "Preparing microphone…"
+        .Processing => "Transcribing…"
+        .Failed => "Dictation failed"
+        .Idle | .Recording => ""
+    }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Minutes and seconds, as `00:07`.
+pub fn clock(elapsed_ns: u64) -> str {
+    let s = elapsed_ns / 1_000_000_000
+    "${two(s / 60)}:${two(s % 60)}"
+}
+
+/// The light is one filled shape whose edge yields as it breathes, the same curve as `RecordingLight.qml`.
+priv fn paint_light(mut c: ui.canvas.Ctx, t_ns: u64, active: bool, ink: ui.Color) {
+    let two_pi: f32 = 6.2831855
+    let phase = (t_ns % BREATH_NS).to_f32() / BREATH_NS.to_f32() * two_pi
+    let radius: f32 = if active { 6.4 - 1.6 * std.f32.cos(phase) } else { 3.0 }
+    let sway = std.f32.sin(phase) * std.f32.sin(phase)
+    let cx = c.bounds.x + c.bounds.w / 2.0
+    let cy = c.bounds.y + c.bounds.h / 2.0
+    let center = ui.canvas.Pt { x: cx, y: cy }
+    let last = center
+    for i in 0..=48u64 {
+        let a = i.to_f32() / 48.0 * two_pi
+        let wobble: f32 = if active { sway * (0.07 * std.f32.sin(3.0 * a + phase) + 0.035 * std.f32.sin(5.0 * a - 2.0 * phase)) } else { 0.0 }
+        let p = ui.canvas.Pt { x: cx + radius * (1.0 + wobble) * std.f32.cos(a), y: cy + radius * (1.0 + wobble) * std.f32.sin(a) }
+        if i > 0 { c.tri(center, last, p, ink.with_alpha(0.84), ink.with_alpha(0.3), ink.with_alpha(0.3), 0) }
+        last = p
+    }
+}
+
+pub fn draw<Msg>(s: State, mut v: ui.View<Msg>) {
+    let mono = ui.Font { face: ui.FACE_USER, explicit_face: true, size_pt: 14.0, line_height: LINE }
+    let text = v.style(ui.Style { color: .Some(s.colors.text), font: mono, ..ui.Style.plain() })
+    let recording = s.phase is .Recording
+    let ink = if recording || s.phase is .Failed { s.colors.urgent } else { s.colors.accent }
+    v.col("overlay", ui.Box { w: .Fixed(WIDTH) }) { mut v =>
+        v.row("header", ui.Box { h: .Fixed(HEADER), gap: 8.0, align: .Center }) { mut v =>
+            v.canvas("light", ui.Size { w: 20.0, h: 20.0 }) { mut c, t => paint_light(mut c, t.ns, recording, ink) }
+            v.text("status", status(s.phase), text)
+            v.rect("gap", ui.Box {})
+            if recording { v.text("time", clock(s.now_ns - std.num.min(s.started_ns, s.now_ns)), text) }
+        }
+        let panel = v.style(ui.Style {
+            bg: .Some(s.colors.background.with_alpha(s.opacity)), border: .Some(s.colors.border), border_w: 1.0
+            clip_children: true, ..ui.Style.plain()
+        })
+        v.stack("panel", ui.Box { h: .Fixed(height(s.lines) - HEADER), style: panel }) { mut v =>
+            v.col("lines", ui.Box { pad: ui.Insets.all(10.0) }) { mut v =>
+                let cell = v.measure_text("M", mono)
+                let width = if cell > 0.0 { ((WIDTH - 20.0) / cell).to_u64() } else { 56 }
+                let all = mluva.wrap.lines(s.preview, width)
+                let first = if all.len() > s.lines { all.len() - s.lines } else { 0 }
+                // A line keeps its number as its key, so a new line slides the older ones up.
+                let slide = v.style(ui.Style { color: .Some(s.colors.text), font: mono, animate: true, fade_enter: true, ..ui.Style.plain() })
+                for i in first..all.len() {
+                    v.row_ix(i, ui.Box { h: .Fixed(LINE) }) { mut v => v.text("t", all[i], slide) }
+                }
+            }
+            if recording {
+                let bar = v.style(ui.Style.plain().with_bg(s.colors.accent))
+                v.col("level", ui.Box { h: .Fill, justify: .End }) { mut v =>
+                    v.rect("bar", ui.Box { w: .Fixed((WIDTH - 2.0) * s.level), h: .Fixed(2.0), style: bar })
+                }
+            }
+        }
+    }
+}

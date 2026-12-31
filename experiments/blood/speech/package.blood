@@ -1,0 +1,15 @@
+/// Mluva's speech client: streams 16 kHz, 16-bit mono PCM to ElevenLabs Scribe realtime and
+/// returns text. The system's libcurl carries the encrypted WebSocket through `websocket.c`.
+Package {
+    name: "speech"
+    caps: [.Env, .Process, .Stdio]
+    test_caps: [.Scheduler]
+    ffi: Ffi {
+        symbols: ["mluva_ws_*"]
+        common: Link {
+            c_sources: ["websocket.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["curl"]
+        }
+    }
+}

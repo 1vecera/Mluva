@@ -1,0 +1,124 @@
+/// The pure parts, against the cases of the Rust client's `tests/realtime.rs` and
+/// `tests/fixtures/released-providers.json`.
+namespace speech
+
+test "realtime_url matches the released addresses" {
+    let v2 = "scribe_v2_realtime"
+    let fixed = "audio_format=pcm_16000&commit_strategy=manual"
+    assert realtime_url("ws://127.0.0.1:7/path", "auto", v2)
+        == "ws://127.0.0.1:7/path?model_id=scribe_v2_realtime&$fixed&include_language_detection=true"
+    assert realtime_url("ws://127.0.0.1:7/path", "language with 🙂", v2)
+        == "ws://127.0.0.1:7/path?model_id=scribe_v2_realtime&$fixed&language_code=language+with+%F0%9F%99%82"
+    assert realtime_url("wss://service.example/path?x=1&x=2&blank=&model_id=old", "zh_CN", v2)
+        == "wss://service.example/path?x=2&blank=&model_id=scribe_v2_realtime&$fixed&language_code=zh_CN"
+    let old = "ws://localhost/?language_code=eng&include_language_detection=false&audio_format=old#fragment"
+    assert realtime_url(old, "auto", v2)
+        == "ws://localhost/?include_language_detection=true&audio_format=pcm_16000&model_id=scribe_v2_realtime&commit_strategy=manual#fragment"
+    assert realtime_url(old, "ces", v2)
+        == "ws://localhost/?language_code=ces&audio_format=pcm_16000&model_id=scribe_v2_realtime&commit_strategy=manual#fragment"
+}
+
+test "the realtime model follows the batch model" {
+    assert realtime_model("scribe_v3") == "scribe_v3_live"
+    assert realtime_model("scribe_v2") == "scribe_v2_realtime"
+}
+
+test "only plain WebSocket addresses are accepted" {
+    check_url("wss://api.elevenlabs.io/v1")?
+    check_url("ws://localhost:7?a=b@c")?
+    for bad in ["https://example.com", "ws://", "wss:///path", "ws://user:password@example.com"] {
+        assert (try check_url(bad)).is_err()
+    }
+}
+
+test "audio messages carry base64 and an optional commit" {
+    assert audio_message([0u8, 1, 254, 255], false) == r#"{"message_type":"input_audio_chunk","audio_base_64":"AAH+/w=="}"#
+    assert audio_message([], true) == r#"{"message_type":"input_audio_chunk","audio_base_64":"","commit":true}"#
+}
+
+priv fn handshake(message: str) -> str {
+    session_id(std.bytes.of_str(message)) catch { Error { message: reason } => reason }
+}
+
+test "the handshake accepts a session and hides what the service says" {
+    assert handshake(r#"{"message_type":"session_started","session_id":"s-1"}"#) == "s-1"
+    assert handshake("[]") == "ElevenLabs returned an invalid realtime transcription event."
+    assert handshake("not json") == "ElevenLabs returned an invalid realtime transcription event."
+    assert handshake(r#"{"message_type":"session_started","session_id":""}"#) == "ElevenLabs returned an invalid realtime session response."
+    assert handshake(r#"{"message_type":"partial_transcript","text":"private"}"#) == "ElevenLabs did not confirm that realtime transcription was ready."
+    assert handshake(r#"{"message_type":"quota_exceeded","error":"private"}"#) == "ElevenLabs realtime transcription is rate limited."
+    assert handshake(r#"{"message_type":"scribe_auth_error","error":"private"}"#) == "ElevenLabs rejected realtime transcription authentication."
+}
+
+priv fn decoded(message: str) -> Option<Event> { decode(std.bytes.of_str(message)) }
+
+test "messages become events" {
+    assert decoded(r#"{"message_type":"partial_transcript","text":" Dobr\u00fd "}"#) == .Some(.Partial("Dobrý"))
+    assert decoded(r#"{"message_type":"final_transcript","text":"den"}"#) == .Some(.Partial("den"))
+    assert decoded(r#"{"message_type":"committed_transcript","text":" complete "}"#) == .Some(.Committed("complete"))
+    assert decoded(r#"{"message_type":"committed_transcript_with_timestamps","language_code":"ces"}"#) == .None
+    assert decoded(r#"{"message_type":"something_new"}"#) == .None
+    let invalid = Option.Some(Event.Failed("ElevenLabs returned an invalid realtime transcription event."))
+    assert decoded(r#"{"message_type":"partial_transcript","text":7}"#) == invalid
+    assert decoded(r#"{"text":"no type"}"#) == invalid
+    let failed = Option.Some(Event.Failed("ElevenLabs realtime transcription failed."))
+    assert decoded(r#"{"message_type":"input_error","text":"private"}"#) == failed
+    assert decoded(r#"{"message_type":"other","error":"private"}"#) == failed
+}
+
+test "a transcript joins committed segments and the volatile end" {
+    let t = Transcript.new()
+    t.apply(.Partial("hel"))
+    assert t.text() == "hel"
+    t.apply(.Committed(" hello\u{1f}"))
+    t.apply(.Committed("  "))
+    t.apply(.Partial("\u{a0}wor "))
+    assert t.committed == "hello"
+    assert t.text() == "hello wor"
+    t.apply(.Failed("gone"))
+    t.apply(.Closed)
+    assert t.text() == "hello wor"
+    t.apply(.Committed("world"))
+    assert t == Transcript { committed: "hello world", volatile: "" }
+}
+
+test "a commit follows every 25 seconds of audio and the final one is not doubled" {
+    let c = Commits {}
+    assert c.needs_final(0)
+    assert !c.add_audio(COMMIT_INTERVAL_BYTES - 2)
+    assert c.add_audio(2)
+    c.commit()
+    assert !c.needs_final(0)
+    assert !c.settled()
+    c.answered = 1
+    assert !c.settled()
+    c.finishing = true
+    assert c.settled()
+    c.add_audio(2)
+    assert c.needs_final(0)
+}
+
+test "without a keyring the key comes from the first variable that has one" {
+    provide { std.sys.Process.Test, std.sys.Env.Test } {
+        assert (try key()).is_err()
+        std.sys.Env.Test.set("ELEVEN_LABS_STT_TOKEN", "third")
+        std.sys.Env.Test.set("ELEVENLABS_API_KEY", " ")
+        assert key()? == "third"
+        std.sys.Env.Test.set("DAS_ITEM_ELEVEN_LABS_API_KEY__CREDENTIAL", "second")
+        assert key()? == "second"
+    }
+}
+
+test "a worker can open a session and gets a plain failure" {
+    provide { std.tasks.PoolTasks, Socket } {
+        scope {
+            let worker = fork {
+                let session = open("ws://127.0.0.1:1/realtime", "synthetic-key")?
+                session.close()
+            }
+            let result = worker.join()
+            assert result.is_err()
+            if result is .Err(Error { message }) { assert message == UNREACHABLE }
+        }
+    }
+}

@@ -1,0 +1,89 @@
+/// `speech.stream [ENDPOINT] [LANGUAGE] [BATCH_MODEL] < audio.pcm`: dictates raw 16 kHz, 16-bit mono PCM at
+/// the pace of speech and prints what comes back.
+namespace speech.stream
+
+priv const CHUNK_BYTES: u64 = 3_200
+priv const CHUNK_NS: u64 = 100_000_000
+priv const FINAL_NS: u64 = 8_000_000_000
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, speech.Socket } {
+        std.sys.Process.ignore_sigpipe()
+        run() catch {
+            speech.Error { message } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("Standard input or output failed.")
+                return 1
+            }
+        }
+    }
+    0
+}
+
+priv fn run() needs { std.sys.Env, std.sys.Process, std.sys.Stdio, speech.Socket } fails { speech.Error, std.sys.IoError } {
+    let args = std.os.args()
+    let endpoint = args.get_cloned(0) ?? speech.REALTIME_ENDPOINT.clone()
+    let language = args.get_cloned(1) ?? "auto"
+    let model = speech.realtime_model(args.get_cloned(2) ?? "scribe_v3")
+    let session = speech.open(speech.realtime_url(endpoint, language, model), speech.key()?)?
+    defer session.close()
+    std.sys.Stdio.write_out("final: ${dictate(mut session)?}\n")?
+}
+
+priv fn dictate(mut session: speech.Session) -> str needs { std.sys.Stdio, speech.Socket } fails { speech.Error, std.sys.IoError } {
+    let transcript = speech.Transcript.new()
+    let started = std.perf.now_ns()
+    let heard = false
+    let sent: u64 = 0
+    while true {
+        let chunk = read_chunk()?
+        if chunk.is_empty() { break }
+        session.send(chunk.view_of(), false)?
+        sent += 1
+        let due = started + sent * CHUNK_NS
+        while std.perf.now_ns() < due {
+            if show(mut session, mut transcript, due)? && !heard {
+                heard = true
+                let waited = (std.perf.now_ns() - started) / 1_000_000
+                std.sys.Stdio.eprintln("first text after $waited ms")
+            }
+        }
+    }
+    session.send([], true)?
+    let deadline = std.perf.now_ns() + FINAL_NS
+    while !session.settled() {
+        if std.perf.now_ns() >= deadline {
+            fail speech.Error { message: "ElevenLabs did not return a committed realtime transcript in time." }
+        }
+        show(mut session, mut transcript, deadline)?
+    }
+    transcript.text()
+}
+
+/// Up to 100 ms of audio from standard input; empty at its end. Half a sample at the end is dropped.
+priv fn read_chunk() -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.new()
+    while chunk.len() < CHUNK_BYTES {
+        if std.sys.Stdio.read_in_max(mut chunk, CHUNK_BYTES - chunk.len())? == 0 { break }
+    }
+    if chunk.len() % 2 != 0 { chunk.truncate(chunk.len() - 1) }
+    chunk
+}
+
+/// Waits for one event until `until` and prints it; true when it was text.
+priv fn show(mut session: speech.Session, mut transcript: speech.Transcript, until: u64) -> bool needs { std.sys.Stdio, speech.Socket } fails { speech.Error, std.sys.IoError } {
+    let now = std.perf.now_ns()
+    let left = if now < until { (until - now) / 1_000_000 + 1 } else { 0 }
+    let .Some(event) = session.poll(left) else { return false }
+    transcript.apply(event)
+    match event {
+        .Partial(text) => std.sys.Stdio.write_out("partial: $text\n")?
+        .Committed(text) => std.sys.Stdio.write_out("committed: $text\n")?
+        .Failed(message) => fail speech.Error { message: message.clone() }
+        .Closed => fail speech.Error { message: "The realtime connection is closed." }
+    }
+    true
+}

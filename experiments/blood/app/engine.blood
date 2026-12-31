@@ -1,0 +1,165 @@
+/// The dictation worker: it owns the microphone, the transcription and the delivery,
+/// and shows its progress to the window through `Shared`.
+namespace mluva.engine
+
+
+/// What the window reads. The worker changes it and then rings `Bell`.
+pub struct Shown {
+    pub phase: mluva.overlay.Phase = .Idle
+    pub preview: str = ""
+    pub level: f32 = 0.0
+    pub started_ns: u64 = 0
+    pub quit: bool = false
+}
+
+pub struct Settings {
+    pub endpoint: str = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
+    pub language: str = "auto"
+    pub model: str = "scribe_v3_live"
+    /// The PipeWire source; empty means the system default.
+    pub microphone: str = ""
+}
+
+priv const CHUNK_NS: u64 = 40_000_000
+priv const FINISH_NS: u64 = 15_000_000_000
+priv const FAILED_NS: u64 = 4_000_000_000
+
+/// The loudness of signed 16-bit samples, from 0 to 1.
+pub fn level(pcm: [u8]) -> f32 {
+    let n = pcm.len() / 2
+    if n == 0 { return 0.0 }
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let raw = pcm[2 * i].to_i64() + pcm[2 * i + 1].to_i64() * 256
+        let v = (if raw >= 32768 { raw - 65536 } else { raw }).to_f64() / 32768.0
+        sum += v * v
+    }
+    std.num.min(std.f64.sqrt(sum / n.to_f64()).to_f32(), 1.0)
+}
+
+priv fn show(state: std.sync.Mutex<Shown>, bell: std.os.Fd, change: (mut Shown) -> ()) needs { std.os.Libc } {
+    state.with { mut s => change(mut s) }
+    let _ = try std.os.write_all(bell, [1])
+}
+
+priv fn record(settings: Settings) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("pw-record")
+    cmd.args = ["--rate", "16000", "--channels", "1", "--format", "s16", "--latency", "20ms"]
+    if !settings.microphone.is_empty() {
+        cmd.args.push("--target")
+        cmd.args.push(settings.microphone.clone())
+    }
+    cmd.args.push("--raw")
+    cmd.args.push("-")
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+    })?
+}
+
+@derive(Copy, Eq)
+priv enum Ending { Finished, Cancelled, Quit }
+
+/// One dictation, from the key press to the inserted text. Returns the words, or `.None` when cancelled.
+priv fn dictate(
+    settings: Settings, key: Result<str, speech.Error>, commands: std.sync.Channel<mluva.control.Command>, state: std.sync.Mutex<Shown>, bell: std.os.Fd, mut quit: bool,
+) -> Option<str> needs { std.os.Libc, std.sys.Process, std.sys.Clock, speech.Socket } fails { speech.Error } {
+    show(state, bell) { mut s =>
+        s.phase = .Preparing
+        s.preview = ""
+        s.level = 0.0
+    }
+    let open_key = match key {
+        .Ok(k) => k.clone()
+        .Err(e) => fail e.clone()
+    }
+    // The microphone starts first: what is said while the connection opens waits in its pipe.
+    let mic = record(settings) catch { _ => fail speech.Error { message: "The microphone could not be opened." } }
+    let ending: Ending = .Finished
+    let words = speech.Transcript.new()
+    let result: Result<(), speech.Error> = try {
+        let started = std.sys.Clock.now()
+        show(state, bell) { mut s =>
+            s.phase = .Recording
+            s.started_ns = started
+        }
+        let session = speech.open(speech.realtime_url(settings.endpoint, settings.language, settings.model), open_key)?
+        defer speech.Session.close(move session)
+        let pcm = std.bytes.Bytes.new()
+        loop {
+            pcm.clear()
+            let _ = try mic.read_stdout_within(mut pcm, CHUNK_NS)
+            if !pcm.is_empty() { session.send(pcm.view_of(), false)? }
+            hear(mut session, mut words, 0)?
+            let loud = level(pcm.view_of())
+            show(state, bell) { mut s =>
+                s.level = loud
+                s.preview = words.text()
+            }
+            match commands.try_recv() {
+                .Ok(.Release) | .Ok(.Toggle) => break
+                .Ok(.Cancel) => {
+                    ending = .Cancelled
+                    break
+                }
+                .Ok(.Quit) | .Err(.Closed) => {
+                    ending = .Quit
+                    break
+                }
+                .Ok(.Press) | .Err(.Empty) => ()
+            }
+        }
+        if ending is .Finished {
+            show(state, bell) { mut s => s.phase = .Processing }
+            session.send([], true)?
+            let deadline = std.sys.Clock.now() + FINISH_NS
+            while !session.settled() {
+                if std.sys.Clock.now() > deadline { fail speech.Error { message: "The transcription did not finish in time." } }
+                hear(mut session, mut words, 100)?
+                show(state, bell) { mut s => s.preview = words.text() }
+            }
+        }
+    }
+    std.sys.IoChild.abort(move mic)
+    quit = ending is .Quit
+    result?
+    if ending is .Finished { .Some(words.text()) } else { .None }
+}
+
+priv fn hear(mut session: speech.Session, mut words: speech.Transcript, wait_ms: u64) needs { speech.Socket } fails { speech.Error } {
+    let wait = wait_ms
+    while session.poll(wait) is .Some(e) {
+        if e is .Failed(message) { fail speech.Error { message: message.clone() } }
+        words.apply(e)
+        wait = 0
+    }
+}
+
+/// Runs until the command channel closes or `quit` arrives.
+pub fn run(settings: Settings, key: Result<str, speech.Error>, commands: std.sync.Channel<mluva.control.Command>, state: std.sync.Mutex<Shown>, bell: std.os.Fd)
+needs { std.os.Libc, std.sys.Process, std.sys.Clock, speech.Socket } {
+    let quit = false
+    while !quit {
+        let c = commands.recv() catch { _ => .Quit }
+        match c {
+            .Quit => quit = true
+            .Release | .Cancel => ()
+            .Press | .Toggle => match try dictate(settings, key, commands, state, bell, mut quit) {
+                .Ok(.Some(text)) => {
+                    show(state, bell) { mut s => s.phase = .Idle }
+                    if !text.trim().is_empty() { let _ = mluva.deliver.insert(text) }
+                }
+                .Ok(.None) => show(state, bell) { mut s => s.phase = .Idle }
+                .Err(speech.Error { message: why }) => {
+                    std.os.write_stderr(std.bytes.of_str("mluva-blood: $why\n"))
+                    show(state, bell) { mut s =>
+                        s.phase = .Failed
+                        s.preview = why.clone()
+                    }
+                    std.sys.Clock.sleep(std.time.nanos(FAILED_NS))
+                    show(state, bell) { mut s => s.phase = .Idle }
+                }
+            }
+        }
+    }
+    show(state, bell) { mut s => s.quit = true }
+}

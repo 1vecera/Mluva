@@ -1,0 +1,13 @@
+namespace mluva.overlay
+
+test "the clock shows minutes and seconds" {
+    assert clock(0) == "00:00"
+    assert clock(67_900_000_000) == "01:07"
+}
+
+test "theme colours come from the file, with a fallback" {
+    let red = mluva.theme.color("red = \"#ff0000\"\n", "red", 0)
+    assert red.r > 0.99 && red.g < 0.01
+    let none = mluva.theme.color("", "red", 0x0000ff)
+    assert none.b > 0.99
+}
