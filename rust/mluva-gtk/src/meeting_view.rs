@@ -369,10 +369,8 @@ impl MeetingPage {
             duration(meeting.duration_seconds),
             if retained { " · recovery audio" } else { "" }
         );
-        let row = adw::ExpanderRow::builder()
-            .title(&title)
-            .subtitle(&subtitle)
-            .build();
+        let row = adw::ExpanderRow::new();
+        crate::document_layout::plain_text(&row, &title, &subtitle);
         let title_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         margins(&title_box, 12);
         let entry = gtk::Entry::builder()
@@ -453,14 +451,13 @@ impl MeetingPage {
             },
         ));
         row.add_row(&notes);
-        let transcript = adw::ExpanderRow::builder()
-            .title("Transcript")
-            .subtitle(if preview.is_empty() {
-                "Transcription has not completed".into()
-            } else {
-                preview.chars().take(100).collect::<String>()
-            })
-            .build();
+        let transcript = adw::ExpanderRow::new();
+        let excerpt = if preview.is_empty() {
+            "Transcription has not completed".into()
+        } else {
+            preview.chars().take(100).collect::<String>()
+        };
+        crate::document_layout::plain_text(&transcript, "Transcript", &excerpt);
         transcript.add_row(&text_block(
             "Full transcript",
             if meeting.transcript.is_empty() {

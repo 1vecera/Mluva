@@ -291,10 +291,12 @@ impl PersonalizationPage {
                 .as_ref()
                 .map(|value| format!(" · typed {value}"))
                 .unwrap_or_default();
-            let row = adw::ExpanderRow::builder()
-                .title(format!("snippet {}", item.trigger))
-                .subtitle(format!("{scope}{typed}"))
-                .build();
+            let row = adw::ExpanderRow::new();
+            crate::document_layout::plain_text(
+                &row,
+                &format!("snippet {}", item.trigger),
+                &format!("{scope}{typed}"),
+            );
             let expansion = gtk::Label::builder()
                 .label(&item.expansion)
                 .xalign(0.0)
@@ -468,10 +470,9 @@ fn clear(list: &gtk::ListBox) {
     }
 }
 fn action(title: &str, subtitle: &str) -> adw::ActionRow {
-    adw::ActionRow::builder()
-        .title(title)
-        .subtitle(subtitle)
-        .build()
+    let row = adw::ActionRow::new();
+    crate::document_layout::plain_text(&row, title, subtitle);
+    row
 }
 fn button(label: &str, class: &str) -> gtk::Button {
     let button = gtk::Button::builder()
