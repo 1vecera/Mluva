@@ -19,6 +19,8 @@ pub enum Ask {
     Agent(mluva.agent.Ask)
     /// The settings page changed something of the agents'.
     Tell(mluva.agent.Msg)
+    Models(mluva.models.Ask)
+    StopDownload
 }
 
 pub enum Msg {

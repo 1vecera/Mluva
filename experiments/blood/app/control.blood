@@ -58,6 +58,7 @@ pub fn obey(a: mluva.engine.Shared, word: str, bell: std.os.Fd) -> bool needs { 
         .Some(.Record(c)) => {
             if c is .Press { a.pressed.store(std.sys.Clock.now(), .Relaxed) }
             if c is .Release && !mluva.keys.ends(a.pressed.load(.Relaxed), std.sys.Clock.now()) { return true }
+            if c is .Cancel | .Quit { a.cut.store(true, .Relaxed) }
             let _ = a.orders.send(order(c))
             if c is .Quit { return false }
         }

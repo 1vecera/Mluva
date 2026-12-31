@@ -22,6 +22,7 @@ fn Section.name(s: Section) -> str {
 pub enum Change {
     Provider(str)
     Model(str)
+    Device(str)
     Mode(u64)
     Language(str)
     AzureRegion(str)
@@ -67,11 +68,13 @@ pub enum Msg {
     Step(u64)
     Finish
     Agent(mluva.agent.Msg)
+    Models(mluva.models.Act)
 }
 
 pub struct State {
     pub section: Section = .Speech
     /// What the page shows; the desk has saved it unless `unsaved` is set.
+    pub models: mluva.models.State = mluva.models.State {}
     /// The microphones that are plugged in, once somebody looked.
     pub devices: desktop.Devices = desktop.Devices { microphones: [], outputs: [] }
     pub config: store.Config = store.Config {}
@@ -120,6 +123,7 @@ fn apply(mut c: store.Config, change: Change) {
             // Each cloud service keeps its own model; ElevenLabs is the only one with a choice.
             for m in speech.models(id) { if m.is_default { c.transcription_model = m.id.clone() } }
         }
+        .Device(d) => c.local_device = d.clone()
         .Model(m) => if c.transcription_provider == "local" { c.local_model = m.clone() } else { c.transcription_model = m.clone() }
         .Mode(i) => c.transcription_mode = if i == 0 { "realtime" } else { "batch" }
         .Language(code) => c.language_code = code.clone()
@@ -147,12 +151,14 @@ fn apply(mut c: store.Config, change: Change) {
 pub fn update(mut s: State, move m: Msg, now_ns: u64, mut asks: Vec<mluva.window.Ask>) {
     match move m {
         .Go(section) => {
+            if section is .Speech { asks.push(.Models(.Look { config: s.config.clone() })) }
             if section is .Recording { asks.push(.Agent(.Job(.Devices))) }
             s.section = section
             if section is .Words { asks.push(.Library(.OwnWords)) }
         }
         .Set(change) => {
             apply(mut s.config, change)
+            if change is .Device(_) | .Provider(_) | .Model(_) { asks.push(.Models(.Look { config: s.config.clone() })) }
             if typed(change) { s.unsaved = now_ns } else { s.save(mut asks) }
         }
         .FindLanguage(t) => s.find_language = move t
@@ -182,6 +188,15 @@ pub fn update(mut s: State, move m: Msg, now_ns: u64, mut asks: Vec<mluva.window
         }
         .Why => s.why = !s.why
         .Agent(m) => asks.push(.Tell(move m))
+        .Models(act) => match act {
+            .Install => {
+                s.models.busy = true
+                s.models.said = ""
+                asks.push(.Models(.Install { config: s.config.clone() }))
+            }
+            .Remove => asks.push(.Models(.Remove { config: s.config.clone() }))
+            .Cancel => asks.push(.StopDownload)
+        }
         .Step(n) => s.step = n
         .Finish => {
             apply(mut s.config, .Welcomed)
@@ -264,6 +279,7 @@ pub fn speech_choices(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
                 mluva.look.field(mut v, l, "name", "LITELLM_API_KEY", c.transcription_api_key_env, .Fixed(300.0), { move t => .Set(.KeyName(move t)) })
             }
         }
+        "local" => mluva.models.draw(mut v, l, s.models, c)
         _ => ()
     }
     if c.is_cloud_provider() { mode(mut v, l, s) }

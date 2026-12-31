@@ -65,6 +65,13 @@ pub struct Shared {
     /// When the recording key last went down.
     pub pressed: std.sync.Atomic<u64>
     pub recordings: str
+    pub home: mluva.models.Home
+    /// A model is being loaded, and the wish to stop recognising.
+    pub loading: std.sync.Atomic<bool>
+    pub cut: std.sync.Atomic<bool>
+    /// The bytes of a model that arrived, and the wish to stop its download.
+    pub fetched: std.sync.Atomic<u64>
+    pub fetch_stop: std.sync.Atomic<bool>
 }
 
 pub fn Shared.release(move a: Shared) needs { std.os.Libc } {
@@ -81,6 +88,8 @@ pub fn Shared.release(move a: Shared) needs { std.os.Libc } {
 priv const CHUNK_NS: u64 = 40_000_000
 priv const FIRST_SOUND_NS: u64 = 3_000_000_000
 priv const FINISH_NS: u64 = 15_000_000_000
+/// How often an idle model is looked at.
+priv const IDLE_NS: u64 = 10_000_000_000
 priv const FAILED_NS: u64 = 4_000_000_000
 
 /// The loudness of signed 16-bit samples, from 0 to 1.
@@ -253,9 +262,29 @@ pub fn route_name(provider: str, model: str, live: bool) -> str {
 
 priv fn milliseconds(ns: u64) -> i64 { (ns / 1_000_000).to_i64() }
 
+/// Recognises a whole recording: here with a model on this computer, or at a service.
+priv fn recognise(a: Shared, mut brain: Brain, setup: speech.Setup, config: store.Config, pcm: [u8]) -> speech.Heard
+needs { speech.Socket, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Random } fails { speech.Error } {
+    if setup.provider != "local" { return speech.transcribe(setup, pcm)? }
+    a.cut.store(false, .Relaxed)
+    brain.fit(a.home, config)
+    brain.model.transcribe(pcm, setup.language, a.cut, a.loading)?
+}
+
+/// The model on this computer that is loaded, or would be.
+linear struct Brain { model: local.Recogniser, name: str }
+
+priv fn brain_name(c: store.Config) -> str { "${c.local_model} ${c.local_device}" }
+
+priv fn Brain.fit(mut b: Brain, home: mluva.models.Home, c: store.Config) needs { std.sys.Process } {
+    if b.name == brain_name(c) { return }
+    b.name = brain_name(c)
+    local.Recogniser.close(std.mem.replace(mut b.model, local.Recogniser.new(mluva.models.options(home, c))))
+}
+
 /// One dictation, from the key to the desk. Returns whether the app should quit.
-priv fn dictate(a: Shared, bell: std.os.Fd, goal: Goal, conversation: str) -> bool
-needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, speech.Socket } fails { speech.Error } {
+priv fn dictate(a: Shared, mut brain: Brain, bell: std.os.Fd, goal: Goal, conversation: str) -> bool
+needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, speech.Socket } fails { speech.Error } {
     show(a, bell) { mut s =>
         s.phase = .Preparing
         s.preview = ""
@@ -282,7 +311,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
         .Ok(speech.Heard { text: text.clone(), language: setup.language.clone() })
     } else {
         show(a, bell) { mut s => s.phase = .Processing }
-        try { speech.transcribe(setup, sound.pcm)? }
+        try { recognise(a, mut brain, setup, config, sound.pcm)? }
     }
     let _ = a.desk.send(.Finished(Take {
         session: (try std.Uuid.v4()).ok().map({ move u => u.text() }) ?? ""
@@ -302,7 +331,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
 }
 
 /// Recognises a kept recording again; the desk replaces the words of its history entry.
-priv fn retry(a: Shared, bell: std.os.Fd, id: str, file: str) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, speech.Socket } {
+priv fn retry(a: Shared, mut brain: Brain, bell: std.os.Fd, id: str, file: str) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, speech.Socket } {
     show(a, bell) { mut s =>
         s.phase = .Processing
         s.preview = ""
@@ -313,7 +342,7 @@ priv fn retry(a: Shared, bell: std.os.Fd, id: str, file: str) needs { std.os.Lib
     let heard: Result<speech.Heard, speech.Error> = try {
         let bytes = std.sys.Fs.read(file) catch { _ => fail failed("Retained audio no longer exists") }
         let .Some(pcm) = mluva.wav.samples(bytes) else { fail failed("The kept recording is not a sound file Mluva wrote.") }
-        speech.transcribe(setup, pcm)?
+        recognise(a, mut brain, setup, config, pcm)?
     }
     let _ = a.desk.send(.Finished(Take {
         session: "", config: config.clone(), heard, file: file.clone(), route: route_name(setup.provider, setup.model, false)
@@ -322,17 +351,26 @@ priv fn retry(a: Shared, bell: std.os.Fd, id: str, file: str) needs { std.os.Lib
 }
 
 /// Runs until `Quit` or until the orders end.
-pub fn run(a: Shared, bell: std.os.Fd) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, speech.Socket } {
+pub fn run(a: Shared, bell: std.os.Fd) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, speech.Socket } {
     let quit = false
+    let first = a.config.with { mut c => c.clone() }
+    let brain = Brain { model: local.Recogniser.new(mluva.models.options(a.home, first)), name: brain_name(first) }
     while !quit {
-        let order = a.orders.recv() catch { _ => .Quit }
+        let order: Order = match a.orders.recv_timeout(IDLE_NS) {
+            .Ok(o) => o.clone()
+            .Err(.Closed) => .Quit
+            .Err(_) => {
+                brain.model.rest()
+                continue
+            }
+        }
         let done: Result<bool, speech.Error> = try {
             match order {
                 .Quit => true
-                .Toggle(goal) => dictate(a, bell, goal, "")?
-                .Continue(id) => dictate(a, bell, .Copy, id)?
+                .Toggle(goal) => dictate(a, mut brain, bell, goal, "")?
+                .Continue(id) => dictate(a, mut brain, bell, .Copy, id)?
                 .Retry { id, file } => {
-                    retry(a, bell, id, file)
+                    retry(a, mut brain, bell, id, file)
                     false
                 }
                 .Release | .Cancel => false
@@ -353,5 +391,7 @@ pub fn run(a: Shared, bell: std.os.Fd) needs { std.os.Libc, std.sys.Fs, std.sys.
             }
         }
     }
+    let Brain { model, .. } = move brain
+    local.Recogniser.close(move model)
     show(a, bell) { mut s => s.quit = true }
 }
