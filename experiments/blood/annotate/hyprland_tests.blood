@@ -110,6 +110,7 @@ test "focus events keep the class and drop the title" {
 }
 
 test "only a running Hyprland on Linux is found" {
+    if !(std.os.target() is .Linux) { std.test.skip("Hyprland is a Linux desktop"); return }
     assert((try desktop("", "abc")).is_err() && (try desktop("/run", "a/b")).is_err())
     assert(desktop("/run", "abc")?.socket == "/run/hypr/abc/.socket.sock")
 }

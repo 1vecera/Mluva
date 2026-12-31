@@ -157,7 +157,7 @@ test "each service gets its own form and key and its words come back" {
             assert request.get("method")?.as_str() == .Some("POST")
             assert fields(request)? == form
             assert request.get("headers")?.get(header)?.as_str() == .Some(value.clone())
-            assert request.get("headers")?.get("user-agent")?.as_str() == .Some("MluvaLinux/2.5.3")
+            assert request.get("headers")?.get("user-agent")?.as_str() == .Some(user_agent())
         }
     }
 }

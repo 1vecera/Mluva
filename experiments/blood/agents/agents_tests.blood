@@ -232,6 +232,7 @@ fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
 }
 
 test "a Claude Code session takes a message once through its own inbox" {
+    if !(std.os.target() is .Linux) { std.test.skip("processes and locks are read from /proc"); return }
     provide { std.sys.Host, std.os.Libc } {
         let folder = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move folder)?
@@ -253,6 +254,7 @@ test "a Claude Code session takes a message once through its own inbox" {
 }
 
 test "the registry shows only live sessions of this account and joins Herdr's panes" {
+    if !(std.os.target() is .Linux) { std.test.skip("processes and locks are read from /proc"); return }
     provide { std.sys.Host, std.os.Libc } {
         let folder = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move folder)?
@@ -324,6 +326,7 @@ test "the end of a growing file is read once, whole lines only" {
 }
 
 test "an Antigravity session takes a message from its folder" {
+    if !(std.os.target() is .Linux) { std.test.skip("processes and locks are read from /proc"); return }
     provide { std.sys.Host, std.os.Libc } {
         let folder = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move folder)?

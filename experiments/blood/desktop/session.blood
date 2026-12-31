@@ -2,9 +2,13 @@
 namespace desktop
 
 /// The session's environment, read once at the start because only the main thread may read it.
-pub struct Session { priv env: std.sys.EnvMap }
+pub struct Session {
+    priv env: std.sys.EnvMap
+    /// This program itself, which a Mac starts again for what only its frameworks can do.
+    priv own: str = ""
+}
 
-pub fn Session.read() -> Session needs { std.sys.Env } { Session { env: std.sys.Env.snapshot() } }
+pub fn Session.read() -> Session needs { std.sys.Env, std.sys.Process } { Session { env: std.sys.Env.snapshot(), own: std.sys.Process.self_path() ?? "" } }
 
 /// The variable, or nothing when it is not set.
 fn Session.variable(s: Session, name: str) -> str { s.env.get(name) ?? "" }

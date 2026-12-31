@@ -1,8 +1,8 @@
-/// Everything in this package that differs between operating systems. On macOS each function says that
-/// the thing is not there, so the app copies the text and lets the person paste it.
+/// Everything in this package that differs between operating systems. A Mac does its
+/// part through this same program and `mac.m`; text fields are not looked into there, so a text is pasted.
 namespace desktop
 
-priv fn linux() -> bool { std.os.target() is .Linux }
+fn linux() -> bool { std.os.target() is .Linux }
 
 /// The address of the session's message bus; empty where there is none.
 fn Session.bus_address(s: Session) -> str {
@@ -26,9 +26,25 @@ priv fn command(program: str, args: str) -> std.sys.Command {
     c
 }
 
+/// This program again, with a hidden word that `mac.m` answers.
+priv fn Session.own_command(s: Session, args: [str]) -> std.sys.Command {
+    let c = std.sys.command(s.own)
+    c.args = args.to_vec()
+    std.sys.timeout(mut c, 2_000_000_000)
+    c
+}
+
+/// The program in front on a Mac, unless it is Mluva. Nothing on Linux, where Hyprland or the text field knows more.
+fn Session.front(s: Session) -> Option<Window> needs { std.sys.Process } {
+    if linux() || s.own.is_empty() { return .None }
+    let out = std.sys.run_bytes(s.own_command(["front"]), 4096) catch { std.sys.IoError { .. } => return .None }
+    if out.status == .Code(0) { mac_front(std.text.from_utf8_lossy(out.stdout)) } else { .None }
+}
+
 /// The command that puts its input on the clipboard.
 fn Session.clipboard_command(s: Session) -> Option<std.sys.Command> needs { std.os.Libc } {
-    if !linux() { return .Some(command("pbcopy", "")) }
+    // Without a language, as when the app is opened from the Finder, `pbcopy` spoils every letter with an accent.
+    if !linux() { return .Some(command("env", "LC_ALL=en_US.UTF-8 pbcopy")) }
     let x11 = s.x11()
     let .Some(program) = s.program(if x11 { "xclip" } else { "wl-copy" }) else { return .None }
     .Some(command(program, if x11 { "-selection clipboard" } else { "" }))
@@ -37,7 +53,7 @@ fn Session.clipboard_command(s: Session) -> Option<std.sys.Command> needs { std.
 /// The command that presses the paste key of `application` once, or nothing when no helper can do
 /// it safely whatever the keyboard layout is.
 fn Session.paste_command(s: Session, application: str) -> Option<std.sys.Command> needs { std.os.Libc } {
-    if !linux() { return .None }
+    if !linux() { return if s.own.is_empty() { .None } else { .Some(s.own_command(["paste", application.clone()])) } }
     let terminal = is_terminal(application)
     if s.x11() {
         if s.program("xdotool") is .Some(p) { return .Some(command(p, if terminal { "key --clearmodifiers ctrl+shift+v" } else { "key --clearmodifiers ctrl+v" })) }
@@ -47,6 +63,16 @@ fn Session.paste_command(s: Session, application: str) -> Option<std.sys.Command
     // Shift+Insert by key number: it is the same key in every layout, and terminals paste with it.
     if terminal && s.program("ydotool") is .Some(p) && s.ydotool_ready() { return .Some(command(p, "key 42:1 110:1 110:0 42:0")) }
     .None
+}
+
+/// Why a paste command sent nothing, when its exit status says so. Only a Mac's own command does.
+fn unsent(exit: std.sys.Exit) -> Option<str> {
+    if linux() { return .None }
+    match exit {
+        .Code { code: 3 } => .Some("Copied. Allow Accessibility to paste automatically.")
+        .Code { code: 4 } => .Some("Copied. The original field changed, so Mluva did not paste.")
+        _ => .None
+    }
 }
 
 /// Whether ydotool's daemon listens on a socket that only this person can use. Nothing is sent to it.
@@ -90,8 +116,8 @@ fn Session.hyprland_socket(s: Session) -> str {
     if !linux() || instance.is_empty() { "" } else { "${s.variable("XDG_RUNTIME_DIR")}/hypr/$instance/.socket.sock" }
 }
 
-/// The command that prints the sound system's devices as JSON.
-fn Session.devices_command(s: Session) -> Option<std.sys.Command> needs { std.os.Libc } fails { Error } {
-    if !linux() { fail Error { message: "Listing sound devices is not available on this system yet." } }
+/// The command that prints the sound system's devices: as JSON on Linux, as lines for `mac_devices` on a Mac.
+fn Session.devices_command(s: Session) -> Option<std.sys.Command> needs { std.os.Libc } {
+    if !linux() { return .Some(s.own_command(["devices"])) }
     s.program("pw-dump").map({ move p => command(p, "--no-colors") })
 }

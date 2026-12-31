@@ -1,7 +1,8 @@
 /* A WebSocket client over the system's libcurl, for `speech.Socket`.
  *
  * One handle belongs to one thread at a time. Nothing here logs, and the key is wiped from this
- * file's own buffers as soon as the connection has been attempted. */
+ * file's own buffers as soon as the connection has been attempted.
+ * Apple's libcurl has no WebSocket, so a Mac takes the connection itself from `websocket_mac.m`. */
 #define _GNU_SOURCE
 #include <curl/curl.h>
 #include <errno.h>
@@ -16,6 +17,7 @@
 #include <sys/random.h>
 #endif
 
+#ifndef __APPLE__
 #define MAX_MESSAGE_BYTES 1048576
 
 enum { WS_TIMEOUT = -1, WS_CLOSED = -2, WS_FAILED = -3 };
@@ -174,6 +176,7 @@ void mluva_ws_take(uint64_t handle, uint8_t *out, size_t length) {
     size_t count = length < ws->length ? length : ws->length;
     if (count) memcpy(out, ws->message, count);
 }
+#endif
 
 /* Random bytes that name a connection; not a secret. */
 void mluva_ws_random(uint8_t *out, size_t length) {

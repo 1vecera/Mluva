@@ -100,6 +100,7 @@ priv fn about_answers(name: str) -> bool {
 }
 
 test "Qwen answers read as released" {
+    if !(std.os.target() is .Linux) { std.test.skip("local models are Linux programs"); return }
     provide { std.sys.Host, speech.Socket } {
         let cases = fixture("tests/fixtures/released-qwen.json")?.get("cases")?
         let compared: u64 = 0
@@ -139,6 +140,7 @@ test "Qwen answers read as released" {
 }
 
 test "Qwen is asked and started as released" {
+    if !(std.os.target() is .Linux) { std.test.skip("local models are Linux programs"); return }
     provide { std.sys.Host, speech.Socket } {
         let made = std.r#test.TempDir.with_prefix("mluva-local-")?
         defer { let _ = try std.r#test.TempDir.close(move made) }
@@ -164,6 +166,7 @@ test "Qwen is asked and started as released" {
 }
 
 test "a kept model is used again, rests, and ends with everything it holds" {
+    if !(std.os.target() is .Linux) { std.test.skip("local models are Linux programs"); return }
     provide { std.sys.Host, speech.Socket } {
         let made = std.r#test.TempDir.with_prefix("mluva-local-")?
         defer { let _ = try std.r#test.TempDir.close(move made) }
@@ -185,6 +188,7 @@ test "a kept model is used again, rests, and ends with everything it holds" {
 }
 
 test "stopping ends the model during a recording" {
+    if !(std.os.target() is .Linux) { std.test.skip("local models are Linux programs"); return }
     provide { std.sys.Host, std.tasks.PoolTasks, speech.Socket } {
         for id in [QWEN, "whisper-tiny"] {
             let made = std.r#test.TempDir.with_prefix("mluva-local-")?
@@ -211,6 +215,7 @@ test "stopping ends the model during a recording" {
 }
 
 test "states and missing files" {
+    if !(std.os.target() is .Linux) { std.test.skip("local models are Linux programs"); return }
     provide { std.sys.Host, speech.Socket } {
         let made = std.r#test.TempDir.with_prefix("mluva-local-")?
         defer { let _ = try std.r#test.TempDir.close(move made) }
@@ -234,6 +239,7 @@ test "states and missing files" {
 }
 
 test "the worker program is spoken to as released" {
+    if !(std.os.target() is .Linux) { std.test.skip("local models are Linux programs"); return }
     provide { std.sys.Host, speech.Socket } {
         for (id, language, spec, right) in [
             ("whisper-tiny", "ces", r#"{"responses":[{"json":{"text":"Dobrý den 😊"}}]}"#, "ces: Dobrý den 😊")
@@ -287,6 +293,7 @@ priv fn FileServer.stop(move s: FileServer) needs { std.sys.Process } {
 priv fn outcome(result: Result<(), speech.Error>) -> str { match result { .Ok(_) => "installed", .Err(e) => e.message.clone() } }
 
 test "model files are checked, complete or gone" {
+    if !(std.os.target() is .Linux) { std.test.skip("local models are Linux programs"); return }
     provide { std.sys.Host, Fetch } {
         let made = std.r#test.TempDir.with_prefix("mluva-local-")?
         defer { let _ = try std.r#test.TempDir.close(move made) }
@@ -333,6 +340,7 @@ test "model files are checked, complete or gone" {
 }
 
 test "the runtime is unpacked only when all of it is safe" {
+    if !(std.os.target() is .Linux) { std.test.skip("local models are Linux programs"); return }
     provide { std.sys.Host, Fetch } {
         let never = std.sync.Atomic.new(false)
         for (pack, right) in [("good", "installed"), ("escape", ARCHIVE_FAILURE), ("link", ARCHIVE_FAILURE)] {

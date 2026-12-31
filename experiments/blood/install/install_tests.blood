@@ -69,6 +69,7 @@ priv fn calls(s: Stage) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text("${s
 priv fn text(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => "nothing" } }
 
 test "a first installation writes only its own names and leaves the desktop's extras alone" {
+    if !(std.os.target() is .Linux) { std.test.skip("this installer is for a Linux desktop"); return }
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("mluva-install")?
         defer { let _ = try std.r#test.TempDir.close(move t) }
@@ -91,6 +92,7 @@ test "a first installation writes only its own names and leaves the desktop's ex
 }
 
 test "a newer bundle replaces the older one and keeps the widget and the autostart" {
+    if !(std.os.target() is .Linux) { std.test.skip("this installer is for a Linux desktop"); return }
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("mluva-install")?
         defer { let _ = try std.r#test.TempDir.close(move t) }
@@ -120,6 +122,7 @@ test "a newer bundle replaces the older one and keeps the widget and the autosta
 }
 
 test "a failure at any step brings back what was there" {
+    if !(std.os.target() is .Linux) { std.test.skip("this installer is for a Linux desktop"); return }
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("mluva-install")?
         defer { let _ = try std.r#test.TempDir.close(move t) }
@@ -147,6 +150,7 @@ test "a failure at any step brings back what was there" {
 }
 
 test "a damaged bundle is refused before anything is used" {
+    if !(std.os.target() is .Linux) { std.test.skip("this installer is for a Linux desktop"); return }
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("mluva-install")?
         defer { let _ = try std.r#test.TempDir.close(move t) }
@@ -165,6 +169,7 @@ test "a damaged bundle is refused before anything is used" {
 }
 
 test "files of somebody else and a linked application folder are left alone" {
+    if !(std.os.target() is .Linux) { std.test.skip("this installer is for a Linux desktop"); return }
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("mluva-install")?
         defer { let _ = try std.r#test.TempDir.close(move t) }
@@ -199,6 +204,7 @@ test "files of somebody else and a linked application folder are left alone" {
 }
 
 test "removing takes out what was put there and keeps the history and changed files" {
+    if !(std.os.target() is .Linux) { std.test.skip("this installer is for a Linux desktop"); return }
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("mluva-install")?
         defer { let _ = try std.r#test.TempDir.close(move t) }
@@ -231,6 +237,7 @@ test "removing takes out what was put there and keeps the history and changed fi
 }
 
 test "a running app is not removed" {
+    if !(std.os.target() is .Linux) { std.test.skip("this installer is for a Linux desktop"); return }
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("mluva-install")?
         defer { let _ = try std.r#test.TempDir.close(move t) }

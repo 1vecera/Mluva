@@ -3,9 +3,13 @@ namespace account
 
 /// The programs this package starts: the desktop keyring and the browser. Tests name their own.
 pub struct Programs {
-    pub keyring: Vec<str> = ["secret-tool"]
-    pub browser: Vec<str> = ["xdg-open"]
+    /// Empty where no key store is available yet, as on a Mac: a sign-in lasts there until Mluva closes.
+    pub keyring: Vec<str> = usual_keyring()
+    pub browser: Vec<str> = usual_browser()
 }
+
+priv fn usual_keyring() -> Vec<str> { if std.os.target() is .Linux { ["secret-tool"] } else { [] } }
+priv fn usual_browser() -> Vec<str> { if std.os.target() is .MacOs { ["open"] } else { ["xdg-open"] } }
 
 /// The name under which this app keeps its sign-in. The installed Mluva uses `mluva`, so neither finds the other's.
 priv const KEYRING_NAME: str = "mluva-blood"
@@ -15,7 +19,7 @@ priv enum KeyringAct { Store, Lookup, Clear }
 
 /// The keyring command for the sign-in at `origin`, or `.None` where no key store is available yet.
 fn Programs.keyring_command(p: Programs, act: KeyringAct, origin: str) -> Option<std.sys.Command> {
-    if !(std.os.target() is .Linux) { return .None }
+    if p.keyring.is_empty() { return .None }
     let words = p.keyring.clone()
     match act {
         .Store => { words.push("store"); words.push("--label=Mluva Blood account") }
@@ -28,7 +32,7 @@ fn Programs.keyring_command(p: Programs, act: KeyringAct, origin: str) -> Option
 
 /// The command that shows `url` in the person's browser.
 fn Programs.browser_command(p: Programs, url: str) -> std.sys.Command {
-    let words = if std.os.target() is .MacOs { ["open"].to_vec() } else { p.browser.clone() }
+    let words = p.browser.clone()
     words.push(url.clone())
     command_of(words)
 }

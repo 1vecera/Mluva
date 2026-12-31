@@ -13,7 +13,7 @@ pub fn user_agent() -> str {
 }
 
 /// The command that prints the key kept in the desktop keyring for `provider`, or `.None` where
-/// reading the system's key store is not available yet: on macOS keys come from the environment only.
+/// the system has no key store. On a Mac it is the login keychain, with the names that the Mac app uses.
 priv fn keyring_lookup(provider: str) -> Option<std.sys.Command> {
     match std.os.target() {
         .Linux => {
@@ -21,8 +21,23 @@ priv fn keyring_lookup(provider: str) -> Option<std.sys.Command> {
             lookup.args = ["lookup", "application", "mluva", "provider", provider.clone()]
             .Some(lookup)
         }
+        .MacOs => {
+            let lookup = std.sys.command("security")
+            lookup.args = ["find-generic-password", "-s", mac_service(provider), "-a", "api-key", "-w"]
+            .Some(lookup)
+        }
         _ => .None
     }
+}
+
+priv fn mac_service(provider: str) -> str { "com.mluva.Mac.$provider" }
+
+/// What `keyring_store`'s command reads. `security` takes a line of its own language, with the key in hexadecimal so that
+/// no character in it needs care. It cuts lines after 4096 characters, so a longer one is not given to it.
+priv fn keyring_input(provider: str, key: str) -> Option<str> {
+    if !(std.os.target() is .MacOs) { return .Some(key.clone()) }
+    let line = "add-generic-password -U -s ${mac_service(provider)} -a api-key -l \"Mluva $provider API key\" -X ${std.enc.hex_str(std.bytes.of_str(key))}\n"
+    if line.len() < 4096 { .Some(line) } else { .None }
 }
 
 /// The command that keeps its input in the desktop keyring, where `keyring_lookup` finds it again.
@@ -38,6 +53,11 @@ priv fn keyring_store(provider: str) -> Option<std.sys.Command> {
         .Linux => {
             let store = std.sys.command("secret-tool")
             store.args = ["store", "--label=$label", "application", "mluva", "provider", provider.clone()]
+            .Some(store)
+        }
+        .MacOs => {
+            let store = std.sys.command("security")
+            store.args = ["-i"]
             .Some(store)
         }
         _ => .None
@@ -64,9 +84,10 @@ priv fn store_key(store: Option<std.sys.Command>, provider: str, key: str) needs
     let instead = if variables.is_empty() { "its variable" } else { variables[0].clone() }
     let unavailable = Error { message: "Desktop keyring unavailable. Set $instead in your launch environment instead." }
     let .Some(command) = store else { fail unavailable }
+    let .Some(input) = keyring_input(provider, key) else { fail unavailable }
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch { _ => fail unavailable.clone() }
     // The program may refuse before it has read everything; its exit decides.
-    let _ = try child.write_all(std.bytes.of_str(key))
+    let _ = try child.write_all(std.bytes.of_str(input))
     child.close_stdin()
     let exit = (try child.wait_within(STORE_NS)).ok() ?? .None
     std.sys.IoChild.abort(move child)

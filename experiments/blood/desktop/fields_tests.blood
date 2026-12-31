@@ -15,6 +15,7 @@ priv fn beside_field(mut desktop: StandIn, setup: str) -> (Session, str) fails {
 priv fn look(fields: Fields) needs { std.os.Libc, std.sys.Clock } { fields.focus.with { mut focus => focus.search() } }
 
 test "released targets are remembered, restored, edited and confirmed the same" {
+    if !(std.os.target() is .Linux) { std.test.skip("text fields are found over D-Bus"); return }
     provide { std.sys.Host, std.os.Libc } {
         let desktop = StandIn.start()?
         defer desktop.stop()
@@ -67,6 +68,7 @@ test "released targets are remembered, restored, edited and confirmed the same" 
 }
 
 test "the whole way: remember, edit, and only copy once the field is gone" {
+    if !(std.os.target() is .Linux) { std.test.skip("text fields are found over D-Bus"); return }
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let desktop = StandIn.start()?
         defer desktop.stop()
@@ -109,11 +111,12 @@ priv fn as_browser(folder: std.r#test.TempDir, name: str) -> str needs { std.sys
     let path = "${folder.path()}/$name"
     let copy = std.sys.command("cp")
     copy.args = ["-L", "/usr/bin/python3", path.clone()]
-    assert run(copy, "")
+    assert run(copy, "") == .Some(.Code { code: 0 })
     path
 }
 
 test "Firefox gets the paste key and is confirmed in its own way of counting" {
+    if !(std.os.target() is .Linux) { std.test.skip("text fields are found over D-Bus"); return }
     provide { std.sys.Host, std.os.Libc } {
         let folder = std.r#test.TempDir.with_prefix("browser")?
         defer folder.close_quiet()
@@ -132,6 +135,7 @@ test "Firefox gets the paste key and is confirmed in its own way of counting" {
 }
 
 test "Chromium's selection is replaced only while nothing about it has changed" {
+    if !(std.os.target() is .Linux) { std.test.skip("text fields are found over D-Bus"); return }
     provide { std.sys.Host, std.os.Libc } {
         let folder = std.r#test.TempDir.with_prefix("browser")?
         defer folder.close_quiet()
@@ -154,6 +158,7 @@ test "Chromium's selection is replaced only while nothing about it has changed" 
 }
 
 test "a desktop without accessibility says so and still copies" {
+    if !(std.os.target() is .Linux) { std.test.skip("text fields are found over D-Bus"); return }
     provide { std.sys.Host, std.os.Libc } {
         let desktop = StandIn.start()?
         defer desktop.stop()

@@ -23,6 +23,7 @@ priv fn note(root: str, event: str, value: str) needs { std.sys.Fs } {
 }
 
 test "every released delivery uses the same programs in the same order and says the same" {
+    if !(std.os.target() is .Linux) { std.test.skip("the helpers are those of a Linux desktop"); return }
     provide { std.sys.Host, std.os.Libc } {
         let desktop = StandIn.start()?
         defer desktop.stop()

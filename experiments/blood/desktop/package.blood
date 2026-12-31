@@ -8,5 +8,13 @@ Package {
         // Folding and trimming text the way the rest of the app does.
         Dep { name: "words", caps: [.Fs, .Random], allow_ffi: true }
     ]
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["mluva_desktop_*"]
+        linux: Link { c_sources: ["mac_absent.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+        macos: Link {
+            c_sources: ["mac.m"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "ApplicationServices", "AudioToolbox", "AVFoundation", "Carbon", "CoreAudio"]
+        }
+    }
 }

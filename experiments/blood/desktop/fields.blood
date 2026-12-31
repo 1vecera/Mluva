@@ -35,7 +35,7 @@ pub fn Fields.open(session: Session) -> Fields needs { std.os.Libc, std.sys.Cloc
 }
 
 /// Why text fields cannot be found, or empty when they can.
-pub fn Fields.why_not(f: Fields) -> str { if f.session.hyprland_socket().is_empty() { f.why_not.clone() } else { "" } }
+pub fn Fields.why_not(f: Fields) -> str { if linux() && f.session.hyprland_socket().is_empty() { f.why_not.clone() } else { "" } }
 
 /// Follows the keyboard until `stop`. It belongs on a thread of its own.
 pub fn Fields.follow(f: Fields) needs { std.os.Libc, std.sys.Clock } {
@@ -55,16 +55,21 @@ pub fn Fields.follow(f: Fields) needs { std.os.Libc, std.sys.Clock } {
 /// Ends `follow`.
 pub fn Fields.stop(f: Fields) needs { std.os.Libc } { let _ = try std.os.write_all(f.ring, [1]) }
 
+/// A window that text is pasted into as a whole: a terminal on Hyprland, any program in front on a Mac.
+priv fn Fields.window(f: Fields) -> Option<Window> needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if linux() { f.session.terminal() } else { f.session.front() }
+}
+
 /// The field that has the keyboard now, or nothing when it cannot be used. Call it when a recording starts.
-pub fn Fields.remember(f: Fields) -> Option<Target> needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
-    if f.session.terminal() is .Some(window) { return .Some(.Terminal(window.clone())) }
+pub fn Fields.remember(f: Fields) -> Option<Target> needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if f.window() is .Some(window) { return .Some(.Terminal(window.clone())) }
     let field = f.focus.with { mut focus => focus.remember() }
     if field is .Some(found) { .Some(.Field(found.clone())) } else { .None }
 }
 
 /// The program that has the keyboard now, or empty: the scope of own words where there is no target.
-pub fn Fields.application(f: Fields) -> str needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
-    if f.session.terminal() is .Some(window) { return window.application.clone() }
+pub fn Fields.application(f: Fields) -> str needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if f.window() is .Some(window) { return window.application.clone() }
     f.focus.with { mut focus => focus.application() }
 }
 
@@ -94,10 +99,10 @@ pub fn Fields.to_clipboard(f: Fields, text: str) -> Receipt needs { std.os.Libc,
     deliver(f.session, text, false, "", 0, { => .None }, { => false }, { => .None })
 }
 
-priv fn Fields.restore(f: Fields, target: Target) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+priv fn Fields.restore(f: Fields, target: Target) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     match target {
         .Field(field) => f.focus.with { mut focus => focus.restore(field) }
-        .Terminal(window) => f.session.terminal() == .Some(window.clone())
+        .Terminal(window) => f.window() == .Some(window.clone())
     }
 }
 

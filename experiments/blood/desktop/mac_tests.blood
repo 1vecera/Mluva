@@ -1,0 +1,69 @@
+/// The Mac's side, as far as it is words and numbers. `mac.m` itself needs a Mac, a screen and permissions.
+namespace desktop
+
+test "a Mac's keys have their numbers and modifiers" {
+    assert mac_key("F1") == .Some("122:0")
+    assert mac_key("F9") == .Some("101:0")
+    assert mac_key("F20") == .Some("90:0")
+    assert mac_key(cancel_shortcut().key) == .Some("53:6144")
+    for absent in ["F21", "F24", "", "CTRL"] { assert mac_key(absent) is .None }
+}
+
+test "CoreAudio's devices come by name, once, and only with an identifier a recorder can take" {
+    let (microphones, outputs) = mac_devices("input\tBuiltIn\tMacBook Microphone\noutput\tSpeakers\tMacBook Speakers\ninput\tUSB:1\tDesk\ninput\tUSB:2\tDesk\ninput\tUSB:1\tDesk\ninput\t\tNothing\nbroken\n")
+    assert microphones == [
+        Device { target: "USB:1", name: "Desk (USB:1)" }, Device { target: "USB:2", name: "Desk (USB:2)" }
+        Device { target: "BuiltIn", name: "MacBook Microphone" }
+    ]
+    assert outputs == [Device { target: "Speakers", name: "MacBook Speakers" }]
+}
+
+test "the program in front is remembered by number and path" {
+    assert mac_front("812\t/Applications/Notes App.app/Contents/MacOS/Notes\n") == .Some(Window { address: "front", pid: 812, application: "/Applications/Notes App.app/Contents/MacOS/Notes" })
+    for nothing in ["", "\n", "0\t/x", "x\t/x", "812"] { assert mac_front(nothing) is .None }
+}
+
+test "the recorder stands over the bottom edge of the free part of the screen" {
+    let free: [f32; 4] = [100.0, 70.0, 1000.0, 800.0]
+    assert corner_in(free, "bottom-center", 400.0) == (400.0, 118.0)
+    assert corner_in(free, "bottom-left", 400.0) == (124.0, 118.0)
+    assert corner_in(free, "bottom-right", 400.0) == (676.0, 118.0)
+}
+
+/// Keeps keys through a stand-in for the word `keys` and tells what is heard.
+priv fn heard_from(script: str, wanted: Vec<Shortcut>) -> Vec<str> needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    let folder = std.r#test.TempDir.with_prefix("keys")?
+    defer folder.close_quiet()
+    let program = "${folder.path()}/program"
+    let file = std.sys.AtomicFile.create(program, 0o700)?
+    let written = try file.write_all(std.bytes.of_str("#!/bin/sh\n$script\n"))
+    std.sys.AtomicFile.commit(move file)?
+    written?
+    let keys = Shortcuts.new(Session { env: std.sys.EnvMap.from([])?, own: program })?
+    let said = std.sync.Mutex.new<Vec<str>>([])
+    keys.set(wanted)
+    let next = keys.serve_mac(wanted, { event => said.with { mut all => all.push(match event {
+        .Pressed(name) => "pressed $name"
+        .Released(name) => "released $name"
+        .Failed(why) => why.clone()
+        .Bound(list) => "bound ${std.text.join(list.map({ b => "${b.name}=${b.trigger}" }), ",")}"
+    }) } })
+    assert next is .None
+    Shortcuts.release(move keys)
+    std.sync.Mutex.into_inner(move said)
+}
+
+test "presses of a Mac's keys arrive once, a refused key is named, and lost keys go up" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let wanted: Vec<Shortcut> = [recording_shortcut("F9")?, Shortcut { name: "agent", description: "", key: "F22" }]
+        let all = heard_from("[ \"$$*\" = 'keys toggle-recording=101:0' ] || exit 1; printf 'bound\\ttoggle-recording\\npressed\\ttoggle-rec'; printf 'ording\\npressed\\ttoggle-recording\\n'", wanted)?
+        assert all == [
+            "pressed toggle-recording"
+            "F22 is not available on this Mac. Choose another key in Settings → Recording."
+            "bound toggle-recording=F9"
+            "released toggle-recording"
+            "Global shortcuts ended."
+            "bound "
+        ]
+    }
+}

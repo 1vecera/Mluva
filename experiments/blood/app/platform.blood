@@ -3,7 +3,7 @@
 namespace mluva.platform
 
 /// The command that writes raw 16 kHz mono 16-bit sound to its output, or `.None` where capture is not written yet.
-pub fn recorder(microphone: str) -> Option<std.sys.Command> {
+pub fn recorder(microphone: str) -> Option<std.sys.Command> needs { std.sys.Process } {
     match std.os.target() {
         .Linux => {
             let cmd = std.sys.command("pw-record")
@@ -16,7 +16,21 @@ pub fn recorder(microphone: str) -> Option<std.sys.Command> {
             cmd.args.push("-")
             .Some(cmd)
         }
+        .MacOs => {
+            // This program again: `desktop/mac.m` records.
+            let cmd = std.sys.command(std.sys.Process.self_path() ?? "mluva-blood")
+            cmd.args = ["record", microphone.clone()]
+            .Some(cmd)
+        }
         _ => .None
+    }
+}
+
+/// What the person reads when the recorder ended by itself.
+pub fn recorder_ended() -> str {
+    match std.os.target() {
+        .MacOs => "The microphone could not be used. Allow it for Mluva in System Settings → Privacy & Security → Microphone."
+        _ => "PipeWire microphone capture failed."
     }
 }
 
@@ -38,7 +52,7 @@ priv fn feed(program: str, args: [str], input: str) -> bool needs { std.sys.Proc
 /// Puts text on the clipboard.
 pub fn copy(text: str) -> bool needs { std.sys.Process } {
     match std.os.target() {
-        .MacOs => feed("pbcopy", [], text)
+        .MacOs => feed("env", ["LC_ALL=en_US.UTF-8", "pbcopy"], text)
         _ => feed("wl-copy", ["--type", "text/plain;charset=utf-8"], text)
     }
 }
@@ -46,9 +60,11 @@ pub fn copy(text: str) -> bool needs { std.sys.Process } {
 /// The text on the clipboard; empty when there is none.
 pub fn clipboard() -> str needs { std.sys.Process } {
     let cmd = match std.os.target() {
-        .MacOs => std.sys.command("pbpaste")
+        .MacOs => std.sys.command("env")
         _ => std.sys.command("wl-paste")
     }
+    // Without a language `pbcopy` and `pbpaste` spoil every letter with an accent.
+    if std.os.target() is .MacOs { cmd.args = ["LC_ALL=en_US.UTF-8", "pbpaste"] }
     if std.os.target() is .Linux { cmd.args = ["--no-newline", "--type", "text/plain;charset=utf-8"] }
     std.sys.timeout(mut cmd, 1_000_000_000)
     let out = std.sys.run_bytes(cmd, 4_194_304) catch { std.sys.IoError { .. } => return "" }
@@ -57,9 +73,9 @@ pub fn clipboard() -> str needs { std.sys.Process } {
 }
 
 /// Where this program is, so that a key binding can start it again with a word.
-pub fn program() -> str needs { std.sys.Env, std.sys.Fs } {
+pub fn program() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if std.os.target() is .Linux && (try std.sys.Fs.read_link("/proc/self/exe")) is .Ok(path) { return path.clone() }
-    std.sys.Env.arg(0) ?? "mluva-blood"
+    std.sys.Process.self_path() ?? (std.sys.Env.arg(0) ?? "mluva-blood")
 }
 
 /// The private folder for the control socket.
@@ -67,8 +83,10 @@ pub fn runtime_dir() -> str needs { std.sys.Env } {
     std.sys.Env.var("XDG_RUNTIME_DIR") ?? (std.sys.Env.var("TMPDIR") ?? "/tmp")
 }
 
-/// A file that came with the program.
+/// A file that came with the program: beside it, or in the resources of a Mac's application bundle.
 pub fn beside(name: str) -> str needs { std.sys.Process } {
     let exe = std.sys.Process.self_path() catch { _ => "" }
-    std.path.join(std.path.parent(exe) catch { _ => "." }, name)
+    let folder = std.path.parent(exe) catch { _ => "." }
+    if folder.ends_with(".app/Contents/MacOS") { return std.path.join(folder[0..folder.len() - 5], "Resources/$name") }
+    std.path.join(folder, name)
 }

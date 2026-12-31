@@ -67,6 +67,7 @@ priv fn play(flow: std.json.Value, mut desktop: StandIn, keys: Shortcuts, events
 }
 
 test "every released portal workflow gives the same events and the same calls" {
+    if !(std.os.target() is .Linux) { std.test.skip("the portal is reached over D-Bus"); return }
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let desktop = StandIn.start()?
         defer desktop.stop()
@@ -99,6 +100,7 @@ test "every released portal workflow gives the same events and the same calls" {
 priv fn next(events: std.sync.Channel<str>) -> str { events.recv_timeout(5_000_000_000).ok() ?? "nothing" }
 
 test "a held key is released once, also when its session ends" {
+    if !(std.os.target() is .Linux) { std.test.skip("the portal is reached over D-Bus"); return }
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let desktop = StandIn.start()?
         defer desktop.stop()
@@ -135,6 +137,7 @@ test "a held key is released once, also when its session ends" {
 }
 
 test "without a portal the person is told, and another try may follow" {
+    if !(std.os.target() is .Linux) { std.test.skip("the portal is reached over D-Bus"); return }
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let desktop = StandIn.start()?
         defer desktop.stop()

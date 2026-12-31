@@ -233,6 +233,11 @@ test "conflicts wait for a choice, deletions go both ways, and signing out leave
             let _ = a.orders.send(.SignOut { at: a.interrupt() })
             let _ = hear(a, "out true")
             assert settles(a, mut h, REMOTE, "") && works(mut h, small)? == "Small\n\nMore"
+            // Closing cuts the farewell to the account short, so it is waited for.
+            for _ in 0..200 {
+                if s.control("{\"do\":\"log\"}")?.encode().contains("/oauth2/revoke") { break }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
         }
         assert s.file("secret") == "" && s.file("account-host.json") == ""
         let calls = s.file("calls")

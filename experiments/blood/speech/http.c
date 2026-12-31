@@ -4,10 +4,14 @@
  * only means that the owner looks at a flag between two steps and closes the handle. One handle
  * belongs to one thread at a time. Nothing here logs, and headers are wiped before they are freed. */
 #define _GNU_SOURCE
+#define __STDC_WANT_LIB_EXT1__ 1 /* memset_s on a Mac */
 #include <curl/curl.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#define explicit_bzero(at, size) memset_s(at, size, 0, size)
+#endif
 
 struct mluva_http {
     CURLM *multi;

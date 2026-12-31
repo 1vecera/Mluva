@@ -12,5 +12,6 @@ Package {
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
             libs: ["curl"]
         }
+        macos: Link { c_sources: ["websocket_mac.m"], c_flags: ["-fobjc-arc"], frameworks: ["Foundation"] }
     }
 }

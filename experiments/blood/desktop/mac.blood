@@ -1,0 +1,137 @@
+/// The Mac's side of this package that needs its own frameworks. `mac.m` does the work in short-lived processes of this
+/// same program, started with a hidden word; here are the words, the answers, and the keys' names on a Mac.
+namespace desktop
+
+/// Provide it in the app's `main`. Elsewhere it knows no word.
+pub extern service Mac {
+    priv fn word(line: [u8]) -> i32 = "mluva_desktop_word"
+    priv fn screen(mut out: [f32]) -> i32 = "mluva_desktop_screen"
+}
+
+/// Does what a hidden word asks and returns the exit status, or `.None` when `args` are not for this package.
+pub fn helper(args: [str]) -> Option<u8> needs { Mac } {
+    let code = Mac.word(std.bytes.of_str(std.text.join(args.to_vec(), "\n")))
+    if code < 0 { .None } else { .Some(code.to_u8()) }
+}
+
+/// The lower left corner of a small window of this size over the bottom edge of the active screen, counted from the bottom
+/// as a Mac does; `.None` where the desktop places windows itself.
+pub fn corner(position: str, width: f32) -> Option<(f32, f32)> needs { Mac } {
+    let free: [f32; 4] = [0.0; 4]
+    if Mac.screen(mut free) != 1 { return .None }
+    .Some(corner_in(free, position, width))
+}
+
+priv fn corner_in(free: [f32], position: str, width: f32) -> (f32, f32) {
+    let x = match position {
+        "bottom-left" => free[0] + 24.0
+        "bottom-right" => free[0] + free[2] - width - 24.0
+        _ => free[0] + (free[2] - width) / 2.0
+    }
+    (x, free[1] + 48.0)
+}
+
+/// The microphones and outputs in what the word `devices` printed.
+priv fn mac_devices(listing: str) -> (Vec<Device>, Vec<Device>) {
+    let microphones: Vec<Device> = []
+    let outputs: Vec<Device> = []
+    for line in listing.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 3 || !is_target(parts[1]) { continue }
+        let name = words.trim(parts[2])
+        let device = Device { target: parts[1].clone(), name: if name.is_empty() { parts[1].clone() } else { name } }
+        if parts[0] == "input" { add(mut microphones, device) } else { add(mut outputs, device) }
+    }
+    (labelled(microphones), labelled(outputs))
+}
+
+/// The program in front, from what the word `front` printed.
+priv fn mac_front(answer: str) -> Option<Window> {
+    let parts = words.trim(answer).split("\t")
+    let pid: Option<u32> = try std.num.parse_u32(parts[0])
+    let .Some(number) = pid else { return .None }
+    if number == 0 || parts.len() != 2 { return .None }
+    .Some(Window { address: "front", pid: number, application: parts[1].clone() })
+}
+
+/// F1 to F20 by their key numbers on a Mac, which has no others.
+priv const FUNCTION_KEYS: [u32; 20] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90]
+
+/// A key such as `F9` or `CTRL+ALT+ESCAPE` as `number:modifiers`, or `.None` when a Mac keyboard does not have it.
+priv fn mac_key(key: str) -> Option<str> {
+    let modifiers: u32 = 0
+    let number: Option<u32> = .None
+    for part in key.split("+") {
+        match part {
+            "SUPER" => modifiers |= 0x100
+            "SHIFT" => modifiers |= 0x200
+            "ALT" => modifiers |= 0x800
+            "CTRL" => modifiers |= 0x1000
+            "ESCAPE" => number = .Some(53)
+            _ => for i in 0..FUNCTION_KEYS.len() { if part == "F${i + 1}" { number = .Some(FUNCTION_KEYS[i]) } }
+        }
+    }
+    if number is .Some(n) { .Some("$n:$modifiers") } else { .None }
+}
+
+/// How long a new set of keys may wait for the present one to be looked at.
+priv const LOOK_NS: u64 = 300_000_000
+
+/// Holds one set of keys through the word `keys`. It returns when another set is wanted, or with nothing when the app ends
+/// or the keys are lost.
+fn Shortcuts.serve_mac(k: Shortcuts, keys: Vec<Shortcut>, hear: KeyEvent -> ()) -> Option<Vec<Shortcut>> needs { std.sys.Process } {
+    let command = std.sys.command(k.program)
+    command.args = ["keys"]
+    let refused: Vec<str> = []
+    for s in keys { if mac_key(s.key) is .Some(code) { command.args.push("${s.name}=$code") } else { refused.push(s.key.clone()) } }
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, options) catch { _ => {
+        hear(.Failed("Global shortcuts could not start."))
+        return .None
+    } }
+    defer std.sys.IoChild.abort(move child)
+    let bound: Vec<BoundKey> = []
+    let held: Vec<str> = []
+    let told = false
+    let unread = std.bytes.Bytes.new()
+    loop {
+        let got = try child.read_stdout_within(mut unread, LOOK_NS)
+        let text = std.text.from_utf8_lossy(unread.view_of())
+        let end = (try text.rfind("\n")).ok()
+        if end is .Some(at) {
+            for line in text[0..at].lines() {
+                let parts = line.split("\t")
+                if parts.len() != 2 { continue }
+                match parts[0] {
+                    "bound" => bound.push(BoundKey { name: parts[1].clone(), trigger: key_of(keys, parts[1]) })
+                    "refused" => refused.push(key_of(keys, parts[1]))
+                    "pressed" => if !held.contains(parts[1]) { held.push(parts[1].clone()); hear(.Pressed(parts[1].clone())) }
+                    "released" => { held.retain({ name => name != parts[1] }); hear(.Released(parts[1].clone())) }
+                    _ => ()
+                }
+            }
+            unread.clear()
+            unread.push_str(text[at + 1..text.len()])
+        }
+        if !told && bound.len() + refused.len() >= keys.len() {
+            told = true
+            if !refused.is_empty() { hear(.Failed("${std.text.join(refused, " and ")} is not available on this Mac. Choose another key in Settings → Recording.")) }
+            hear(.Bound(bound.clone()))
+        }
+        let gone = !((try child.try_wait()) is .Ok(.None)) && !(got is .Ok(n) && n > 0)
+        let newest = k.newest(keys.clone())
+        if gone || newest is .None || newest != .Some(keys.clone()) { for name in held { hear(.Released(name.clone())) } }
+        let .Some(next) = newest else { return .None }
+        if next != keys { return .Some(next) }
+        if gone {
+            hear(.Failed("Global shortcuts ended."))
+            hear(.Bound([]))
+            return .None
+        }
+    }
+}
+
+priv fn key_of(keys: [Shortcut], name: str) -> str {
+    for s in keys { if s.name == name { return s.key.clone() } }
+    name.clone()
+}

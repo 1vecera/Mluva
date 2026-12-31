@@ -54,6 +54,7 @@ pub enum KeyEvent {
 /// The keys of the app. One thread runs `run`; any other may call `set` and `stop`.
 pub struct Shortcuts {
     priv address: str
+    priv program: str
     priv wanted: std.sync.Channel<Vec<Shortcut>>
     /// Rings for a new set and for the end, which is all that `run` waits for besides the desktop.
     priv ring: std.os.Fd
@@ -72,7 +73,7 @@ pub fn Shortcuts.new(s: Session) -> Shortcuts needs { std.os.Libc } fails { std.
             fail std.os.Errno { code }
         }
     }
-    Shortcuts { address: s.bus_address(), wanted: std.sync.Channel.new(0), ring, wake, end, ended }
+    Shortcuts { address: s.bus_address(), program: s.own.clone(), wanted: std.sync.Channel.new(0), ring, wake, end, ended }
 }
 
 /// Asks for these keys instead of the present ones.
@@ -98,18 +99,18 @@ pub fn Shortcuts.release(move k: Shortcuts) needs { std.os.Libc } {
 }
 
 /// Keeps the keys and tells `hear` what happens to them, until `stop`. It belongs on a thread of its own.
-pub fn Shortcuts.run(k: Shortcuts, hear: KeyEvent -> ()) needs { std.os.Libc, std.sys.Clock, std.sys.Random } {
+pub fn Shortcuts.run(k: Shortcuts, hear: KeyEvent -> ()) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Random } {
     let present = k.wanted.recv() catch { std.sync.ChannelClosed { .. } => return }
     loop {
         present = k.newest(move present) ?? return
-        let next = k.serve(present, hear)
+        let next = if k.program.is_empty() || linux() { k.serve(present, hear) } else { k.serve_mac(present, hear) }
         // Without keys there is nothing to do until the app asks for others.
         present = if next is .Some(list) { list.clone() } else { k.wanted.recv() catch { std.sync.ChannelClosed { .. } => return } }
     }
 }
 
 /// The last set asked for, or nothing after `stop`.
-priv fn Shortcuts.newest(k: Shortcuts, move present: Vec<Shortcut>) -> Option<Vec<Shortcut>> {
+fn Shortcuts.newest(k: Shortcuts, move present: Vec<Shortcut>) -> Option<Vec<Shortcut>> {
     let newest = move present
     loop {
         match k.wanted.try_recv() {
