@@ -30,6 +30,15 @@ impl DocumentResources {
     }
 }
 
+/// Gives a new row a title and subtitle that are shown as written. A row reads both as markup
+/// until told otherwise, also when a builder sets everything at once: a transcript with `&` or
+/// `<` then shows as nothing, and GTK writes all of it to the system journal.
+pub fn plain_text<Row: IsA<adw::PreferencesRow>>(row: &Row, title: &str, subtitle: &str) {
+    row.set_use_markup(false);
+    row.set_title(title);
+    row.set_property("subtitle", subtitle);
+}
+
 pub fn margins(widget: &impl IsA<gtk::Widget>, amount: i32) {
     widget.set_margin_top(amount);
     widget.set_margin_bottom(amount);

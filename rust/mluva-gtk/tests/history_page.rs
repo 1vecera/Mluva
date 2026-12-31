@@ -19,6 +19,10 @@ use std::{
     fs,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -121,6 +125,55 @@ fn compare(actual: &Value, expected: &Value, label: &str, private: &Path) {
         panic!("{label}: changed {changed:?}; synthetic observations saved in private evidence");
     }
 }
+/// A row that reads its text as markup shows nothing for these words and logs all of them.
+fn words_with_markup_characters_are_shown_as_spoken(private: &Path) {
+    let directory = tempfile::tempdir_in(private).unwrap();
+    let store = HistoryStore::new(directory.path().join("history.sqlite3"));
+    store.initialize().unwrap();
+    let logged = Arc::new(AtomicBool::new(false));
+    let seen = logged.clone();
+    glib::log_set_writer_func(move |level, fields| {
+        if fields.iter().any(|field| {
+            field
+                .value_str()
+                .is_some_and(|text| text.contains("from markup"))
+        }) {
+            seen.store(true, Ordering::Relaxed);
+        }
+        glib::log_writer_default(level, fields)
+    });
+    let (raw, delivered) = ("Raw a < b & c.", "Final a < b & c.");
+    let added = store.add(HistoryInput::dictation(raw, delivered)).unwrap();
+    store
+        .update_title(&added.identifier, Some("Title a < b & c"))
+        .unwrap();
+    let page = HistoryPage::new(
+        store,
+        None,
+        directory.path().join("exports"),
+        "24h".into(),
+        HistoryCallbacks {
+            copy: Rc::new(|_| {}),
+            can_retry_delivery: Rc::new(|_| false),
+            retry_delivery: Rc::new(|_| {}),
+            retry_recognition: Rc::new(|_| {}),
+            reprocess: Rc::new(|_| {}),
+            delete: Rc::new(|_| false),
+            changed: Rc::new(|| {}),
+            message: Rc::new(|_| {}),
+        },
+    )
+    .unwrap();
+    let shown: Vec<String> = widgets(&page.widget)
+        .iter()
+        .filter_map(|widget| widget.downcast_ref::<gtk::Label>())
+        .map(|label| label.text().to_string())
+        .collect();
+    for words in ["Title a < b & c", raw, delivered] {
+        assert!(shown.iter().any(|text| text == words), "{words} not shown");
+    }
+    assert!(!logged.load(Ordering::Relaxed), "the words were logged");
+}
 #[test]
 #[ignore = "Requires the guarded private GTK/session/accessibility/network/PID/device environment"]
 fn released_history_archive_widgets_actions_and_store_changes_match() {
@@ -154,6 +207,7 @@ fn released_history_archive_widgets_actions_and_store_changes_match() {
     );
     let _theme =
         ThemeController::apply(private.join("theme"), resources.font.parent().unwrap()).unwrap();
+    words_with_markup_characters_are_shown_as_spoken(&private);
     let fixture = fixture_states::load(
         include_str!("fixtures/released-history-page.json"),
         &["cases"],
