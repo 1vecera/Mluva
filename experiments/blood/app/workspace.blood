@@ -5,6 +5,10 @@ pub struct State {
     /// Empty for a new conversation.
     pub open: mluva.desk.Conversation = mluva.desk.Conversation {}
     pub editor: mluva.editor.State = mluva.editor.State {}
+    /// The state of the text that the desk has, and when it was last changed here.
+    saved: u64 = 0
+    changed: u64 = 0
+    pub changed_ns: u64 = 0
     /// The title while it is being changed.
     pub title: Option<str> = .None
     /// Whether the conversation's actions are folded out.
@@ -32,8 +36,38 @@ pub enum Msg {
     CloseSheet
 }
 
+/// Edits are saved when the typing has paused for this long.
+priv const PAUSE_NS: u64 = 800_000_000
+
+/// Hands the edited text to the desk once the typing pauses, or at once with `now`.
+pub fn State.save(mut s: State, now_ns: u64, now: bool, mut asks: Vec<mluva.window.Ask>) {
+    if s.changed_ns == 0 || (!now && now_ns < s.changed_ns + PAUSE_NS) { return }
+    s.changed_ns = 0
+    s.saved = s.editor.revision()
+    s.open.text = s.editor.words()
+    asks.push(.Library(.SaveText { id: s.open.id.clone(), text: s.open.text.clone() }))
+}
+
+/// Notes an edit, and passes on what the editor wants from the clipboard.
+priv fn State.after_edit(mut s: State, now_ns: u64, mut asks: Vec<mluva.window.Ask>) {
+    let revision = s.editor.revision()
+    if revision != s.changed && revision != s.saved && !s.open.id.is_empty() { s.changed_ns = now_ns }
+    s.changed = revision
+    if s.editor.take_copy() is .Some(text) { asks.push(.Copy { text: text.clone(), said: "Copied." }) }
+    if s.editor.take_paste() { asks.push(.Paste) }
+}
+
+pub fn State.paste(mut s: State, text: str, now_ns: u64, mut asks: Vec<mluva.window.Ask>) {
+    s.editor.paste(text)
+    s.after_edit(now_ns, mut asks)
+}
+
+/// Shows a conversation. The one that is open keeps its cursor and any newer edit.
 pub fn State.show(mut s: State, move c: mluva.desk.Conversation) {
-    s.editor = mluva.editor.State.of(c.text)
+    if c.id == s.open.id && !c.id.is_empty() { s.editor.follow(c.text) } else { s.editor.open(c.text) }
+    s.saved = s.editor.revision()
+    s.changed = s.saved
+    s.changed_ns = 0
     s.open = move c
     s.title = .None
     s.actions = false
@@ -50,7 +84,7 @@ priv fn heading(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
             mluva.look.icon_button(mut v, l, "title-close", mluva.icon.CLOSE, "Close title editor", false, .TitleDone(false))
         } else {
             let st = v.style(ui.Style {
-                color: .Some(l.c.ink), hover_bg: .Some(l.wash(0.065)), radius: mluva.look.RADIUS, pad: ui.Insets.xy(8.0, 4.0)
+                bg: .Some(ui.Color.clear()), color: .Some(l.c.ink), hover_bg: .Some(l.wash(0.065)), radius: mluva.look.RADIUS, pad: ui.Insets.xy(8.0, 4.0)
                 font: mluva.look.font(15.5, mluva.look.BOLD), text_align: .Some(.Left), ..ui.Style.plain()
             })
             v.button_box("title", if s.open.title.len() > 0 { s.open.title } else { "Untitled" }, .Fill, .Hug, st, .EditTitle)
@@ -138,9 +172,12 @@ pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, live: mluva.engin
     }
 }
 
-pub fn update(mut s: State, move m: Msg, mut asks: Vec<mluva.window.Ask>) {
+pub fn update(mut s: State, move m: Msg, now_ns: u64, mut asks: Vec<mluva.window.Ask>) {
     match move m {
-        .Edit(e) => mluva.editor.update(mut s.editor, move e)
+        .Edit(e) => {
+            mluva.editor.update(mut s.editor, move e)
+            s.after_edit(now_ns, mut asks)
+        }
         .EditTitle => s.title = .Some(s.open.title.clone())
         .TitleText(t) => s.title = .Some(move t)
         .TitleDone(keep) => {
@@ -151,7 +188,10 @@ pub fn update(mut s: State, move m: Msg, mut asks: Vec<mluva.window.Ask>) {
             s.title = .None
         }
         .Copy => asks.push(.Copy { text: s.editor.words(), said: "Copied. Paste in the target application." })
-        .Continue => asks.push(.Continue(s.open.id.clone()))
+        .Continue => {
+            s.save(now_ns, true, mut asks)
+            asks.push(.Continue(s.open.id.clone()))
+        }
         .Actions => s.actions = !s.actions
         .Merge => {
             s.merging = .Some("")

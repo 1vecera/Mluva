@@ -8,13 +8,14 @@ pub struct Setup {
     /// The model for a finished recording; the live model follows from it.
     pub model: str = "scribe_v3"
     pub language: str = "auto"
-    /// Empty for the service's own address; tests and compatible servers give another.
+    /// Empty for the service's own address; tests and compatible servers give another. A finished
+    /// recording goes to a `ws://` address over HTTP.
     pub endpoint: str = ""
     /// The Azure region of the Microsoft service.
     pub azure_region: str = ""
     pub remote_model: Option<str> = .None
     pub key: Result<str, Error> = .Ok("")
-    /// Words the service should expect.
+    /// Words the service should expect. No service gets them yet, as in the present app.
     pub vocabulary: Vec<str> = []
 }
 
@@ -41,8 +42,16 @@ pub fn listen(s: Setup) -> Session needs { Socket } fails { Error } {
     open(realtime_url(endpoint, s.language, realtime_model(s.model)), s.open_key()?)?
 }
 
-/// Recognises a finished recording: 16 kHz, 16-bit mono samples.
-pub fn transcribe(s: Setup, _pcm: [u8]) -> Heard fails { Error } {
-    let _ = s.open_key()?
-    fail Error { message: "This speech service cannot recognise a finished recording yet." }
+/// Recognises a finished recording: 16 kHz, 16-bit mono samples. It may take as long as the service needs.
+pub fn transcribe(s: Setup, pcm: [u8]) -> Heard needs { Socket, std.sys.Clock } fails { Error } {
+    let never = std.sync.Atomic.new(false)
+    transcribe_until(s, pcm, never)?
+}
+
+/// `transcribe`, ended early with a failure once another thread sets `stop`.
+pub fn transcribe_until(s: Setup, pcm: [u8], stop: std.sync.Atomic<bool>) -> Heard needs { Socket, std.sys.Clock } fails { Error } {
+    if s.provider == "local" {
+        fail Error { message: "This speech service cannot recognise a finished recording yet." }
+    }
+    recognise(s, s.open_key()?, pcm, stop)?
 }

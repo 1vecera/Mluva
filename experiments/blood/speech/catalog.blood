@@ -1,0 +1,195 @@
+/// What the Providers page shows: the services, their prices and models, and how they compare.
+namespace speech
+
+/// What one hour of sound costs in dollars, before taxes. ElevenLabs was checked on 17 December 2026,
+/// the others on 30 October 2026; the services change prices.
+pub struct Pricing {
+    pub realtime: str
+    pub batch: str
+    pub batch_note: str = ""
+    /// Shown with the Realtime choice, for a service whose Batch mode is the better one.
+    pub realtime_note: str = ""
+}
+
+pub fn Pricing.realtime_label(p: Pricing) -> str { "Realtime · $$${p.realtime} / audio hour" }
+
+pub fn Pricing.batch_label(p: Pricing) -> str { "Batch · $$${p.batch} / audio hour" }
+
+pub struct Provider {
+    pub id: str
+    pub label: str
+    /// The setting that holds the chosen model.
+    pub model_field: str
+    pub description: str
+    pub suggested: bool = false
+    /// Set for cloud services, which offer a realtime and a batch mode.
+    pub pricing: Option<Pricing> = .None
+}
+
+/// The services in the order they are shown, the suggested one first.
+pub fn providers() -> Vec<Provider> {
+    [
+        Provider {
+            id: "microsoft", label: "Microsoft MAI", model_field: "transcription_model", suggested: true
+            description: "Suggested · Microsoft MAI-Transcribe-2 through Azure Speech. The lowest live Czech error on read speech in our benchmark (4.2% against 7.4% for Scribe v3 Live), with fast live text. Needs an Azure Speech key and its region. A Microsoft preview without an SLA; the free tier allows one live stream at a time."
+            pricing: .Some(Pricing {
+                realtime: "0.54", batch: "0.10"
+                batch_note: "Batch is an introductory price until 31 December 2026."
+            })
+        },
+        Provider {
+            id: "elevenlabs", label: "ElevenLabs", model_field: "transcription_model"
+            description: "Scribe v3 with live recognition (Scribe v3 Live) and an explicit batch fallback; Scribe v2 stays selectable. Best on technical Czech in our benchmark. Pricing may change. I’m not affiliated with ElevenLabs in any way—just a happy user."
+            pricing: .Some(Pricing {
+                realtime: "0.22", batch: "0.20"
+            })
+        },
+        Provider {
+            id: "xai", label: "xAI Grok", model_field: "transcription_model"
+            description: "xAI Grok Voice Transcribe 2.0. The cheapest realtime in our benchmark, with weaker Czech. Needs an xAI API key."
+            pricing: .Some(Pricing {
+                realtime: "0.20", batch: "0.10"
+            })
+        },
+        Provider {
+            id: "mistral", label: "Mistral", model_field: "transcription_model"
+            description: "Mistral Voxtral 3, EU-hosted: Voxtral Small for the most accurate batch English in our benchmark, Voxtral Mini Realtime for live text. Needs a Mistral API key. The entry pay-as-you-go tier answers bursts of requests with rate-limit errors."
+            pricing: .Some(Pricing {
+                realtime: "0.48", batch: "0.24"
+                batch_note: "Batch uses Voxtral Small; Voxtral Mini batch ($$0.21) is not offered."
+                realtime_note: "Batch is the recommended mode for Mistral: Voxtral Small is the most accurate batch route in English. Its realtime finishes more slowly after Stop than Microsoft MAI or Scribe."
+            })
+        },
+        Provider {
+            id: "local", label: "Local model", model_field: "local_model"
+            description: "Mluva downloads and owns its models. Audio stays on this device. Weights load only while transcribing."
+        },
+        Provider {
+            id: "litellm", label: "Custom", model_field: "transcription_remote_model"
+            description: "Recognizes audio through your LiteLLM or OpenAI-compatible server."
+        }
+    ]
+}
+
+/// The comparison behind "Why these providers": word errors in percent, lower is better, over 62 public clips.
+pub const BENCHMARK_HEADER: [str; 7] = ["Route", "Czech", "English", "Czech technical", "First text", "After stop", "$$ / audio h"]
+
+pub const BENCHMARK_ROWS: [[str; 7]; 10] = [
+    ["Scribe v3 Live", "7.4", "3.9", "11.1", "0.5–1.4 s", "0.16 s", "0.22"],
+    ["MAI realtime", "4.2", "4.2", "21.6", "0.5–1.4 s", "0.2 s", "0.54"],
+    ["Scribe v2 realtime", "11.4", "4.1", "14.8", "2.1 s", "0.16 s", "0.22"],
+    ["Grok realtime", "12.2", "4.6", "22.2", "1.1 s", "0.30 s", "0.20"],
+    ["Scribe v3 batch", "3.6", "2.8", "11.1", "–", "0.6–0.9 s", "0.20"],
+    ["MAI batch", "4.2", "3.4", "22.2", "–", "0.4–0.6 s", "0.10"],
+    ["Scribe v2 batch", "4.0", "5.2", "11.1", "–", "0.6–1.1 s", "0.20"],
+    ["Grok batch", "9.9", "4.6", "23.5", "–", "0.7–2.5 s", "0.10"],
+    ["Mistral realtime", "10.1", "5.2", "23.5", "1.2–2.0 s", "0.66–0.92 s", "0.48"],
+    ["Mistral batch", "3.8", "2.3", "17.3", "–", "0.8–1.0 s", "0.24"],
+]
+
+/// One line for each service on why it is offered.
+pub const WHY_LINES: [str; 4] = [
+    "Microsoft MAI-Transcribe-2 has the lowest live Czech error on read speech (4.2% against 7.4% for Scribe v3 Live) and ties for the lowest batch price. It is weaker on Czech technical terms (21.6%).",
+    "ElevenLabs Scribe v3 is best on Czech technical terms (11.1% live and batch), and its batch route is among the most accurate in both languages (3.6% Czech, 2.8% English). Its live words arrive in about 1.1 s, twice as fast as Scribe v2.",
+    "xAI Grok Voice Transcribe 2.0 has the lowest realtime price ($$0.20 per audio hour) and English on a par with the others, with weaker Czech (12.2% live).",
+    "Mistral Voxtral Small is on a par with Scribe v3 batch in English (2.3% against 2.8%) and Czech (3.8% against 3.6%) and is EU-hosted. Its realtime finishes more slowly after Stop (0.66–0.92 s) and is weaker in Czech than MAI, so batch is the recommended mode.",
+]
+
+pub const WHY_NOTE: str = "English is a tie for the realtime routes. Scribe v3 Live cuts Scribe v2 Realtime’s Czech error by 3.8 points (95% interval −7.4 to −0.7); against MAI its Czech error is 0.9 to 1.4 points higher over all Czech clips, a difference these clips cannot separate (intervals span zero). Scribe and MAI were measured on 17 December 2026, the other routes in November 2026. Not offered: Alibaba Fun-ASR, because its international sign-up is complex. ElevenLabs prices checked 17 December 2026, the others 30 October 2026. Microsoft’s MAI models are a preview without an SLA."
+
+/// What the Providers page says about the key of a service. `variable` is the one named for the person's own server.
+pub fn connection_hint(keys: Keys, provider: str, variable: str) -> str {
+    if provider == "local" { return "Models are managed by Mluva. No other dictation app is required." }
+    let names = key_variables(provider)
+    let cloud = !names.is_empty()
+    if !cloud { names.push(variable.clone()) }
+    for name in names {
+        if !trim(keys.environment.get(name) ?? "").is_empty() {
+            return "Key found in Mluva’s environment. Account access is checked when you use the provider."
+        }
+    }
+    if cloud {
+        "Add a key in Settings → Providers or Welcome setup, or set the provider’s key variable in your launch environment and restart Mluva."
+    } else {
+        "No key found. A local server may not need one. Otherwise set the named variable in Mluva’s launch environment and restart. Connection details contain the variable name only."
+    }
+}
+
+@derive(Eq, Show)
+pub struct Model {
+    pub id: str
+    pub name: str
+    pub is_default: bool = false
+}
+
+/// The models of a cloud service for finished recordings. Only ElevenLabs leaves a choice.
+pub fn models(provider: str) -> Vec<Model> {
+    let only = match provider {
+        "elevenlabs" => return [
+            Model { id: "scribe_v3", name: "Scribe v3 · most accurate", is_default: true },
+            Model { id: "scribe_v2", name: "Scribe v2 · previous model" },
+        ]
+        "microsoft" => MICROSOFT_MODEL.clone()
+        "xai" => XAI_MODEL.clone()
+        "mistral" => MISTRAL_MODEL.clone()
+        _ => return []
+    }
+    [Model { id: only.clone(), name: only, is_default: true }]
+}
+
+/// Asks the person's own server which models it has. `selected` is the one in the settings.
+pub fn server_models(address: str, key: str, selected: Option<str>) -> Vec<Model> needs { Socket } fails { Error } {
+    let headers: Vec<str> = ["Accept: application/json", "User-Agent: ${user_agent()}"]
+    if !key.is_empty() { headers.push(server_key(key)) }
+    let request = Request { address: "${server_address(address)?}/models", headers, limit: SERVER_LIMIT, quiet_s: 5 }
+    let .Answer { status, body, .. } = exchange(request, std.sync.Atomic.new(false)) else { fail Error { message: NO_SERVER.clone() } }
+    if status < 200 || status > 299 { fail Error { message: refusal("litellm", status) } }
+    let invalid = "The provider returned an invalid model catalog."
+    let .Some(bytes) = body else { fail Error { message: invalid } }
+    let payload = std.json.Value.parse_bytes(bytes) catch { std.json.Bad { .. } => fail Error { message: invalid } }
+    let .Some(models) = catalog(payload, selected) else { fail Error { message: invalid } }
+    models
+}
+
+/// What the page says once `server_models` has answered; `.None` when it failed.
+pub fn server_models_message(count: Option<u64>) -> str {
+    match count {
+        .None => "Could not load models. Check the endpoint (including /v1 if needed) and key variable. You can still enter a deployment ID; your choice is kept."
+        .Some(0) => "No matching models listed. Enter a model ID or check the server’s deployment configuration."
+        .Some(n) => "$n model(s) listed. Listing a model does not verify that your account can run it."
+    }
+}
+
+/// The speech models in a server's list; `.None` when the list is not one. A model that states no purpose is kept.
+priv fn catalog(payload: std.json.Value, selected: Option<str>) -> Option<Vec<Model>> {
+    let .Some(rows) = payload.get_view("data") else { return .None }
+    if !rows.is_array() || rows.len() > 2_000 { return .None }
+    let models: Vec<Model> = []
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { return .None }
+        let .Some(id) = text_field(row, "id") else { return .None }
+        if !valid_identifier(id) { return .None }
+        let mode = row.get("mode") catch { NotFound => std.json.Value.Null }
+        if row.get_view("model_info") is .Some(info) {
+            if !info.is_object() { return .None }
+            if info.get_view("mode") is .Some(stated) { mode = stated.to_owned() }
+        }
+        if !mode.is_null() && !mode.is_str() { return .None }
+        if !((mode.as_str() ?? "") is "" | "audio_transcription" | "transcription" | "stt") { continue }
+        if models.find_index({ m => m.id == id }).is_none() {
+            models.push(Model { id: id.clone(), name: id.clone(), is_default: selected == .Some(id.clone()) })
+        }
+    }
+    .Some(models)
+}
+
+/// Up to 200 printable characters without a space.
+priv fn valid_identifier(id: str) -> bool {
+    let count: u64 = 0
+    for c in id.chars() {
+        let code: u32 = c
+        if code == ' ' || !printable(code) { return false }
+        count += 1
+    }
+    count > 0 && count <= 200
+}

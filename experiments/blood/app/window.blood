@@ -11,6 +11,8 @@ pub enum Ask {
     Continue(str)
     Copy { text: str, said: str }
     Retry { id: str, file: str }
+    /// Wants the clipboard's text in the editor.
+    Paste
     /// Gives a field the keyboard.
     Focus(ui.Id)
 }
@@ -77,6 +79,7 @@ pub fn State.hear(mut s: State, move n: mluva.desk.News) {
             s.more = more
         }
         .Opened(c) => {
+            s.workspace.save(s.now_ns, true, mut s.asks)
             s.workspace.show(move c)
             s.page = .Workspace
         }
@@ -287,6 +290,7 @@ pub fn update(mut s: State, move m: Msg) {
         }
         .Record => s.asks.push(.Toggle)
         .New => {
+            s.workspace.save(s.now_ns, true, mut s.asks)
             s.workspace.show(mluva.desk.Conversation {})
             s.page = .Workspace
         }
@@ -301,7 +305,7 @@ pub fn update(mut s: State, move m: Msg) {
             s.refresh()
         }
         .Copy => update(mut s, .Workspace(.Copy))
-        .Workspace(w) => mluva.workspace.update(mut s.workspace, move w, mut s.asks)
+        .Workspace(w) => mluva.workspace.update(mut s.workspace, move w, s.now_ns, mut s.asks)
         .History(h) => match move h {
             .Search(t) => update(mut s, .Search(move t))
             .More => update(mut s, .More)

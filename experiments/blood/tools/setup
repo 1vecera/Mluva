@@ -35,4 +35,11 @@ for p in $(cat "$here/vendored"); do
   mkdir -p "$here/../vendor/$(dirname "$p")"
   cp -r "$root-src/pkg/$p" "$here/../vendor/$p"
 done
+# Blood compiles its input method support only when these two generated files are there.
+ime=/usr/share/wayland-protocols/unstable/text-input/text-input-unstable-v3.xml
+if [ -f "$ime" ] && command -v wayland-scanner >/dev/null; then
+  to="$here/../vendor/ui/linux/third_party/text-input-unstable-v3"
+  wayland-scanner client-header "$ime" "$to-client-protocol.h"
+  wayland-scanner private-code "$ime" "$to-protocol.c"
+fi
 echo "ready: $("$root/$ver/blood" --version)"

@@ -3,5 +3,5 @@
 Package {
     name: "speech.stream"
     entry: "speech.stream.main"
-    deps: [Dep { name: "speech", caps: [.Env, .Process, .Stdio], allow_ffi: true }]
+    deps: [Dep { name: "speech", caps: [.Clock, .Env, .Process, .Stdio], allow_ffi: true }]
 }

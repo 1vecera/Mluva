@@ -25,10 +25,10 @@ pub fn main() -> u8 {
 
 priv fn run() needs { std.sys.Env, std.sys.Process, std.sys.Stdio, speech.Socket } fails { speech.Error, std.sys.IoError } {
     let args = std.os.args()
-    let endpoint = args.get_cloned(0) ?? speech.REALTIME_ENDPOINT.clone()
-    let language = args.get_cloned(1) ?? "auto"
-    let model = speech.realtime_model(args.get_cloned(2) ?? "scribe_v3")
-    let session = speech.open(speech.realtime_url(endpoint, language, model), speech.key()?)?
+    let session = speech.listen(speech.Setup {
+        endpoint: args.get_cloned(0) ?? "", language: args.get_cloned(1) ?? "auto", model: args.get_cloned(2) ?? "scribe_v3"
+        key: speech.Keys.read().for_provider("elevenlabs")
+    })?
     defer session.close()
     std.sys.Stdio.write_out("final: ${dictate(mut session)?}\n")?
 }

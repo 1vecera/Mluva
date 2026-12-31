@@ -1,0 +1,101 @@
+/// The languages a person can choose, and the codes the services use for them.
+namespace speech
+
+pub struct Language {
+    /// Three letters, as stored in the settings.
+    pub code: str
+    /// Two letters where they exist.
+    pub iso: str
+    pub name: str
+    pub flag: str
+}
+
+/// Code, ISO code, name and flag, in the order they are offered. Qwen knows the first thirty.
+priv const LANGUAGES: [(str, str, str, str); 39] = [
+    ("eng", "en", "English", "🇬🇧"),
+    ("zho", "zh", "中文", "🇨🇳"),
+    ("yue", "yue", "廣東話", "🇭🇰"),
+    ("ara", "ar", "العربية", "🇸🇦"),
+    ("deu", "de", "Deutsch", "🇩🇪"),
+    ("fra", "fr", "Français", "🇫🇷"),
+    ("spa", "es", "Español", "🇪🇸"),
+    ("por", "pt", "Português", "🇵🇹"),
+    ("ind", "id", "Bahasa Indonesia", "🇮🇩"),
+    ("ita", "it", "Italiano", "🇮🇹"),
+    ("kor", "ko", "한국어", "🇰🇷"),
+    ("rus", "ru", "Русский", "🇷🇺"),
+    ("tha", "th", "ไทย", "🇹🇭"),
+    ("vie", "vi", "Tiếng Việt", "🇻🇳"),
+    ("jpn", "ja", "日本語", "🇯🇵"),
+    ("tur", "tr", "Türkçe", "🇹🇷"),
+    ("hin", "hi", "हिन्दी", "🇮🇳"),
+    ("msa", "ms", "Bahasa Melayu", "🇲🇾"),
+    ("nld", "nl", "Nederlands", "🇳🇱"),
+    ("swe", "sv", "Svenska", "🇸🇪"),
+    ("dan", "da", "Dansk", "🇩🇰"),
+    ("fin", "fi", "Suomi", "🇫🇮"),
+    ("pol", "pl", "Polski", "🇵🇱"),
+    ("ces", "cs", "Čeština", "🇨🇿"),
+    ("fil", "fil", "Filipino", "🇵🇭"),
+    ("fas", "fa", "فارسی", "🇮🇷"),
+    ("ell", "el", "Ελληνικά", "🇬🇷"),
+    ("hun", "hu", "Magyar", "🇭🇺"),
+    ("mkd", "mk", "Македонски", "🇲🇰"),
+    ("ron", "ro", "Română", "🇷🇴"),
+    ("slk", "sk", "Slovenčina", "🇸🇰"),
+    ("ukr", "uk", "Українська", "🇺🇦"),
+    ("bul", "bg", "Български", "🇧🇬"),
+    ("hrv", "hr", "Hrvatski", "🇭🇷"),
+    ("est", "et", "Eesti", "🇪🇪"),
+    ("lav", "lv", "Latviešu", "🇱🇻"),
+    ("lit", "lt", "Lietuvių", "🇱🇹"),
+    ("mlt", "mt", "Malti", "🇲🇹"),
+    ("slv", "sl", "Slovenščina", "🇸🇮"),
+]
+
+priv fn parakeet_knows(iso: str) -> bool {
+    iso is "bg" | "hr" | "cs" | "da" | "nl" | "en" | "et" | "fi" | "fr" | "de" | "el" | "hu" | "it" | "lv" | "lt" | "mt"
+        | "pl" | "pt" | "ro" | "sk" | "sl" | "es" | "sv" | "ru" | "uk"
+}
+
+/// The languages `model` recognises. Besides these, `auto` is always a choice.
+pub fn languages(model: str) -> Vec<Language> {
+    let known: Vec<Language> = []
+    for at in 0..LANGUAGES.len() {
+        let (code, iso, name, flag) = LANGUAGES[at].clone()
+        let offered = match model {
+            "qwen3-1.7b" => at < 30
+            "parakeet-v3" => parakeet_knows(iso)
+            _ => code != "yue"
+        }
+        if offered { known.push(Language { code, iso, name, flag }) }
+    }
+    known
+}
+
+/// Whether `model` recognises the language of a stored code; older settings hold ISO codes.
+pub fn supports(model: str, code: str) -> bool {
+    code == "auto" || languages(model).find_index({ l => l.code == code || l.iso == code }).is_some()
+}
+
+/// How a stored code is shown.
+pub fn language_label(code: str) -> str {
+    for (known, iso, name, flag) in LANGUAGES { if code == known || code == iso { return "$flag $name" } }
+    if code == "auto" { "◎ Auto-detect" } else { code.clone() }
+}
+
+/// The ISO code most services take; an unknown code stays as it is.
+priv fn iso_code(code: str) -> str {
+    for (known, iso, _, _) in LANGUAGES { if code == known { return iso.clone() } }
+    code.clone()
+}
+
+/// The stored code for what a service calls a language, such as `cs-CZ` or `cs`.
+priv fn code_for_locale(locale: str) -> Option<str> {
+    let end: u64 = 0
+    while end < locale.len() && !(locale.byte(end) is '-' | '_') { end += 1 }
+    for (code, iso, _, _) in LANGUAGES {
+        if std.text.eq_ignore_ascii_case(iso, locale[0..end]) { return .Some(code.clone()) }
+    }
+    .None
+}

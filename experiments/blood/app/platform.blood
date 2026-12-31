@@ -43,6 +43,19 @@ pub fn copy(text: str) -> bool needs { std.sys.Process } {
     }
 }
 
+/// The text on the clipboard; empty when there is none.
+pub fn clipboard() -> str needs { std.sys.Process } {
+    let cmd = match std.os.target() {
+        .MacOs => std.sys.command("pbpaste")
+        _ => std.sys.command("wl-paste")
+    }
+    if std.os.target() is .Linux { cmd.args = ["--no-newline", "--type", "text/plain;charset=utf-8"] }
+    std.sys.timeout(mut cmd, 1_000_000_000)
+    let out = std.sys.run_bytes(cmd, 4_194_304) catch { std.sys.IoError { .. } => return "" }
+    if out.status != .Code(0) { return "" }
+    std.text.from_utf8_lossy(out.stdout)
+}
+
 /// Presses the system's paste key once in the focused window.
 pub fn paste() -> bool needs { std.sys.Process } {
     match std.os.target() {

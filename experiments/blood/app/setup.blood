@@ -11,7 +11,7 @@ pub fn speech_setup(c: store.Config, keys: speech.Keys) -> speech.Setup {
         }
         language: c.language_code.clone()
         endpoint: if c.transcription_provider == "litellm" { c.transcription_base_url.clone() } else { keys.endpoint.clone() }
-        azure_region: c.microsoft_region.clone()
-        key: keys.for_provider(c.transcription_provider)
+        azure_region: keys.region(c.microsoft_region)
+        key: if c.transcription_provider == "litellm" { keys.for_server(c.transcription_api_key_env) } else { keys.for_provider(c.transcription_provider) }
     }
 }

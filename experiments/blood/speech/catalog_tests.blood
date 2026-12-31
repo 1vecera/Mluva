@@ -1,0 +1,64 @@
+/// Languages and model lists against the released observations, as in the Rust tests `language_choices.rs` and `contracts.rs`.
+namespace speech
+
+test "each model offers its released languages" {
+    provide { std.sys.Host } {
+        let rows = fixture("mluva-gtk/tests/fixtures/released-provider-pages.json")?.get("languages")?
+        assert rows.len() == 3
+        for i in 0..rows.len() {
+            let row = rows.at(i)?
+            let model = row.get("model")?.as_str() ?? ""
+            let codes = languages(model).map({ l => l.code.clone() })
+            codes.sort()
+            let expected = row.get("supported")?
+            assert codes.len() == expected.len()
+            for n in 0..codes.len() { assert Option.Some(codes[n].clone()) == expected.at(n)?.as_str() }
+            let choices = row.get("choices")?
+            for n in 0..choices.len() {
+                let choice = choices.at(n)?
+                let code = choice.get("code")?.as_str() ?? ""
+                assert Option.Some(language_label(code)) == choice.get("label")?.as_str()
+                assert Option.Some(supports(model, code)) == choice.get("supported")?.as_bool()
+            }
+        }
+    }
+}
+
+test "model names from a server are read as released" {
+    provide { std.sys.Host } {
+        let released = fixture("mluva-providers/tests/fixtures/released-providers.json")?
+        let identifiers = released.get("identifiers")?
+        for i in 0..identifiers.len() {
+            let row = identifiers.at_view(i) ?? fail std.NotFound {}
+            assert Option.Some(valid_identifier(row.get("value")?.as_str() ?? "")) == row.get("valid")?.as_bool()
+        }
+        let catalogs = released.get("catalogs")?
+        // The rows the Rust test leaves out too: the present app reads them differently on purpose.
+        let changed: Vec<u64> = [142, 145, 148, 151, 154, 166, 169]
+        for i in 0..catalogs.len() {
+            let row = catalogs.at(i)?
+            if row.get("capability")?.as_str() != .Some("speech") || changed.contains(i) { continue }
+            let read = catalog(row.get("payload")?, row.get("selected")?.as_str())
+            let ok = row.get("result")?.get("ok") catch { NotFound => std.json.Value.Null }
+            assert read.is_some() == ok.is_array()
+            let .Some(models) = read else { continue }
+            assert models.len() == ok.len()
+            for n in 0..models.len() {
+                let expected = ok.at(n)?
+                assert Option.Some(models[n].id.clone()) == expected.get("id")?.as_str()
+                assert Option.Some(models[n].name.clone()) == expected.get("name")?.as_str()
+                assert Option.Some(models[n].is_default) == expected.get("is_default")?.as_bool()
+            }
+        }
+    }
+}
+
+test "the page lists every service with its price" {
+    let all = providers()
+    assert all.map({ p => p.id.clone() }) == ["microsoft", "elevenlabs", "xai", "mistral", "local", "litellm"]
+    assert all[0].suggested && !all[1].suggested
+    let .Some(price) = all[1].pricing.clone() else { fail NotFound {} }
+    assert price.realtime_label() == "Realtime · $$0.22 / audio hour"
+    assert price.batch_label() == "Batch · $$0.20 / audio hour"
+    for p in all { assert p.pricing.is_some() == !models(p.id).is_empty() }
+}

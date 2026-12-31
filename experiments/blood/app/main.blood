@@ -9,6 +9,9 @@ priv enum Win {
     Main
 }
 
+/// Where the text editor is in the main window.
+fn editor_place() -> ui.Id { ui.key("main").child("window").child("frame").child("body").child("page").child("content").child("workspace").child("workspace").child("editor").child("text") }
+
 priv enum Msg { Bell, Second, Hide, Window(mluva.window.Msg) }
 
 priv struct App { window: mluva.window.State, overlay: mluva.overlay.State, visible: bool, place: str, places: u64 = 0 }
@@ -140,8 +143,9 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                     capacity: 2048
                 })
                 sh.on_close(.Hide)
+                if a.window.workspace.editor.blinks() { sh.every("caret", std.time.millis(530), .Window(.Workspace(.Edit(.Blink)))) }
                 sh.fd(bell_fd, .Bell)
-                if a.overlay.phase is .Recording || a.window.notice.len() > 0 || a.window.settings.unsaved > 0 { sh.every("clock", std.time.millis(200), .Second) }
+                if a.overlay.phase is .Recording || a.window.notice.len() > 0 || a.window.settings.unsaved > 0 || a.window.workspace.changed_ns > 0 { sh.every("clock", std.time.millis(200), .Second) }
             },
             { w, a, mut v => match w {
                 .Overlay(_) => mluva.overlay.draw(a.overlay, mut v)
@@ -172,6 +176,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                 a.overlay.now_ns = t
                 a.window.now_ns = t
                 a.window.settings.tick(t, mut a.window.asks)
+                a.window.workspace.save(t, false, mut a.window.asks)
                 if a.window.notice.len() > 0 && t > a.window.notice_until { a.window.notice = "" }
                 while (try a.window.asks.remove(0)) is .Ok(ask) {
                     match move ask {
@@ -179,6 +184,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                         .Retry { id, file } => { let _ = shared.orders.send(.Retry { id, file }) }
                         .Continue(id) => { let _ = shared.orders.send(.Continue(id)) }
                         .Copy { text, said } => a.window.say(if mluva.platform.copy(text) { said } else { "Could not copy text to the desktop clipboard." })
+                        .Paste => a.window.workspace.paste(mluva.platform.clipboard(), t, mut a.window.asks)
                         .Focus(id) => a.window.focus = .Some(id)
                         .Library(q) => { let _ = shared.desk.send(move q) }
                     }
@@ -186,6 +192,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
             },
             )
         } {
+            mluva.editor.tend(mut r, .Main, editor_place(), mut app.window.workspace.editor)
             // Only a message sent to the window itself may move its keyboard focus.
             if app.window.focus is .Some(id) {
                 app.window.focus = .None

@@ -1,13 +1,20 @@
 /// A live Scribe session over the C WebSocket shim.
 namespace speech
 
-/// libcurl's WebSocket. A handle may move between threads but is used by one at a time.
+/// The system's libcurl: a WebSocket, and one HTTP exchange. A handle may move between threads but is used by one at a time.
 pub shareable extern service Socket {
     priv fn open(url: [u8], key: [u8], timeout_ms: i32) -> u64 = "mluva_ws_open";
     priv fn send(handle: u64, text: [u8], timeout_ms: i32) -> i32 = "mluva_ws_send";
     priv fn receive(handle: u64, timeout_ms: i32) -> i64 = "mluva_ws_receive";
     priv fn take(handle: u64, mut out: [u8]) = "mluva_ws_take";
     priv fn close(handle: u64) = "mluva_ws_close";
+    priv fn http_open(url: [u8], headers: [u8], body: [u8], limit: u64, quiet_s: i32) -> u64 = "mluva_http_open";
+    priv fn http_wait(handle: u64, timeout_ms: i32) -> i32 = "mluva_http_wait";
+    priv fn http_status(handle: u64) -> i32 = "mluva_http_status";
+    priv fn http_retry_after(handle: u64) -> i64 = "mluva_http_retry_after";
+    priv fn http_length(handle: u64) -> i64 = "mluva_http_length";
+    priv fn http_take(handle: u64, mut out: [u8]) = "mluva_http_take";
+    priv fn http_close(handle: u64) = "mluva_http_close";
 }
 
 priv const SESSION_TIMEOUT_MS: i32 = 10_000
@@ -23,9 +30,7 @@ pub linear struct Session { priv handle: u64, priv commits: Commits, priv ended:
 pub fn open(url: str, key: str) -> Session needs { Socket } fails { Error } {
     check_url(url)?
     if key.is_empty() { fail Error { message: "An ElevenLabs API key is required." } }
-    for i in 0..key.len() {
-        if key.byte(i) < ' ' || key.byte(i) > '~' { fail Error { message: UNREACHABLE.clone() } }
-    }
+    if !header_text(key) { fail Error { message: UNREACHABLE.clone() } }
     let handle = Socket.open(std.bytes.of_str(url), std.bytes.of_str(key), SESSION_TIMEOUT_MS)
     if handle == 0 { fail Error { message: UNREACHABLE.clone() } }
     errdefer Socket.close(handle)

@@ -98,17 +98,6 @@ test "a commit follows every 25 seconds of audio and the final one is not double
     assert c.needs_final(0)
 }
 
-test "without a keyring the key comes from the first variable that has one" {
-    provide { std.sys.Process.Test, std.sys.Env.Test } {
-        assert (try key()).is_err()
-        std.sys.Env.Test.set("ELEVEN_LABS_STT_TOKEN", "third")
-        std.sys.Env.Test.set("ELEVENLABS_API_KEY", " ")
-        assert key()? == "third"
-        std.sys.Env.Test.set("DAS_ITEM_ELEVEN_LABS_API_KEY__CREDENTIAL", "second")
-        assert key()? == "second"
-    }
-}
-
 test "a worker can open a session and gets a plain failure" {
     provide { std.tasks.PoolTasks, Socket } {
         scope {
