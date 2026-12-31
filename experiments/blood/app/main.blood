@@ -148,6 +148,11 @@ priv fn App.command(mut a: App, place: mluva.control.Place) needs { std.sys.Cloc
         if a.window.agent.press() is .Some(why) { a.window.say(why) }
         return
     }
+    if place is .Left {
+        // Nobody is there to stop it any more: what was said stays a draft.
+        if a.window.agent.disarm(.Interrupted) && a.window.agent.attempt.phase is .Recording { a.window.asks.push(.Agent(.Stop)) }
+        return
+    }
     if place is .Keep { mluva.window.update(mut a.window, .Agent(.Keep)); return }
     a.visible = true
     match place {
@@ -155,6 +160,7 @@ priv fn App.command(mut a: App, place: mluva.control.Place) needs { std.sys.Cloc
         .Settings => mluva.window.update(mut a.window, .Show(.Settings))
         .Commands => mluva.window.update(mut a.window, .Commands(true))
         .Latest => a.window.open_latest()
+        .Left => ()
         .Window | .Agent | .Keep => ()
     }
 }
@@ -197,6 +203,9 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
     let program = mluva.platform.program()
     let guard = mluva.keys.guard(session, program)
     defer { if move guard is .Some(g) { let _ = try std.sys.IoChild.wait(move g) } }
+    let .Ok(made) = (try desktop.Breaks.new(session)) else { return 1 }
+    let breaks = move made
+    defer breaks.close()
     let .Ok(opened) = (try desktop.Fields.open(session)) else { return 1 }
     let fields = move opened
     let ink_file = std.path.join(paths.config, "screen-annotations.json")
@@ -273,6 +282,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         let ears = fork { mluva.control.serve(listener, shared, bell_out) }
         let worker = fork { mluva.engine.run(shared, bell_out) }
         let eyes = fork { shared.fields.follow() }
+        let watchman = fork { mluva.control.watch_breaks(breaks, shared, bell_out) }
         let porter = fork { mluva.models.run(shared.home, models, stock, shared, bell_out) }
         let phone_hub = hub.share()
         let operator = fork { mluva.phone.run(phone_hub, shared, dials, page, sound) }
@@ -513,6 +523,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         models.close()
         dials.close()
         shared.fields.stop()
+        breaks.stop()
         shared.order(.Quit)
         let _ = try mluva.control.send("quit")
         std.tasks.Task.join_ok(move worker)
@@ -520,6 +531,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         shared.camera.close()
         std.tasks.Task.join_ok(move camera)
         std.tasks.Task.join_ok(move eyes)
+        std.tasks.Task.join_ok(move watchman)
         std.tasks.Task.join_ok(move hands)
         std.tasks.Task.join_ok(move porter)
         std.tasks.Task.join_ok(move operator)

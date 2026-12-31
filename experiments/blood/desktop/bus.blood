@@ -197,7 +197,7 @@ fn Bus.unsubscribe(mut b: Bus, rule: str) needs { std.os.Libc, std.sys.Clock } f
 /// The connection's descriptor, for a poll of one's own; -1 when there is none.
 fn Bus.raw(b: Bus) -> i32 { if b.fd is .Some(fd) { fd.borrow().raw_fd() } else { NO_WAKE } }
 
-priv fn Bus.disconnect(mut b: Bus) needs { std.os.Libc } {
+fn Bus.disconnect(mut b: Bus) needs { std.os.Libc } {
     if std.mem.replace(mut b.fd, .None) is .Some(fd) { std.os.close_quiet(move fd) }
 }
 

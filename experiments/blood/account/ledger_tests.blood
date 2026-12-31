@@ -1,7 +1,7 @@
 /// The records of the shared notes: the cases of the Rust test `mluva-core/tests/account_sync.rs`.
 namespace account
 
-priv fn open_in(folder: str) -> store.History needs { std.sys.Fs } fails { store.Error } { store.History.open(std.path.join(folder, "history.sqlite3"))? }
+priv fn open_in(folder: str) -> store.History needs { std.sys.Clock, std.sys.Fs } fails { store.Error } { store.History.open(std.path.join(folder, "history.sqlite3"))? }
 
 priv fn dictated(mut h: store.History, raw: str, delivered: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { store.Error } {
     h.add(store.NewEntry { raw_text: raw.clone(), delivered_text: delivered.clone() })?.identifier

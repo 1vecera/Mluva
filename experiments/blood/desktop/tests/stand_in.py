@@ -393,7 +393,7 @@ class Desktop:
         self.bus.add_message_filter(self.arrived)
         self.helpers = Helpers(folder, self.address)
         self.portal, self.field, self.enabled = Portal(self.bus, "normal"), Field(self.bus, {}), True
-        for name in (PORTAL, REGISTRY, "org.a11y.Bus"):
+        for name in (PORTAL, REGISTRY, "org.a11y.Bus", "org.freedesktop.ScreenSaver", "org.freedesktop.login1"):
             self.bus.request_name(name)
 
     def arrived(self, _bus, message):
@@ -431,6 +431,10 @@ class Desktop:
             return {"same": expected == self.portal.trace, "trace": self.portal.trace}
         elif what == "enabled":
             self.enabled = ask["value"]
+        elif what == "leave":
+            for value in (True, False):
+                self.portal.signal("/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver", "ActiveChanged", "b", value)
+                self.portal.signal("/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PrepareForSleep", "b", value)
         elif what == "field":
             self.field = Field(self.bus, ask["setup"])
         elif what == "focus":

@@ -7,7 +7,7 @@ pub enum Command { Press, Release, Toggle, Cancel, Quit }
 
 /// What to bring up in the main window.
 @derive(Copy, Eq, Show)
-pub enum Place { Window, History, Settings, Commands, Agent, Keep, Latest }
+pub enum Place { Window, History, Settings, Commands, Agent, Keep, Latest, Left }
 
 @derive(Copy, Eq, Show)
 pub enum Order { Record(Command), Bring(Place) }
@@ -111,6 +111,14 @@ pub fn obey(a: mluva.engine.Shared, word: str, bell: std.os.Fd) -> bool needs { 
     }
     let _ = try std.os.write_all(bell, [1])
     true
+}
+
+/// Tells the window when the person leaves the computer.
+pub fn watch_breaks(b: desktop.Breaks, a: mluva.engine.Shared, bell: std.os.Fd) needs { std.os.Libc, std.sys.Clock } {
+    b.follow({ =>
+        let _ = a.places.send(.Left)
+        let _ = try std.os.write_all(bell, [1])
+    })
 }
 
 /// Receives words until `quit`.
