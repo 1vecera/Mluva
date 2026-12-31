@@ -26,13 +26,14 @@ It lives beside the installed Mluva: name `mluva-blood`, window class `mluva-blo
 | `meeting/` | Both sides of a conversation, archive and export | 850 |
 | `install/`, `widget/` | Installer and the bar button | 750 |
 | `phone/` | The page a phone records with | 750 |
+| `account/` | Sign-in, text sync and live words between devices | 1000 |
 
 That is 22,000 lines of Blood, with 5,800 lines of tests, against 62,500 lines of Rust and QML in the present parts. Each package has one `platform.blood` for what differs between systems. `vendor/` is Blood's own `ui`, copied in by `tools/setup` and ignored by git.
 
 ## Check it
 
 - `tools/blood test PACKAGE` for each folder above; the app's own package is called `mluva`. 245 tests.
-- `tests/private.sh OUT SCRIPT` runs the app on an invisible Sway with its own buses. The scripts are `scene.sh` (dictation), `window.sh` (clicks, keys and pictures), `local.sh`, `ink.sh`, `meeting.sh`, `agent.sh` and `phone.sh`.
+- `tests/private.sh OUT SCRIPT` runs the app on an invisible Sway with its own buses. The scripts are `scene.sh` (dictation), `window.sh` (clicks, keys and pictures), `local.sh`, `ink.sh`, `meeting.sh`, `agent.sh`, `account.sh` and `phone.sh`.
 - `tools/blood build mluva.main --emit ir --target macos-arm64 -o tmp/mac` compiles it for macOS.
 
 Tried only on the invisible desktop, with stand-ins for the microphone and the services: the keys, the drawing keys and meetings. The real ElevenLabs service and the real Qwen model on the graphics card were both used.

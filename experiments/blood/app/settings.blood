@@ -2,12 +2,13 @@
 namespace mluva.settings
 
 @derive(Copy, Eq)
-pub enum Section { Speech, Recording, Recorder, Workspace, Words, Privacy, Advanced }
+pub enum Section { Account, Speech, Recording, Recorder, Workspace, Words, Privacy, Advanced }
 
-const SECTIONS: [Section; 7] = [.Speech, .Recording, .Recorder, .Workspace, .Words, .Privacy, .Advanced]
+const SECTIONS: [Section; 8] = [.Account, .Speech, .Recording, .Recorder, .Workspace, .Words, .Privacy, .Advanced]
 
 fn Section.name(s: Section) -> str {
     match s {
+        .Account => "Account & devices"
         .Speech => "Speech recognition"
         .Recording => "Capture"
         .Recorder => "Recorder"
@@ -69,6 +70,7 @@ pub enum Msg {
     Finish
     Agent(mluva.agent.Msg)
     Models(mluva.models.Act)
+    Account(mluva.account.Msg)
     Ink(mluva.ink.Settings)
     Phone(mluva.phone.Msg)
 }
@@ -82,6 +84,7 @@ pub struct State {
     pub phone_changed: u64 = 0
     pub ink: mluva.ink.Settings = mluva.ink.Settings {}
     pub models: mluva.models.State = mluva.models.State {}
+    pub account: mluva.account.State = mluva.account.State {}
     /// The microphones that are plugged in, once somebody looked.
     pub devices: desktop.Devices = desktop.Devices { microphones: [], outputs: [] }
     pub config: store.Config = store.Config {}
@@ -213,6 +216,7 @@ pub fn update(mut s: State, move m: Msg, now_ns: u64, mut asks: Vec<mluva.window
             .Cancel => asks.push(.StopDownload)
         }
         .Step(n) => s.step = n
+        .Account(m) => mluva.account.update(mut s.account, move m)
         .Finish => {
             apply(mut s.config, .Welcomed)
             s.save(mut asks)
@@ -575,6 +579,7 @@ pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, agent: mluva.agen
         mluva.look.page(mut v, s.section.name(), 700.0) { mut v =>
             mluva.look.heading(mut v, l, "title", s.section.name(), .Title)
             match s.section {
+                .Account => v.scope("account", .Account) { mut v => mluva.account.draw(mut v, l, s.account) }
                 .Speech => speech_page(mut v, l, s)
                 .Recording => {
                     recording(mut v, l, s)

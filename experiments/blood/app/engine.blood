@@ -82,14 +82,17 @@ pub struct Shared {
     pub drawing: std.sync.Mutex<mluva.ink.Settings>
     pub paper: std.sync.Mutex<mluva.ink.Paper>
     pub camera: std.sync.Channel<mluva.ink.Job>
+    /// Addresses with which the browser came back from a sign-in.
+    pub returned: std.sync.Channel<str>
     pub sketches: std.sync.Channel<mluva.ink.Sketch>
 }
 
 pub fn Shared.release(move a: Shared) needs { std.os.Libc } {
-    let Shared { orders, desk, shown, config, keys, fields, places, paper, camera, sketches, drawing, .. } = move a
+    let Shared { returned, orders, desk, shown, config, keys, fields, places, paper, camera, sketches, drawing, .. } = move a
     let _ = std.sync.Mutex.into_inner(move drawing)
     let _ = std.sync.Mutex.into_inner(move paper)
     std.sync.Channel.release(move camera)
+    std.sync.Channel.release(move returned)
     std.sync.Channel.release(move sketches)
     std.sync.Channel.release(move orders)
     std.sync.Channel.release(move desk)

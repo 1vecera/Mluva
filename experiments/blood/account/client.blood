@@ -1,0 +1,265 @@
+/// The account's server as one signed-in device talks to it: addresses, sign-in, tokens and requests.
+namespace account
+
+/// The address of Mluva's account.
+pub const ORIGIN: str = "https://mluva.danielvecera.com"
+/// Where the browser returns to after signing in.
+priv const CALLBACK: str = "mluva://account"
+/// One request may take this long in all.
+priv const REQUEST_NS: u64 = 15_000_000_000
+priv const SECOND: u64 = 1_000_000_000
+priv const LONGEST_ANSWER: u64 = 8_000_000
+/// A sign-in that was begun is good for ten minutes.
+priv const LOGIN_NS: u64 = 600_000_000_000
+priv const REFUSED_LOGIN: str = "Sign in again to resume account sync."
+
+/// The one method that `speech.Socket` lacks, and its WebSocket for other packages.
+pub shareable extern service Wire {
+    priv fn method(handle: u64, name: [u8]) -> i32 = "mluva_account_method";
+    priv fn open(url: [u8], headers: [u8], timeout_ms: i32) -> u64 = "mluva_ws_open";
+    priv fn status(handle: u64) -> i32 = "mluva_ws_status";
+    priv fn send(handle: u64, message: [u8], binary: i32, timeout_ms: i32) -> i32 = "mluva_ws_send";
+    priv fn receive(handle: u64, timeout_ms: i32) -> i64 = "mluva_ws_receive";
+    priv fn take(handle: u64, mut out: [u8]) = "mluva_ws_take";
+    priv fn close(handle: u64) = "mluva_ws_close";
+}
+
+/// What went wrong. `status` is the server's, or 503 when it could not be reached; `message` is for the person and
+/// never holds a token or an address.
+struct Trouble { status: i32, message: str }
+
+/// Where the server's parts are. Not a secret.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Config { api: str, websocket: str, login: str, client_id: str, origin: str }
+
+/// What the keyring keeps. It is never written anywhere else.
+@derive(std.Json)
+struct Auth {
+    access_token: str
+    refresh_token: str
+    /// Seconds since 1970.
+    expires: i64
+    owner: str
+    device_id: str
+}
+
+/// A signed-in device.
+struct Session { config: Config, auth: Auth }
+
+/// Ends work that is no longer wanted: signing out, Incognito and quitting each raise the shared number.
+struct Halt { now: view std.sync.Atomic<u64>, at: u64 }
+fn Halt.on(h: Halt) -> bool { raised(h.now) != h.at }
+priv fn raised(now: std.sync.Atomic<u64>) -> u64 { now.load(.Acquire) }
+
+priv fn network() -> Trouble { Trouble { status: 503, message: "Account connection failed. Local recording still works; retry sync when online." } }
+
+priv fn refusal(status: i32) -> Trouble {
+    Trouble { status, message: match status {
+        401 => REFUSED_LOGIN
+        403 => "This device was removed. Sign out before connecting again."
+        409 => "This note changed on another device. Review both versions."
+        410 => "This note was deleted on another device."
+        400 | 413 => "A conversation cannot fit the account document limits. Keep it locally, shorten its working text or export it. Other notes can still sync."
+        _ => "Account request failed. Your local work is safe; retry when online."
+    } }
+}
+
+/// Fails unless `address` is encrypted, or plain to this computer. An address with a name before the host, or with
+/// signs that programs read differently, is refused.
+priv fn check_address(address: str, plain: str, secure: str) fails { Trouble } {
+    let bad = Trouble { status: 400, message: "Account endpoints must use HTTPS." }
+    for i in 0..address.len() { if address.byte(i) <= ' ' || address.byte(i) > '~' || address.byte(i) is '@' | '\\' { fail bad } }
+    let u = std.url.parse(address) catch { _ => fail bad.clone() }
+    let local = u.scheme == plain && (u.host == "127.0.0.1" || u.host == "localhost")
+    if u.host.is_empty() || !(u.scheme == secure || local) { fail bad }
+}
+
+priv fn without_slash(address: str) -> str { if address.ends_with("/") { address[0..address.len() - 1].clone() } else { address.clone() } }
+
+fn Config.check(c: Config, origin: str) fails { Trouble } {
+    check_address(c.api, "http", "https")?
+    check_address(c.websocket, "ws", "wss")?
+    check_address(c.login, "http", "https")?
+    if without_slash(c.origin) != without_slash(origin) { fail Trouble { status: 400, message: "Account host configuration does not match its address." } }
+}
+
+fn Config.load(origin: str, halt: Halt) -> Config needs { speech.Socket, Wire, std.sys.Clock } fails { Trouble } {
+    let (status, body) = exchange("GET", "${without_slash(origin)}/config.json", [], "", halt)?
+    if status >= 400 { fail refusal(status) }
+    if body.len() > 16_000 { fail Trouble { status: 400, message: "Invalid account configuration." } }
+    let config = std.json.decode<Config>(body) catch { _ => fail network() }
+    config.check(origin)?
+    config
+}
+
+/// One request and its answer. Redirects are not followed.
+priv fn exchange(method: str, address: str, headers: [str], body: str, halt: Halt) -> (i32, str) needs { speech.Socket, Wire, std.sys.Clock } fails { Trouble } {
+    check_address(address, "http", "https")?
+    for h in headers { for i in 0..h.len() { if h.byte(i) < ' ' || h.byte(i) > '~' { fail network() } } }
+    let handle = speech.Socket.http_open(std.bytes.of_str(address), std.bytes.of_str(std.text.join(headers.to_vec(), "\n")), std.bytes.of_str(body), LONGEST_ANSWER, 15)
+    if handle == 0 { fail network() }
+    defer speech.Socket.http_close(handle)
+    if Wire.method(handle, std.bytes.of_str(method)) != 1 { fail network() }
+    let end = std.sys.Clock.now() + REQUEST_NS
+    while speech.Socket.http_wait(handle, 50) == 0 { if halt.on() || std.sys.Clock.now() > end { fail network() } }
+    let status = speech.Socket.http_status(handle)
+    // A redirect is no answer from the account.
+    if halt.on() || status < 200 || (status >= 300 && status < 400) { fail network() }
+    // The text of a refusal is not read.
+    if status >= 400 { return (status, "") }
+    let length = speech.Socket.http_length(handle)
+    if length < 0 { fail network() }
+    let bytes = Vec.filled(length.to_u64(), 0u8)
+    speech.Socket.http_take(handle, mut bytes)
+    let answer = std.text.from_utf8(bytes) catch { _ => fail network() }
+    (status, answer)
+}
+
+/// Fields as a browser's form sends them.
+priv fn form(fields: [(str, str)]) -> str {
+    let body = ""
+    for (name, value) in fields {
+        if !body.is_empty() { body.push("&") }
+        std.url.encode_form(mut body, name)
+        body.push("=")
+        std.url.encode_form(mut body, value)
+    }
+    body
+}
+
+/// Asks the login server for tokens.
+priv fn tokens(config: Config, fields: [(str, str)], halt: Halt) -> std.json.Value needs { speech.Socket, Wire, std.sys.Clock } fails { Trouble } {
+    let (status, body) = exchange("POST", "${without_slash(config.login)}/oauth2/token", ["Content-Type: application/x-www-form-urlencoded"], form(fields), halt)?
+    // Not 401: that would sign this device out and take its downloaded notes away.
+    if status >= 400 && status < 500 { fail Trouble { status: 503, message: REFUSED_LOGIN } }
+    if status >= 400 { fail refusal(status) }
+    std.json.Value.parse(body) catch { _ => fail network() }
+}
+
+priv fn word(v: std.json.Value, key: str) -> str {
+    let .Some(found) = v.get_view(key) else { return "" }
+    found.as_str() ?? ""
+}
+
+priv fn epoch() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn expiry(answer: std.json.Value) -> i64 needs { std.sys.Clock } {
+    let seconds = if answer.get_view("expires_in") is .Some(s) { s.as_i64() ?? 0 } else { 0 }
+    epoch() + std.num.clamp(seconds, 0, 31_536_000)
+}
+
+/// A sign-in that waits for the browser.
+struct Login { url: str, verifier: str, state: str, config: Config, started: u64 }
+
+priv fn random_word() -> str needs { std.sys.Random } fails { Trouble } {
+    let bytes = std.sys.Random.bytes(32) catch { _ => fail network() }
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+fn Login.new(move config: Config) -> Login needs { std.sys.Random, std.sys.Clock } fails { Trouble } {
+    let verifier = random_word()?
+    let state = random_word()?
+    let challenge = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad)
+    let query = form([
+        ("response_type", "code"), ("client_id", config.client_id.clone()), ("redirect_uri", CALLBACK), ("scope", "openid email")
+        ("state", state.clone()), ("code_challenge", challenge), ("code_challenge_method", "S256")
+    ])
+    Login { url: "${without_slash(config.login)}/oauth2/authorize?$query", verifier, state, config, started: std.sys.Clock.now() }
+}
+
+/// Takes the address the browser came back with, and signs this device in.
+fn Login.finish(l: Login, uri: str, halt: Halt) -> Session needs { speech.Socket, Wire, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    if std.sys.Clock.now() > l.started + LOGIN_NS { fail Trouble { status: 401, message: "Sign-in expired. Start again from Mluva." } }
+    let query = if uri == CALLBACK { "" } else if uri.starts_with("$CALLBACK?") { uri[CALLBACK.len() + 1..uri.len()].clone() } else {
+        fail Trouble { status: 400, message: "Invalid sign-in callback." }
+    }
+    if (try query.find("#")) is .Ok(end) { query = query[0..end].clone() }
+    if (std.url.query_param(query, "state") catch { _ => "" }) != l.state { fail Trouble { status: 400, message: "Sign-in could not be verified. Try again." } }
+    let code = std.url.query_param(query, "code") catch { _ => fail Trouble { status: 400, message: "Sign-in was cancelled." } }
+    let answer = tokens(l.config, [
+        ("grant_type", "authorization_code"), ("client_id", l.config.client_id.clone()), ("redirect_uri", CALLBACK), ("code", code), ("code_verifier", l.verifier.clone())
+    ], halt)?
+    let access = word(answer, "access_token")
+    if access.is_empty() { fail Trouble { status: 401, message: "Sign-in returned no access token." } }
+    // This only chooses the local records. The server checks the token itself before every answer.
+    let owner = token_owner(access)
+    if owner.is_empty() { fail Trouble { status: 401, message: "Sign-in returned no account identity." } }
+    let device = std.Uuid.v4() catch { _ => fail network() }
+    Session { config: l.config.clone(), auth: Auth { access_token: access, refresh_token: word(answer, "refresh_token"), expires: expiry(answer), owner, device_id: device.text() } }
+}
+
+/// The identity inside an access token; empty when there is none.
+priv fn token_owner(access: str) -> str {
+    let parts = access.split(".")
+    if parts.len() < 2 { return "" }
+    let bytes = Vec.filled(parts[1].len(), 0u8)
+    let length = std.enc.base64_decode_into(std.bytes.of_str(parts[1]), .UrlNoPad, mut bytes) catch { _ => return "" }
+    let claims = std.json.Value.parse_bytes(bytes[0..length]) catch { _ => return "" }
+    word(claims, "sub")
+}
+
+fn Shared.current(a: Shared) -> Session fails { Trouble } {
+    let held = a.session.with { mut s => s.clone() }
+    held ?? fail Trouble { status: 401, message: "Signed out. Sign in to sync again." }
+}
+
+/// The sign-in with a token that is good for another minute, renewed when it has to be.
+priv fn fresh(a: Shared, halt: Halt) -> Session needs { speech.Socket, Wire, std.sys.Clock } fails { Trouble } {
+    let session = a.current()?
+    let used = session.auth.refresh_token.clone()
+    if session.auth.expires >= epoch() + 60 { return session }
+    let answer = match try tokens(session.config, [("grant_type", "refresh_token"), ("client_id", session.config.client_id.clone()), ("refresh_token", used.clone())], halt) {
+        .Ok(answer) => answer
+        .Err(e) => {
+            // The other thread may have used the same renewal a moment earlier.
+            let now = a.current()?
+            if now.auth.refresh_token == used || now.auth.expires < epoch() + 60 { fail e }
+            return now
+        }
+    }
+    let access = word(answer, "access_token")
+    if access.is_empty() { fail Trouble { status: 503, message: REFUSED_LOGIN } }
+    session.auth.access_token = access
+    session.auth.expires = expiry(answer)
+    let refresh = word(answer, "refresh_token")
+    if !refresh.is_empty() { session.auth.refresh_token = refresh }
+    a.session.with { mut s => if s is .Some(old) && old.auth.device_id == session.auth.device_id { s = .Some(session.clone()) } }
+    session
+}
+
+fn Session.headers(s: Session) -> Vec<str> { ["Authorization: Bearer ${s.auth.access_token}", "Origin: ${s.config.origin}"] }
+
+/// One request to the account's own service. `body` is a JSON object, or empty for none; the device is added to both.
+priv fn api(a: Shared, method: str, path: str, body: str, halt: Halt) -> str needs { speech.Socket, Wire, std.sys.Clock } fails { Trouble } {
+    let s = fresh(a, halt)?
+    let device = std.json.encode(s.auth.device_id)
+    let sent = if body.is_empty() { "" } else if body == "{}" { "{\"deviceId\":$device}" } else { "{\"deviceId\":$device,${body[1..]}" }
+    let headers = s.headers()
+    if !sent.is_empty() { headers.push("Content-Type: application/json") }
+    let address = "${without_slash(s.config.api)}$path${if path.contains("?") { "&" } else { "?" }}"
+    let (status, answer) = exchange(method, "${address}deviceId=${s.auth.device_id}", headers, sent, halt)?
+    if status >= 400 { fail refusal(status) }
+    answer
+}
+
+/// Runs a keyring command with `input` and returns what it printed; `.None` when it could not do it.
+priv fn ask_keyring(command: Option<std.sys.Command>, input: str, wait_ns: u64, halt: Option<Halt>) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let .Some(c) = command else { return .None }
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) catch { _ => return .None }
+    // The secret goes in as input, never on a command line. The exit decides whether it was taken.
+    let _ = try child.write_all(std.bytes.of_str(input))
+    child.close_stdin()
+    let end = std.sys.Clock.now() + wait_ns
+    let exit: Option<std.sys.Exit> = .None
+    while exit is .None && std.sys.Clock.now() < end {
+        if halt is .Some(h) && h.on() { break }
+        exit = (try child.wait_within(50_000_000)).ok() ?? .None
+    }
+    let out = std.bytes.Bytes.new()
+    if exit is .Some(_) { while out.len() < 65_536 && ((try child.read_stdout_within(mut out, SECOND)).ok() ?? 0) > 0 { } }
+    std.sys.IoChild.abort(move child)
+    if exit != .Some(.Code { code: 0 }) { return .None }
+    let text = out.to_str() catch { _ => return .None }
+    .Some(text)
+}

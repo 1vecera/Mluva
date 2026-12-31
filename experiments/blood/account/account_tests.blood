@@ -1,0 +1,378 @@
+/// A whole device against `tests/fake_account.py`, with stand-ins for the keyring and the browser.
+namespace account
+
+/// The stand-in server and the folder of one device.
+priv linear struct Stage { child: std.sys.IoChild, dir: std.r#test.TempDir, address: str, scripts: str }
+
+priv fn Stage.open() -> Stage needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound, std.Malformed } {
+    let here = std.sys.Fs.resolve(".")?
+    let scripts = "${here[0..here.find("/experiments/blood")?]}/experiments/blood/account/tests"
+    let command = std.sys.command("python3")
+    command.args = ["$scripts/fake_account.py"]
+    let dir = std.r#test.TempDir.with_prefix("mluva-account")?
+    errdefer dir.close_quiet()
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+    errdefer std.sys.IoChild.abort(move child)
+    let line = std.bytes.Bytes.new()
+    while !(line.to_str()?).contains("\n") { if child.read_stdout_within(mut line, 10_000_000_000)? == 0 { break } }
+    Stage { child, dir, address: line.to_str()?.trim(), scripts }
+}
+
+priv fn Stage.shut(move s: Stage) needs { std.sys.Fs, std.sys.Process } {
+    let Stage { child, dir, .. } = move s
+    std.sys.IoChild.abort(move child)
+    dir.close_quiet()
+}
+
+priv fn Stage.home(s: Stage) -> Home {
+    Home {
+        history: std.path.join(s.dir.path(), "history.sqlite3"), origin: s.address.clone()
+        programs: Programs { keyring: ["sh", "${s.scripts}/keyring.sh", s.dir.path().clone()], browser: ["sh", "${s.scripts}/browser.sh", "${s.dir.path()}/opened"] }
+    }
+}
+
+priv fn never() -> std.sync.Atomic<u64> { std.sync.Atomic.new(0u64) }
+
+/// Acts as another device or looks at the server.
+priv fn Stage.control(s: Stage, order: str) -> std.json.Value needs { speech.Socket, Wire, std.sys.Clock } fails { std.json.Bad } {
+    let calm = never()
+    let (_, body) = exchange("POST", "${s.address}/control", ["Content-Type: application/json"], order, Halt { now: calm, at: 0 }) catch { _ => (0i32, "null") }
+    std.json.Value.parse(body)?
+}
+
+priv fn Stage.file(s: Stage, name: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(std.path.join(s.dir.path(), name)) catch { _ => "" } }
+
+/// What a word says, in one line.
+priv fn told(w: Word) -> str {
+    match w {
+        .Status(t) => "status $t"
+        .Ready => "ready"
+        .Connected(c) => "connected ${c.sync_new} ${c.selected.len()}"
+        .SignedOut { clean } => "out $clean"
+        .Devices { name, others } => "devices $name ${std.text.join(others.map({ d => d.name.clone() }), ",")}"
+        .Conflict { theirs, mine } => "conflict $mine | ${theirs.text}"
+        .Settled(_) => "settled"
+        .Changed { id } => "changed $id"
+        .Recorded(t) => "recorded $t"
+        .Heard(h) => "heard ${h.phase} ${h.text}"
+    }
+}
+
+/// Waits for the word that begins like `start`; no word may hold a secret.
+priv fn hear(a: Shared, start: str) -> Word needs { std.sys.Stdio } {
+    loop {
+        let next = a.words.recv_timeout(20_000_000_000)
+        match move next {
+            .Ok(w) => {
+                let line = told(w)
+                assert !line.contains("private-") && !line.contains("good code")
+                if line.starts_with(start) { return w }
+            }
+            .Err(_) => { std.sys.Stdio.eprintln("never heard: $start"); assert false; return .Ready }
+        }
+    }
+}
+
+/// Waits until the working text of a note is `text`; empty for a note that is gone.
+priv fn settles(a: Shared, mut h: store.History, id: str, text: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for i in 0..400 {
+        // Sooner than the worker would look by itself.
+        if i % 6 == 0 { let _ = a.orders.send(.Sync) }
+        if (works(mut h, id) catch { _ => "" }) == text { return true }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+/// Waits until the server's note `id` has `text`, and is gone when that is empty.
+priv fn arrives(s: Stage, a: Shared, id: str, text: str) -> bool needs { speech.Socket, Wire, std.sys.Clock } fails { std.json.Bad } {
+    for i in 0..400 {
+        // Sooner than the worker would look by itself.
+        if i % 6 == 0 { let _ = a.orders.send(.Sync) }
+        let found = ""
+        if s.control("{\"do\":\"notes\"}")?.get_view("notes") is .Some(notes) {
+            for k in 0..notes.len() { if notes.at_view(k) is .Some(n) && word(n, "id") == id { found = word(n, "text") } }
+        }
+        if found == text { return true }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+priv fn sign_in(s: Stage, a: Shared) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, speech.Socket, Wire } fails { std.json.Bad } {
+    let _ = a.orders.send(.SignIn)
+    let _ = hear(a, "status Finish signing in")
+    for _ in 0..100 { if s.file("opened").is_empty() { std.sys.Clock.sleep(std.time.millis(50)) } }
+    let answer = s.control("{\"do\":\"authorize\",\"url\":${std.json.encode(s.file("opened"))}}")?
+    let _ = a.orders.send(.Callback { uri: word(answer, "callback"), name: "Desk" })
+}
+
+priv fn other(text: str) -> str { "{\"do\":\"add\",\"note\":{\"id\":\"$REMOTE\",\"rawText\":\"Remote original\",\"text\":\"$text\"}}" }
+
+test "a device signs in, shares what the person chose and takes changes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, speech.Socket, Wire } {
+        let s = Stage.open()?
+        defer Stage.shut(move s)
+        let home = s.home()
+        let h = open_in(s.dir.path())?
+        defer store.History.close(move h)
+        let old = dictated(mut h, "Private old history", "Private old history")?
+        let a = Shared.new()
+        defer Shared.release(move a)
+        let (ear, bell) = std.os.unix_pair_nonblocking()?
+        defer { std.sys.close_quiet(move ear); std.sys.close_quiet(move bell) }
+        scope {
+            let worker = fork { run(home, a, bell) }
+            defer std.tasks.Task.join_ok(move worker)
+            let live = fork { listen(a, bell) }
+            defer std.tasks.Task.join_ok(move live)
+            defer a.close()
+            let _ = a.orders.send(.Callback { uri: "mluva://account?state=stale&code=stale", name: "Desk" })
+            let _ = hear(a, "status Start sign-in from Mluva")
+            let _ = a.orders.send(.Share(old.clone()))
+            let _ = hear(a, "status Sign in before sharing")
+            sign_in(s, a)?
+            let _ = hear(a, "connected false 0")
+            let _ = hear(a, "devices Desk Phone")
+            // Signing in shares nothing, and neither does a new recording without the person's choice.
+            let quiet = dictated(mut h, "Quiet", "Quiet")?
+            let _ = a.orders.send(.Sync)
+            let _ = hear(a, "recorded Quiet")
+            let _ = a.orders.send(.Choices(store.SyncChoices { sync_new: true, selected: ["aaaaaaaa-0000-4000-8000-000000000001"] }))
+            let mine = dictated(mut h, "My words", "My words")?
+            let _ = hear(a, "recorded My words")
+            assert arrives(s, a, mine, "My words")?
+            assert arrives(s, a, quiet, "")? && arrives(s, a, old, "")?
+            let _ = a.orders.send(.Share(old.clone()))
+            assert arrives(s, a, old, "Private old history")?
+            // Edits in both directions.
+            h.save_text(mine, "My better words", .None)?
+            assert arrives(s, a, mine, "My better words")?
+            let _ = s.control("{\"do\":\"edit\",\"id\":\"$mine\",\"text\":\"Better still\"}")?
+            assert settles(a, mut h, mine, "Better still")
+            let _ = s.control(other("Remote text"))?
+            assert settles(a, mut h, REMOTE, "Remote text")
+            // Not while the person types in it.
+            a.unsaved.with { mut id => id = REMOTE.clone() }
+            let _ = s.control("{\"do\":\"edit\",\"id\":\"$REMOTE\",\"text\":\"Under the pen\"}")?
+            std.sys.Clock.sleep(std.time.millis(3_500))
+            assert works(mut h, REMOTE)? == "Remote text"
+            a.unsaved.with { mut id => id = "" }
+            assert settles(a, mut h, REMOTE, "Under the pen")
+            assert !(s.control("{\"do\":\"log\"}")?.encode()).contains("Quiet")
+        }
+    }
+}
+
+test "conflicts wait for a choice, deletions go both ways, and signing out leaves what was recorded here" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, speech.Socket, Wire } {
+        let s = Stage.open()?
+        defer Stage.shut(move s)
+        let home = s.home()
+        let h = open_in(s.dir.path())?
+        defer store.History.close(move h)
+        let old = dictated(mut h, "Old", "Old")?
+        let a = Shared.new()
+        defer Shared.release(move a)
+        let (ear, bell) = std.os.unix_pair_nonblocking()?
+        defer { std.sys.close_quiet(move ear); std.sys.close_quiet(move bell) }
+        scope {
+            let worker = fork { run(home, a, bell) }
+            defer std.tasks.Task.join_ok(move worker)
+            let live = fork { listen(a, bell) }
+            defer std.tasks.Task.join_ok(move live)
+            defer a.close()
+            let _ = s.control(other("Remote text"))?
+            sign_in(s, a)?
+            assert settles(a, mut h, REMOTE, "Remote text")
+            let _ = hear(a, "status Connected · text sync ready")
+            let _ = a.orders.send(.Choices(store.SyncChoices { sync_new: true }))
+            let _ = a.orders.send(.Share(old.clone()))
+            let mine = dictated(mut h, "My words", "My words")?
+            assert arrives(s, a, mine, "My words")? && arrives(s, a, old, "Old")?
+            // Both sides change while the connection is gone.
+            let _ = s.control("{\"do\":\"offline\",\"on\":true}")?
+            let _ = hear(a, "status Offline · native recording continues. Saved text will retry.")
+            h.save_text(mine, "Mine offline", .None)?
+            h.save_text(REMOTE, "Also mine", .None)?
+            let _ = s.control("{\"do\":\"edit\",\"id\":\"$mine\",\"text\":\"Theirs\"}")?
+            let _ = s.control("{\"do\":\"edit\",\"id\":\"$REMOTE\",\"text\":\"Also theirs\"}")?
+            let _ = s.control("{\"do\":\"offline\",\"on\":false}")?
+            let _ = hear(a, "status Connected · text sync ready")
+            let told_mine = false
+            let told_other = false
+            while !told_mine || !told_other {
+                if hear(a, "conflict") is .Conflict { theirs, mine: here } {
+                    if theirs.id == mine && !told_mine { assert here == "Mine offline" && theirs.text == "Theirs"; told_mine = true; let _ = a.orders.send(.KeepMine(theirs.clone())) }
+                    if theirs.id == REMOTE && !told_other { assert here == "Also mine" && theirs.text == "Also theirs"; told_other = true; let _ = a.orders.send(.UseTheirs(theirs.clone())) }
+                }
+            }
+            assert arrives(s, a, mine, "Mine offline")?
+            assert settles(a, mut h, REMOTE, "Also theirs")
+            // Deletions in both directions, also with a live hint.
+            h.delete(old)?
+            assert arrives(s, a, old, "")?
+            let _ = s.control("{\"do\":\"delete\",\"id\":\"$mine\"}")?
+            assert settles(a, mut h, mine, "")
+            // A note that does not fit does not hold up the others.
+            let large = dictated(mut h, "Large", "Large")?
+            let _ = s.control("{\"do\":\"refuse\",\"id\":\"$large\"}")?
+            let _ = hear(a, "status A conversation cannot fit the account document limits.")
+            let small = dictated(mut h, "Small", "Small")?
+            assert arrives(s, a, small, "Small")?
+            // A continued recording and a merge carry the original words.
+            let more = dictated(mut h, "More", "More")?
+            assert arrives(s, a, more, "More")?
+            let _ = h.merge(small, more)?
+            assert arrives(s, a, small, "Small\n\nMore")? && arrives(s, a, more, "")?
+            let _ = a.orders.send(.Rename("Study"))
+            let _ = hear(a, "status Device name saved.")
+            // Signing out keeps what was recorded here and forgets the rest.
+            assert s.file("account-host.json").contains("clientId") && !s.file("account-host.json").contains("private-")
+            assert s.file("secret").contains("private-refresh-0")
+            let _ = a.orders.send(.SignOut { at: a.interrupt() })
+            let _ = hear(a, "out true")
+            assert settles(a, mut h, REMOTE, "") && works(mut h, small)? == "Small\n\nMore"
+        }
+        assert s.file("secret") == "" && s.file("account-host.json") == ""
+        let calls = s.file("calls")
+        assert !calls.contains("private-")
+        for line in calls.trim().lines() { assert line.contains("application mluva-blood origin ${s.address}") }
+        let log = s.control("{\"do\":\"log\"}")?.encode()
+        assert log.contains("/oauth2/revoke")
+        for field in ["audio", "language", "provider", "recognition", "delivery_outcome"] { assert !log.contains(field) }
+        assert !(s.control("{\"do\":\"notes\"}")?.encode()).contains("Study")
+    }
+}
+
+test "a restart signs in again, tokens are renewed, and Incognito sends and takes nothing" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, speech.Socket, Wire } {
+        let s = Stage.open()?
+        defer Stage.shut(move s)
+        let home = s.home()
+        let h = open_in(s.dir.path())?
+        defer store.History.close(move h)
+        let (ear, bell) = std.os.unix_pair_nonblocking()?
+        defer { std.sys.close_quiet(move ear); std.sys.close_quiet(move bell) }
+        let first = Shared.new()
+        defer Shared.release(move first)
+        // Every token is already too old, so that each request needs a new one.
+        let _ = s.control("{\"do\":\"expire\",\"seconds\":0}")?
+        scope {
+            let worker = fork { run(home, first, bell) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer first.close()
+            sign_in(s, first)?
+            let _ = hear(first, "connected false 0")
+            let _ = first.orders.send(.Choices(store.SyncChoices { sync_new: true, selected: ["aaaaaaaa-0000-4000-8000-000000000001"] }))
+            let id = dictated(mut h, "Before", "Before")?
+            assert arrives(s, first, id, "Before")?
+            let _ = s.control("{\"do\":\"expire\",\"seconds\":3600}")?
+            let _ = first.orders.send(.Sync)
+            std.sys.Clock.sleep(std.time.seconds(1))
+        }
+        // The keyring has the last renewal, not the one from the sign-in.
+        let renewals = count(s.control("{\"do\":\"notes\"}")?, "renewals")
+        assert renewals > 2 && s.file("secret").contains("private-refresh-$renewals\"")
+        let a = Shared.new()
+        defer Shared.release(move a)
+        scope {
+            let worker = fork { run(home, a, bell) }
+            defer std.tasks.Task.join_ok(move worker)
+            let live = fork { listen(a, bell) }
+            defer std.tasks.Task.join_ok(move live)
+            defer a.close()
+            let _ = hear(a, "connected true 1")
+            let _ = hear(a, "status Connected · text sync ready")
+            let _ = a.orders.send(.Private { on: true, at: a.interrupt() })
+            std.sys.Clock.sleep(std.time.seconds(1))
+            let before = s.control("{\"do\":\"log\"}")?.get("requests")?.len()
+            let _ = s.control(other("From elsewhere"))?
+            let _ = a.orders.send(.Share(REMOTE.clone()))
+            let _ = hear(a, "status Account sharing is paused in Incognito.")
+            let _ = a.orders.send(.Sync)
+            // Incognito keeps no history; a row that appears now stays private afterwards too.
+            let secret = dictated(mut h, "Never leaves", "Never leaves")?
+            std.sys.Clock.sleep(std.time.millis(3_500))
+            assert s.control("{\"do\":\"log\"}")?.get("requests")?.len() == before
+            assert (try h.find(REMOTE)) is .Err(_)
+            let _ = a.orders.send(.Private { on: false, at: a.interrupt() })
+            assert settles(a, mut h, REMOTE, "From elsewhere")
+            assert arrives(s, a, secret, "")?
+            // Removed elsewhere: the live connection says so.
+            let _ = hear(a, "status Connected · text sync ready")
+            let _ = s.control("{\"do\":\"push\",\"event\":{\"type\":\"revoked\"}}")?
+            let _ = hear(a, "out true")
+            assert settles(a, mut h, REMOTE, "")
+            let _ = a.orders.send(.Devices)
+        }
+        assert !(s.control("{\"do\":\"log\"}")?.encode()).contains("Never leaves")
+    }
+}
+
+test "live words arrive once and in order, also over a broken connection" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, speech.Socket, Wire } {
+        let s = Stage.open()?
+        defer Stage.shut(move s)
+        let home = s.home()
+        let (ear, bell) = std.os.unix_pair_nonblocking()?
+        defer { std.sys.close_quiet(move ear); std.sys.close_quiet(move bell) }
+        let a = Shared.new()
+        defer Shared.release(move a)
+        scope {
+            let worker = fork { run(home, a, bell) }
+            defer std.tasks.Task.join_ok(move worker)
+            let live = fork { listen(a, bell) }
+            defer std.tasks.Task.join_ok(move live)
+            defer a.close()
+            std.sys.Fs.write(std.path.join(s.dir.path(), "locked"), [])?
+            sign_in(s, a)?
+            let _ = hear(a, "status Keyring unavailable. This sign-in lasts until Mluva closes.")
+            let _ = s.control("{\"do\":\"fault\",\"path\":\"ack\",\"status\":1}")?
+            let to = ["aaaaaaaa-0000-4000-8000-000000000001"]
+            let me = Speaking {}
+            me.preview(a, REMOTE, "Hel", to)
+            me.preview(a, REMOTE, "Hello", to)
+            me.preview(a, REMOTE, "Hello", to)
+            assert me.finish(a, std.text.join(Vec.filled(8_000, "ž"), ""), to)
+            let said = ""
+            for _ in 0..200 {
+                let heard = s.control("{\"do\":\"log\"}")?.get("live")?
+                said = ""
+                for i in 0..heard.len() { let m = heard.at(i)?; said.push("${word(m, "phase")}${count(m, "sequence")}:${word(m, "text").len()} ") }
+                if said.contains("stopped") { break }
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+            assert said == "started0:0 started0:0 partial1:3 partial2:5 segment3:15000 segment4:1000 stopped5:0 "
+            let _ = s.control("{\"do\":\"push\",\"event\":{\"type\":\"stream\",\"sessionId\":\"x\",\"sequence\":0,\"phase\":\"partial\",\"text\":\"Ahoj\",\"deviceName\":\"Phone\"}}")?
+            let _ = hear(a, "heard partial Ahoj")
+        }
+    }
+}
+
+test "incoming words are put together, and repeats change nothing" {
+    let l = Listening {}
+    let piece = Heard { session: "x", sequence: 0, phase: "partial", text: "He", device: "Phone" }
+    assert l.hear(piece) == .Some("Phone · Live words\nHe")
+    assert l.hear(piece) == .None
+    assert l.hear(Heard { sequence: 1, phase: "segment", text: "Hello.", ..piece.clone() }) == .Some("Phone · Live words\nHello.")
+    assert l.hear(Heard { sequence: 2, phase: "segment", text: "Bye.", ..piece.clone() }) == .Some("Phone · Live words\nHello.\nBye.")
+    assert l.hear(Heard { sequence: 3, phase: "stopped", text: "", device: "", ..piece.clone() }) == .Some("Your device · Finished · see History after saving\nHello.\nBye.")
+}
+
+test "only encrypted addresses and this computer are talked to, and a foreign callback signs nobody in" {
+    provide { std.sys.Host, speech.Socket, Wire } {
+        for good in ["https://a.example/x", "http://127.0.0.1:8080", "http://localhost/x"] { assert (try check_address(good, "http", "https")).is_ok() }
+        for bad in ["http://a.example", "https://user:x@a.example", "ftp://a.example", "https://", "http://127.0.0.1.evil.example", "http://localhost\\@evil.example", ""] { assert (try check_address(bad, "http", "https")).is_err() }
+        let config = Config { api: "https://a.example/api", websocket: "wss://a.example", login: "https://a.example", client_id: "c", origin: "https://a.example" }
+        assert (try config.check("https://a.example/")).is_ok() && (try config.check("https://b.example")).is_err()
+        let calm = never()
+        let login = Login.new(config)?
+        assert !login.url.contains(login.verifier)
+        for (uri, said) in [("https://account?state=${login.state}", "Invalid sign-in callback."), ("mluva://account/?state=${login.state}", "Invalid sign-in callback.")
+            ("mluva://account?state=x&code=y", "Sign-in could not be verified. Try again."), ("mluva://account?state=${login.state}", "Sign-in was cancelled.")] {
+            let answer = try login.finish(uri, Halt { now: calm, at: 0 })
+            assert answer is .Err(e) && e.message == said
+        }
+    }
+}

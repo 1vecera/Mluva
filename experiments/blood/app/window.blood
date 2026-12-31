@@ -99,7 +99,7 @@ pub fn State.hear(mut s: State, move n: mluva.desk.News) {
         }
         .Heard { id, text } => s.agent.recognized(text, id)
         .Dropped => s.agent.abandon(.Interrupted)
-        .Changed => s.refresh()
+        .Changed => { s.refresh(); s.settings.account.look() }
         .Configured(c) => {
             if s.settings.unsaved == 0 { s.settings.config = move c }
             s.refresh()
@@ -283,6 +283,7 @@ pub fn draw(mut v: ui.View<Msg>, s: State) {
     v.stack("window", ui.Box { style: back, h: .Fill }) { mut v =>
         v.col("frame", ui.Box.fill()) { mut v =>
             header(mut v, s)
+            mluva.account.draw_incoming(mut v, l, s.settings.account)
             v.row("body", ui.Box { h: .Fill }) { mut v =>
                 if s.sidebar { sidebar(mut v, s) }
                 v.col("page", ui.Box.fill()) { mut v =>

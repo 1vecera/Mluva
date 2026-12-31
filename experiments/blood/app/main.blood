@@ -170,7 +170,7 @@ priv fn App.place_overlay(mut a: App) {
     a.places += 1
 }
 
-priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, speech.Socket, local.Fetch, phone.Signature, words.LocalTime, ui.WindowHost, LayerHost } {
+priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, speech.Socket, account.Wire, local.Fetch, phone.Signature, words.LocalTime, ui.WindowHost, LayerHost } {
     let path = mluva.control.path()
     if (try std.os.unix_connect(path)) is .Ok(fd) {
         std.os.close_quiet(move fd)
@@ -216,6 +216,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         talking: std.sync.Atomic.new(0u64)
         paper: std.sync.Mutex.new(mluva.ink.blank())
         camera: std.sync.Channel.unbounded<mluva.ink.Job>()
+        returned: std.sync.Channel.unbounded<str>()
         sketches: std.sync.Channel.unbounded<mluva.ink.Sketch>()
         desk: std.sync.Channel.unbounded<mluva.desk.Ask>()
         shown: std.sync.Mutex.new(mluva.engine.Shown {})
@@ -262,6 +263,9 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
     app.window.start()
     app.window.meeting.start()
     let talks = mluva.meeting.Shared.open(paths.data)
+    let accounts = account.Shared.new()
+    let account_home = account.Home.of(paths, config.incognito_mode)
+    app.window.settings.account = mluva.account.State.start(config.incognito_mode)
     if !trouble.is_empty() { app.window.say(trouble) }
     scope {
         let ears = fork { mluva.control.serve(listener, shared, bell_out) }
@@ -274,6 +278,8 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         let camera = fork { mluva.ink.run(easel, shared.paper, shared.camera, shared.sketches, news, bell_out) }
         let taper = fork { mluva.meeting.recorder(talks, shared.config, shared.keys, bell_out) }
         let clerk = fork { mluva.meeting.clerk(talks, shared.config, bell_out) }
+        let syncer = fork { account.run(account_home, accounts, bell_out) }
+        let listener_there = fork { account.listen(accounts, bell_out) }
         let desk = fork { mluva.desk.run(paths, shared.desk, news, shared.config, shared.fields, shared.sketches, bell_out) }
         let couriers = (fork { mluva.agent.courier(jobs, words, places, session, shared.keys, stop, hush, bell_out) }, fork { mluva.agent.courier(jobs, words, places, session, shared.keys, stop, hush, bell_out) }, fork { mluva.agent.courier(jobs, words, places, session, shared.keys, stop, hush, bell_out) })
         let r = ui.app.Runner.open<Win, Msg>()
@@ -319,7 +325,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                 if a.window.workspace.editor.blinks() { sh.every("caret", std.time.millis(530), .Window(.Workspace(.Edit(.Blink)))) }
                 sh.fd(bell_fd, .Bell)
                 sh.every("theme", std.time.millis(3_000), .Theme)
-                if a.overlay.phase is .Recording || a.window.settings.models.busy || a.window.notice.len() > 0 || a.window.settings.unsaved > 0 || a.window.settings.phone_changed > 0 || a.window.workspace.changed_ns > 0 { sh.every("clock", std.time.millis(200), .Second) }
+                if a.overlay.phase is .Recording || a.window.settings.models.busy || a.window.notice.len() > 0 || a.window.settings.account.ticks() || a.window.settings.unsaved > 0 || a.window.settings.phone_changed > 0 || a.window.workspace.changed_ns > 0 { sh.every("clock", std.time.millis(200), .Second) }
                 if a.window.meeting.ticks() { sh.every("meeting", std.time.millis(250), .Second) }
                 if a.window.settings.phone.enabled { sh.every("phone", std.time.millis(200), .Second) }
                 if a.window.agent.enabled() { sh.every("agents", std.time.millis(if a.window.agent.ticks() { 100 } else { 2_000 }), .Second) }
@@ -361,6 +367,12 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                         }
                         while stock.try_recv() is .Ok(n) { a.window.settings.models.hear(n) }
                         while talks.words.try_recv() is .Ok(w) { a.window.meeting.hear(w) }
+                        while accounts.words.try_recv() is .Ok(w) { a.window.settings.account.hear(w.clone()) }
+                        while shared.returned.try_recv() is .Ok(uri) {
+                            a.window.settings.account.come_back(uri)
+                            a.window.settings.section = .Account
+                            a.command(.Settings)
+                        }
                         while words.try_recv() is .Ok(w) { match move w {
                             .Said(text) => a.window.say(text)
                             .Devices(list) => a.window.settings.devices = list
@@ -385,6 +397,14 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                 }
                 a.window.settings.tick(t, mut a.window.asks)
                 a.window.tick()
+                let open_note = a.window.workspace.open.id.clone()
+                let typing = a.window.workspace.changed_ns > 0
+                a.window.settings.account.tick(accounts, t, a.window.settings.config.incognito_mode, a.window.live, open_note, typing)
+                for id in a.window.settings.account.take_changed() {
+                    a.window.hear(.Changed)
+                    // `.Opened` turns to the workspace, so an open note is only shown again while the person is there.
+                    if id == open_note && !id.is_empty() && !typing && a.window.page is .Workspace { a.window.asks.push(.Library(.Open(id.clone()))) }
+                }
                 a.follow_phone(hub, shared)
                 a.window.settings.models.received = shared.fetched.load(.Relaxed)
                 if a.window.agent.busy || a.window.meeting.busy() || !a.window.agent.settings.spoken { hush.store(true, .Relaxed) }
@@ -460,6 +480,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         hush.store(true, .Relaxed)
         jobs.close()
         talks.close()
+        accounts.close()
         wanted.close()
         shared.fetch_stop.store(true, .Relaxed)
         models.close()
@@ -478,6 +499,8 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         std.sync.Shared.release_mutex(move phone_hub)
         std.tasks.Task.join_ok(move taper)
         std.tasks.Task.join_ok(move clerk)
+        std.tasks.Task.join_ok(move syncer)
+        std.tasks.Task.join_ok(move listener_there)
         let (one, two, three) = move couriers
         std.tasks.Task.join_ok(move one)
         std.tasks.Task.join_ok(move two)
@@ -495,13 +518,14 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move words)
     mluva.meeting.Shared.release(move talks)
+    account.Shared.release(move accounts)
     mluva.engine.Shared.release(move shared)
     let _ = try std.sys.Fs.remove(path)
     0
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, speech.Socket, local.Fetch, phone.Signature, words.LocalTime, ui.WindowHost, LayerHost } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, speech.Socket, account.Wire, local.Fetch, phone.Signature, words.LocalTime, ui.WindowHost, LayerHost } {
         std.sys.Process.ignore_sigpipe()
         let args = std.os.args()
         if args.len() == 0 { return run_app(true) }

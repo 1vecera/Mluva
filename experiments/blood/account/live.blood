@@ -1,0 +1,201 @@
+/// Live words: what this device says to the chosen ones while it records, and what others say to it. They are only
+/// shown. The finished note comes through the history, also when live words were missed.
+namespace account
+
+/// One message for the live connection. `at` is the sign-in it was made under.
+priv struct Line { at: u64, session: str, sequence: u64, text: str }
+
+/// This many messages may wait for the connection; then the live words are behind and the history has to do.
+priv const WAITING: u64 = 64
+/// A preview is sent from its end, a finished text in pieces.
+priv const PREVIEW_CHARACTERS: u64 = 3_500
+priv const PIECE_BYTES: u64 = 15_000
+
+/// The recording whose words are being sent.
+pub struct Speaking {
+    id: str = ""
+    sequence: u64 = 0
+    preview: str = ""
+}
+
+/// Whether a recording is being sent.
+pub fn Speaking.active(s: Speaking) -> bool { !s.id.is_empty() }
+
+priv fn Speaking.say(mut s: Speaking, a: Shared, phase: str, text: str, targets: [str]) -> bool {
+    let message = "{\"action\":\"stream\",\"phase\":\"$phase\",\"sessionId\":${std.json.encode(s.id)},\"sequence\":${s.sequence},\"text\":${std.json.encode(text)},\"targets\":${std.json.encode(targets.to_vec())}}"
+    if a.lines.try_send(Line { at: a.epoch.load(.Acquire), session: s.id.clone(), sequence: s.sequence, text: message }) is .Err(_) { return false }
+    s.sequence += 1
+    true
+}
+
+/// Sends what recording `id` has understood so far. A preview may still change, so it goes out as such.
+pub fn Speaking.preview(mut s: Speaking, a: Shared, id: str, words: str, targets: [str]) {
+    if s.id != id { s = Speaking { id: id.clone() } }
+    if s.sequence == 0 && !s.say(a, "started", "", targets) { return }
+    if words != s.preview && s.say(a, "partial", ending(words, PREVIEW_CHARACTERS), targets) { s.preview = words.clone() }
+}
+
+/// Sends the finished text of the recording. False when the connection is behind.
+pub fn Speaking.finish(mut s: Speaking, a: Shared, text: str, targets: [str]) -> bool {
+    let sent = true
+    let from: u64 = 0
+    while sent && from < text.len() {
+        let to = text.floor_char_boundary(std.num.min(from + PIECE_BYTES, text.len()))
+        sent = s.say(a, "segment", text[from..to].clone(), targets)
+        from = to
+    }
+    s.stop(a, targets)
+    sent
+}
+
+/// Says that no more words come.
+pub fn Speaking.stop(mut s: Speaking, a: Shared, targets: [str]) {
+    if s.active() { let _ = s.say(a, "stopped", "", targets) }
+    s = Speaking {}
+}
+
+/// The last `count` characters.
+priv fn ending(text: str, count: u64) -> str {
+    let at = text.len()
+    let left = count
+    while at > 0 && left > 0 { at = text.floor_char_boundary(at - 1); left -= 1 }
+    text[at..].clone()
+}
+
+/// Words that another device sent.
+pub struct Heard { session: str, sequence: u64, phase: str, text: str, device: str }
+
+priv struct Voice { session: str, sequence: u64, settled: str, partial: str }
+
+/// What the other devices are saying.
+pub struct Listening { voices: Vec<Voice> = [] }
+
+/// Takes one message, and returns what to show; `.None` for one that came twice or late.
+pub fn Listening.hear(mut l: Listening, h: Heard) -> Option<str> {
+    let at = l.voices.len()
+    for i in 0..l.voices.len() { if l.voices[i].session == h.session { at = i } }
+    if at == l.voices.len() { l.voices.push(Voice { session: h.session.clone(), sequence: h.sequence, settled: "", partial: "" }) }
+    else if h.sequence <= l.voices[at].sequence { return .None }
+    let v = l.voices[at].clone()
+    v.sequence = h.sequence
+    match h.phase {
+        "partial" => v.partial = h.text.clone()
+        "segment" => {
+            if !v.settled.is_empty() { v.settled.push("\n") }
+            v.settled.push(h.text)
+            v.partial = ""
+        }
+        "stopped" => v.partial = ""
+        _ => ()
+    }
+    let shown = "${if h.device.is_empty() { "Your device" } else { h.device.clone() }} · ${if h.phase == "stopped" { "Finished · see History after saving" } else { "Live words" }}\n${v.settled}${v.partial}"
+    l.voices[at] = v
+    // Only the latest few are remembered.
+    if l.voices.len() > 6 { let _ = try l.voices.remove(0) }
+    .Some(shown)
+}
+
+/// How long opening the connection may take, and the wait before another try.
+priv const OPEN_MS: i32 = 5_000
+priv const AGAIN_NS: u64 = 3_000_000_000
+priv const BEAT_NS: u64 = 10_000_000_000
+/// A message that is not confirmed for this long means that the connection is dead.
+priv const LOST_NS: u64 = 12_000_000_000
+
+/// Keeps the live connection of every sign-in, until the work ends. Runs on a thread of its own.
+pub fn listen(a: Shared, bell: std.os.Fd) needs { std.os.Libc, speech.Socket, Wire, std.sys.Clock } {
+    while (try a.calls.recv()) is .Ok(at) { stay(a, bell, Halt { now: a.epoch, at }) }
+}
+
+/// Stays connected while the sign-in lasts.
+priv fn stay(a: Shared, bell: std.os.Fd, halt: Halt) needs { std.os.Libc, speech.Socket, Wire, std.sys.Clock } {
+    // A message the server has not confirmed is sent again on the next connection.
+    let waiting: Option<Line> = .None
+    while !halt.on() {
+        match try connect(a, halt) {
+            .Ok(handle) => {
+                let refused = talk(a, bell, handle, halt, mut waiting)
+                Wire.close(handle)
+                if refused { let _ = a.orders.send(.Revoked(halt.at)); return }
+            }
+            .Err(e) => if e.status == 401 || e.status == 403 { let _ = a.orders.send(.Revoked(halt.at)); return }
+        }
+        if halt.on() { return }
+        say(a, bell, .Status("Offline · native recording continues. Saved text will retry."))
+        let until = std.sys.Clock.now() + AGAIN_NS
+        while std.sys.Clock.now() < until && !halt.on() { std.sys.Clock.sleep(std.time.millis(50)) }
+    }
+}
+
+priv fn connect(a: Shared, halt: Halt) -> u64 needs { speech.Socket, Wire, std.sys.Clock } fails { Trouble } {
+    let answer = std.json.Value.parse(api(a, "POST", "/ticket", "{}", halt)?) catch { _ => fail network() }
+    let ticket = word(answer, "ticket")
+    if ticket.is_empty() { fail Trouble { status: 401, message: "Missing connection ticket." } }
+    let config = fresh(a, halt)?.config
+    check_address(config.websocket, "ws", "wss")?
+    let address = "${config.websocket}${if config.websocket.contains("?") { "&" } else { "?" }}ticket="
+    std.url.encode_component(mut address, ticket)
+    let handle = Wire.open(std.bytes.of_str(address), std.bytes.of_str("Origin: ${config.origin}"), OPEN_MS)
+    if handle != 0 && Wire.status(handle) == 101 { return handle }
+    Wire.close(handle)
+    fail network()
+}
+
+priv fn send(handle: u64, text: str) -> bool needs { Wire } { Wire.send(handle, std.bytes.of_str(text), 0, 5_000) == 0 }
+
+/// One connection until it breaks. True when the server has signed this device out.
+priv fn talk(a: Shared, bell: std.os.Fd, handle: u64, halt: Halt, mut waiting: Option<Line>) -> bool needs { std.os.Libc, Wire, std.sys.Clock } {
+    if !send(handle, "{\"action\":\"hello\"}") { return false }
+    say(a, bell, .Status("Connected · text sync ready"))
+    let _ = a.orders.send(.Devices)
+    let _ = a.orders.send(.Sync)
+    if waiting is .Some(line) { if !send(handle, line.text) { return false } }
+    let sent_at = std.sys.Clock.now()
+    let beat: u64 = 0
+    while !halt.on() {
+        let now = std.sys.Clock.now()
+        if now >= beat {
+            if waiting.is_some() && now > sent_at + LOST_NS { return false }
+            if !send(handle, "{\"action\":\"ping\"}") { return false }
+            beat = now + BEAT_NS
+        }
+        if waiting is .None && a.lines.try_recv() is .Ok(line) {
+            // Words from before this sign-in go nowhere.
+            if line.at == halt.at {
+                sent_at = now
+                let ok = send(handle, line.text)
+                waiting = .Some(line)
+                if !ok { return false }
+            }
+        }
+        let length = Wire.receive(handle, 100)
+        if length == -1 { continue }
+        if length < 0 { return false }
+        let bytes = Vec.filled(length.to_u64(), 0u8)
+        Wire.take(handle, mut bytes)
+        let event = std.json.Value.parse_bytes(bytes) catch { _ => continue }
+        match word(event, "type") {
+            "ack" => if waiting is .Some(line) { if word(event, "sessionId") == line.session && count(event, "sequence") == line.sequence { waiting = .None } }
+            "error" => {
+                say(a, bell, .Status("Live words need reconnecting. The complete note will sync from History."))
+                if count(event, "status") == 401 || count(event, "status") == 403 { return true }
+                waiting = .None
+            }
+            "stream" => say(a, bell, .Heard(Heard { session: word(event, "sessionId"), sequence: count(event, "sequence"), phase: word(event, "phase"), text: word(event, "text"), device: word(event, "deviceName") }))
+            "history.changed" => {
+                let deleted = event.get_view("deleted") is .Some(d) && d.as_bool() == .Some(true)
+                let merged = event.get_view("mergedInto") is .Some(m) && !m.is_null()
+                let _ = a.orders.send(if deleted && !merged { .Gone(word(event, "id")) } else { .Sync })
+            }
+            "devices.changed" => { let _ = a.orders.send(.Devices) }
+            "revoked" => return true
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn count(v: std.json.Value, key: str) -> u64 {
+    let .Some(found) = v.get_view(key) else { return 0 }
+    found.as_u64() ?? 0
+}

@@ -1,0 +1,250 @@
+/// What account sync remembers beside the history: the account's last version of every shared note and the edit on its way.
+///
+/// A note is text only. No sound, file path, key, service or model setting has a field here.
+namespace store
+
+/// A saved reply as the account keeps it.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SharedReply { pub id: str, pub instruction: str, pub text: str, pub model: str, pub created_at: str }
+
+/// A recording that was added to the note, in the recogniser's own words.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SharedSegment { pub id: str, pub raw_text: str }
+
+/// One conversation as the account keeps it.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Note {
+    pub id: str
+    pub title: str
+    pub raw_text: str
+    pub text: str
+    pub delivered_text: str
+    pub mode: str
+    pub rewrites: Vec<SharedReply> = []
+    pub segments: Vec<SharedSegment> = []
+    pub revision: u64 = 0
+    /// Milliseconds since 1970.
+    pub created_at: i64 = 0
+    pub updated_at: i64 = 0
+    @std.Json(omit_empty: true) pub device_id: str = ""
+}
+
+/// An edit on its way. It stays as it is until the account answers, so that a repeat is the same request.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PendingEdit {
+    pub note: Note
+    pub operation_id: str
+    pub base_revision: u64
+    /// The account's notes that were merged into this one, and their revisions.
+    pub merged_sources: Vec<MergedSource> = []
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MergedSource { pub id: str, pub base_revision: u64 }
+
+/// The device choices of one account.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SyncChoices {
+    /// Whether new recordings are shared by themselves.
+    pub sync_new: bool = false
+    /// The devices that receive live words.
+    pub selected: Vec<str> = []
+}
+
+/// The sync records of one account; `owner` is its address and identity.
+pub struct AccountLedger { pub owner: str }
+
+priv const LONGEST_NOTE_TEXT: u64 = 90_000
+priv const LONGEST_NOTE: u64 = 320_000
+
+pub fn AccountLedger.open(mut h: History, owner: str) -> AccountLedger needs { std.sys.Fs } fails { Error } {
+    script(mut h.db, "CREATE TABLE IF NOT EXISTS account_notes(owner TEXT NOT NULL, id TEXT NOT NULL, baseline TEXT, pending TEXT, imported INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(owner,id)); CREATE TABLE IF NOT EXISTS account_preferences(owner TEXT PRIMARY KEY, preferences TEXT NOT NULL);")?
+    AccountLedger { owner: owner.clone() }
+}
+
+/// Every kept conversation and added recording, by identifier.
+pub fn History.identifiers(mut h: History) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut h.db, "SELECT identifier FROM transcription_history", [])?
+    let ids: Vec<str> = []
+    for row in 0..rows.len() { ids.push(text_at(rows, row, 0)) }
+    ids
+}
+
+/// A conversation as it would be shared now.
+pub fn Note.of(mut h: History, entry: Entry) -> Note needs { std.sys.Fs } fails { Error } {
+    let created = created_microseconds(entry) catch { _ => 0 }
+    Note {
+        id: entry.identifier.clone(), title: entry.title.clone() ?? "", raw_text: entry.raw_text.clone(), text: h.working_text(entry)?,
+        delivered_text: entry.delivered_text.clone(), mode: entry.mode.clone(), created_at: created / 1_000
+        rewrites: h.replies(entry.identifier)?.map({ r => SharedReply { id: r.created_at.clone(), instruction: r.instruction.clone(), text: r.text.clone(), model: r.model.clone(), created_at: r.created_at.clone() } })
+        segments: h.continuations(entry.identifier)?.map({ s => SharedSegment { id: s.identifier.clone(), raw_text: s.raw_text.clone() } })
+    }
+}
+
+/// Whether two versions say the same. Added recordings count by identifier, not by order: their order lives in the text.
+pub fn Note.same_content(a: Note, b: Note) -> bool {
+    if a.id != b.id || a.title != b.title || a.raw_text != b.raw_text || a.text != b.text || a.delivered_text != b.delivered_text || a.mode != b.mode || a.rewrites != b.rewrites || a.segments.len() != b.segments.len() { return false }
+    for s in a.segments { if !b.segments.contains(s) { return false } }
+    true
+}
+
+priv fn canonical(id: str) -> bool { (try std.Uuid.parse(id)) is .Ok(u) && u.text() == id }
+
+/// A note from the network is checked before anything of it is stored.
+priv fn Note.check(n: Note) fails { Error } {
+    let sound = canonical(n.id) && (match n.mode { "dictation" | "command" | "scratchpad" | "meeting" => true, _ => false })
+        && n.raw_text.len() <= LONGEST_NOTE_TEXT && n.text.len() <= LONGEST_NOTE_TEXT && n.delivered_text.len() <= LONGEST_NOTE_TEXT
+        && n.rewrites.len() <= 100 && n.segments.len() <= 100
+    let ids = Set.new<str>()
+    for s in n.segments { if s.id == n.id || !canonical(s.id) || s.raw_text.len() > LONGEST_NOTE_TEXT || !ids.insert(s.id.clone()) { sound = false } }
+    require(sound && std.json.encode(n).len() <= LONGEST_NOTE, "Invalid or oversized account note.")?
+}
+
+priv fn stored<T: std.Json>(json: str) -> T fails { Error } {
+    std.json.decode<T>(json) catch { _ => fail invalid("The stored account records are damaged.") }
+}
+
+pub fn AccountLedger.choices(l: AccountLedger, mut h: History) -> SyncChoices needs { std.sys.Fs } fails { Error } {
+    let .Some(json) = one_text(mut h.db, "SELECT preferences FROM account_preferences WHERE owner=?", [text(l.owner)])? else { return SyncChoices {} }
+    stored<SyncChoices>(json)?
+}
+
+pub fn AccountLedger.save_choices(l: AccountLedger, mut h: History, choices: SyncChoices) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut h.db, "INSERT INTO account_preferences VALUES(?,?) ON CONFLICT(owner) DO UPDATE SET preferences=excluded.preferences", [text(l.owner), text(std.json.encode(choices))])?
+}
+
+/// The shared notes that were not deleted.
+pub fn AccountLedger.ids(l: AccountLedger, mut h: History) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut h.db, "SELECT id FROM account_notes WHERE owner=? AND deleted=0", [text(l.owner)])?
+    let ids: Vec<str> = []
+    for row in 0..rows.len() { ids.push(text_at(rows, row, 0)) }
+    ids
+}
+
+/// The account's version that this computer last agreed with.
+pub fn AccountLedger.baseline(l: AccountLedger, mut h: History, id: str) -> Option<Note> needs { std.sys.Fs } fails { Error } {
+    let .Some(json) = one_text(mut h.db, "SELECT baseline FROM account_notes WHERE owner=? AND id=? AND deleted=0", [text(l.owner), text(id)])? else { return .None }
+    .Some(stored<Note>(json)?)
+}
+
+/// Shares a conversation from now on.
+pub fn AccountLedger.track(l: AccountLedger, mut h: History, id: str) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut h.db, "INSERT OR IGNORE INTO account_notes(owner,id) VALUES(?,?)", [text(l.owner), text(id)])?
+}
+
+/// What must be sent for a note, if anything. The answer is the same until `acknowledge`, `discard` or `apply`;
+/// edits made meanwhile form the next revision.
+pub fn AccountLedger.pending(l: AccountLedger, mut h: History, id: str) -> Option<PendingEdit> needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    if one_text(mut h.db, "SELECT pending FROM account_notes WHERE owner=? AND id=?", [text(l.owner), text(id)])? is .Some(json) { return .Some(stored<PendingEdit>(json)?) }
+    let entry = match (try h.find(id)) { .Ok(e) => e, .Err(.NotFound) => return .None, .Err(e) => fail e }
+    let note = Note.of(mut h, entry)?
+    let base = l.baseline(mut h, id)?
+    let revision: u64 = 0
+    if base is .Some(b) {
+        if b.same_content(note) { return .None }
+        revision = b.revision
+    }
+    let merged: Vec<MergedSource> = []
+    for s in note.segments { if l.baseline(mut h, s.id)? is .Some(b) { merged.push(MergedSource { id: s.id.clone(), base_revision: b.revision }) } }
+    let edit = PendingEdit { note, operation_id: new_identifier()?, base_revision: revision, merged_sources: merged }
+    let _ = run(mut h.db, "UPDATE account_notes SET pending=? WHERE owner=? AND id=? AND deleted=0", [text(std.json.encode(edit)), text(l.owner), text(id)])?
+    .Some(edit)
+}
+
+/// The account has this version now.
+pub fn AccountLedger.acknowledge(l: AccountLedger, mut h: History, note: Note) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut h.db, "UPDATE account_notes SET baseline=?, pending=NULL WHERE owner=? AND id=? AND deleted=0", [text(std.json.encode(note)), text(l.owner), text(note.id)])?
+}
+
+/// Forgets an edit that the account refused, so that the next one is made from the text as it is then.
+pub fn AccountLedger.discard(l: AccountLedger, mut h: History, id: str) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut h.db, "UPDATE account_notes SET pending=NULL WHERE owner=? AND id=?", [text(l.owner), text(id)])?
+}
+
+/// Takes over the account's version, and says whether anything changed. It never overwrites a change made here:
+/// it fails instead, and the person chooses between the two versions.
+pub fn AccountLedger.receive(l: AccountLedger, mut h: History, note: Note) -> bool needs { std.sys.Fs } fails { Error } {
+    note.check()?
+    let gone = query(mut h.db, "SELECT 1 FROM account_notes WHERE owner=? AND id=? AND deleted=1", [text(l.owner), text(note.id)])?
+    if !gone.is_empty() { return false }
+    let known = one_text(mut h.db, "SELECT identifier FROM transcription_history WHERE identifier=?", [text(note.id)])?.is_some()
+    if l.baseline(mut h, note.id)? is .Some(base) {
+        if note.revision <= base.revision { return false }
+        if !known { return false }
+        let entry = h.find(note.id)?
+        require(base.same_content(Note.of(mut h, entry)?), "This note also changed here. Review both versions in Account settings.")?
+    } else {
+        require(!known, "This local note has not finished uploading. Retry sync.")?
+    }
+    l.apply(mut h, note)?
+    true
+}
+
+/// Stores the account's version over whatever is here. The recogniser's own words are never replaced.
+pub fn AccountLedger.apply(l: AccountLedger, mut h: History, note: Note) needs { std.sys.Fs } fails { Error } {
+    note.check()?
+    begin(mut h.db)?
+    let done = try l.apply_rows(mut h, note)
+    finish(mut h.db, move done)?
+    let _ = h.write_note(note.id)?
+    for s in note.segments { remove_note(h, s.id)? }
+}
+
+priv fn AccountLedger.apply_rows(l: AccountLedger, mut h: History, note: Note) needs { std.sys.Fs } fails { Error } {
+    require(!is_segment(mut h.db, note.id)?, "An original segment cannot become another account conversation.")?
+    let old = one_text(mut h.db, "SELECT raw_text FROM transcription_history WHERE identifier=?", [text(note.id)])?
+    if old is .Some(raw) { require(raw == note.raw_text, "Original recognition cannot be replaced.")? }
+    let created = stamp(std.time.Timestamp { ns: std.num.clamp(note.created_at, 0, 4_102_444_800_000) * 1_000_000 })
+    let _ = run(mut h.db, "INSERT INTO transcription_history(identifier,created_at,raw_text,delivered_text,mode,language_code,delivery_outcome,title) VALUES(?,?,?,?,?,'','account-sync',?) ON CONFLICT(identifier) DO UPDATE SET delivered_text=excluded.delivered_text,title=excluded.title",
+        [text(note.id), text(created), text(note.raw_text), text(note.delivered_text), text(note.mode), text(note.title)])?
+    let _ = run(mut h.db, SAVE_SOURCE, [text(note.id), text(note.text)])?
+    let _ = run(mut h.db, "DELETE FROM conversation_rewrites WHERE history_identifier=?", [text(note.id)])?
+    for r in note.rewrites { let _ = run(mut h.db, ADD_REPLY, [text(note.id), text(r.instruction), text(r.text), text(r.model), text(r.created_at)])? }
+    for s in note.segments {
+        l.may_adopt(mut h, note.id, s)?
+        let _ = run(mut h.db, "INSERT OR IGNORE INTO transcription_history(identifier,created_at,raw_text,delivered_text,mode,language_code,delivery_outcome) VALUES(?,?,?,?,'dictation','','account-sync')", [text(s.id), text(created), text(s.raw_text), text(s.raw_text)])?
+        let _ = run(mut h.db, "INSERT INTO recording_continuations(segment_identifier, history_identifier) VALUES(?,?) ON CONFLICT(segment_identifier) DO UPDATE SET history_identifier=excluded.history_identifier", [text(s.id), text(note.id)])?
+    }
+    let _ = run(mut h.db, "INSERT INTO account_notes(owner,id,baseline,imported) VALUES(?,?,?,?) ON CONFLICT(owner,id) DO UPDATE SET baseline=excluded.baseline,pending=NULL",
+        [text(l.owner), text(note.id), text(std.json.encode(note)), .Int(if old is .None { 1 } else { 0 })])?
+}
+
+/// Fails when a recording that is already here may not become part of the account's note `into`.
+priv fn AccountLedger.may_adopt(l: AccountLedger, mut h: History, into: str, s: SharedSegment) needs { std.sys.Fs } fails { Error } {
+    let .Some(raw) = one_text(mut h.db, "SELECT raw_text FROM transcription_history WHERE identifier=?", [text(s.id)])? else { return }
+    require(raw == s.raw_text, "Original recording segments cannot be replaced.")?
+    let parent = one_text(mut h.db, "SELECT history_identifier FROM recording_continuations WHERE segment_identifier=?", [text(s.id)])?
+    if parent is .Some(p) && p == into { return }
+    let shared = query(mut h.db, "SELECT 1 FROM account_notes WHERE owner=? AND id=?", [text(l.owner), text(parent ?? s.id.clone())])?
+    require(!shared.is_empty(), "A segment belongs to a private local conversation.")?
+    if l.baseline(mut h, s.id)? is .Some(base) {
+        let entry = h.find(s.id)?
+        require(base.same_content(Note.of(mut h, entry)?), "The merged source also changed locally. Review both versions.")?
+    }
+}
+
+/// The note was deleted, here or on another device. It never comes back, and a late edit cannot revive it.
+pub fn AccountLedger.delete(l: AccountLedger, mut h: History, id: str) needs { std.sys.Fs } fails { Error } {
+    let shared = query(mut h.db, "SELECT 1 FROM account_notes WHERE owner=? AND id=?", [text(l.owner), text(id)])?
+    // A recording that was merged into another conversation is that conversation's now.
+    if !shared.is_empty() && !is_segment(mut h.db, id)? && (try h.find(id)).is_ok() { h.delete(id)? }
+    let _ = run(mut h.db, "INSERT INTO account_notes(owner,id,deleted) VALUES(?,?,1) ON CONFLICT(owner,id) DO UPDATE SET baseline=NULL,pending=NULL,deleted=1", [text(l.owner), text(id)])?
+}
+
+/// Removes the downloaded notes. Recordings made here stay, also those that another device merged into a downloaded note.
+pub fn AccountLedger.sign_out(l: AccountLedger, mut h: History) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut h.db, "DELETE FROM recording_continuations WHERE segment_identifier IN (SELECT id FROM account_notes WHERE owner=? AND imported=0)", [text(l.owner)])?
+    let rows = query(mut h.db, "SELECT id FROM account_notes WHERE owner=? AND imported=1", [text(l.owner)])?
+    for row in 0..rows.len() {
+        let id = text_at(rows, row, 0)
+        if (try h.find(id)).is_ok() { h.delete(id)? }
+    }
+    let _ = run(mut h.db, "DELETE FROM account_notes WHERE owner=? AND imported=1", [text(l.owner)])?
+    let _ = run(mut h.db, "UPDATE account_notes SET pending=NULL WHERE owner=?", [text(l.owner)])?
+}

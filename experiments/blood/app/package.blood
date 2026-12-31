@@ -10,6 +10,7 @@ Package {
         Dep { name: "ui.doc" }
         Dep { name: "ui.tokens" }
         Dep { name: "motion" }
+        Dep { name: "account", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio], allow_ffi: true }
         Dep { name: "agents", caps: [.Clock, .Fs, .Net, .Process, .Random, .Stdio], allow_ffi: true }
         Dep { name: "desktop", caps: [.Clock, .Env, .Fs, .Process, .Random], allow_ffi: true }
         Dep { name: "annotate", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio], allow_ffi: true }
