@@ -10,6 +10,21 @@ pub struct Language {
     pub flag: str
 }
 
+/// The name in letters every Latin font has: English for the languages whose own script it lacks.
+pub fn Language.plain_name(l: Language) -> str {
+    match l.code {
+        "zho" => "Chinese"
+        "yue" => "Cantonese"
+        "ara" => "Arabic"
+        "kor" => "Korean"
+        "tha" => "Thai"
+        "jpn" => "Japanese"
+        "hin" => "Hindi"
+        "fas" => "Persian"
+        _ => l.name.clone()
+    }
+}
+
 /// Code, ISO code, name and flag, in the order they are offered. Qwen knows the first thirty.
 priv const LANGUAGES: [(str, str, str, str); 39] = [
     ("eng", "en", "English", "🇬🇧"),

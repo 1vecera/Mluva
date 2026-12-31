@@ -360,7 +360,7 @@ priv fn language(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
     let model = if s.config.transcription_provider == "local" { s.config.local_model.clone() } else { "" }
     let all = speech.languages(model)
     let now = if code == "auto" { "Auto-detect" } else { "Custom ISO code ($code)" }
-    for g in all { if g.code == code { now = g.name.clone() } }
+    for g in all { if g.code == code { now = g.plain_name() } }
     mluva.look.setting(mut v, l, "language", "Transcription language: $now", "Auto-detect lets the selected speech provider choose the language") { mut v =>
         mluva.look.field(mut v, l, "find", "Find a language", s.find_language, .Fixed(220.0), { move t => .FindLanguage(move t) })
     }
@@ -369,9 +369,9 @@ priv fn language(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
         if wanted.is_empty() { mluva.look.button(mut v, l, "auto", "Auto-detect", if code == "auto" { .Primary } else { .Plain }, .Set(.Language("auto"))) }
         let shown: u64 = 0
         for g in all {
-            if shown == 6 || !"${g.name.lower()} ${g.code} ${g.iso}".contains(wanted) { continue }
+            if shown == 6 || !"${g.name.lower()} ${g.plain_name().lower()} ${g.code} ${g.iso}".contains(wanted) { continue }
             shown += 1
-            mluva.look.button(mut v, l, g.code, g.name, if g.code == code { .Primary } else { .Plain }, .Set(.Language(g.code.clone())))
+            mluva.look.button(mut v, l, g.code, g.plain_name(), if g.code == code { .Primary } else { .Plain }, .Set(.Language(g.code.clone())))
         }
         if shown == 0 && (wanted.len() == 2 || wanted.len() == 3) { mluva.look.button(mut v, l, "code", "Use the code “$wanted”", .Plain, .Set(.Language(wanted.clone()))) }
     }
