@@ -83,6 +83,8 @@ pub enum News {
     Opened(Conversation)
     /// The words of a recording for an agent, saved as conversation `id`.
     Heard { id: str, text: str, extra: str = "" }
+    /// Something is wrong for as long as Mluva runs.
+    Trouble(str)
     /// This conversation was deleted, or merged into another.
     Gone(str)
     Dropped
@@ -637,12 +639,19 @@ priv fn Desk.save_again(mut d: Desk, news: std.sync.Channel<News>) needs { std.s
     if d.unsaved.is_empty() { let _ = news.send(.Said("Your edits are saved now.")) }
 }
 
-priv fn open_desk(paths: store.Paths, folder: str) -> Desk needs { std.sys.Fs, std.sys.Random } fails { store.Error } {
+/// The measurements are worth less than the words: without their file they go to `spare`.
+priv fn open_ledger(path: str, spare: str) -> store.Ledger needs { std.sys.Fs } fails { store.Error } {
+    if (try store.Ledger.open(path, 1_000)) is .Ok(l) { return l }
+    store.Ledger.open(spare, 1_000)?
+}
+
+/// `folder` holds the history; what is only for this session goes to `spare`.
+priv fn open_desk(paths: store.Paths, folder: str, spare: str) -> Desk needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { store.Error } {
     let places = store.Paths { data: folder.clone(), ..paths.clone() }
     let history = store.History.open(places.history_file())?
     errdefer store.History.close(move history)
     Desk {
-        ledger: store.Ledger.open(places.diagnostics_file(), 1_000)?
+        ledger: open_ledger(places.diagnostics_file(), std.path.join(spare, "diagnostics.sqlite3"))?
         history: move history
         words: words.PersonalizationStore.open(std.path.join(paths.data, "personalization.json"))
         paths: places
@@ -657,13 +666,14 @@ priv fn open_desk(paths: store.Paths, folder: str) -> Desk needs { std.sys.Fs, s
 pub fn run(paths: store.Paths, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>, config: std.sync.Mutex<store.Config>, fields: desktop.Fields, sketches: std.sync.Channel<mluva.ink.Sketch>, bell: std.os.Fd)
 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, words.LocalTime } {
     let worked: Result<(), store.Error> = try {
-        let desk = match try open_desk(paths, paths.data) {
+        let spare = std.path.join(paths.runtime, "spare")
+        let desk = match try open_desk(paths, paths.data, spare) {
             .Ok(d) => d
             .Err(e) => {
                 // Dictation goes on with a history in memory, so no word is lost now.
-                let _ = news.send(.Said("The history could not be opened. What you dictate now is delivered, but History forgets it when you log out. ${e.text()}"))
+                let _ = news.send(.Trouble("The history could not be opened. What you dictate now is delivered, but History forgets it when you log out. ${e.text()}"))
                 let _ = try std.os.write_all(bell, [1])
-                open_desk(paths, std.path.join(paths.runtime, "spare"))?
+                open_desk(paths, spare, spare)?
             }
         }
         defer desk.close()
@@ -689,7 +699,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
         desk.save_again(news)
     }
     if worked is .Err(e) {
-        let _ = news.send(.Said("Mluva cannot work: ${e.text()}"))
+        let _ = news.send(.Trouble("Mluva cannot work: ${e.text()}"))
         let _ = try std.os.write_all(bell, [1])
     }
 }

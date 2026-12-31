@@ -236,6 +236,22 @@ pub fn Line.release(move line: Line) {
 
 pub fn Line.status(line: Line) -> Status { std.sync.Shared.with_mutex(line.desk, { d => d.status() }) }
 
+/// The live recording's identifier and what it has brought: only what comes after the first `from` bytes when it is
+/// still the recording `id`, everything when it is another one. `.None` when nobody records.
+pub fn Line.more(line: Line, id: str, from: u64) -> Option<(str, Vec<u8>)> {
+    std.sync.Shared.with_mutex(line.desk, { d =>
+        let .Some(at) = d.recording() else { return Option<(str, Vec<u8>)>.None }
+        let now = d.entries[at].reply.identifier.clone()
+        let start = if now == id { std.num.min(from, d.entries[at].sound.len()) } else { 0 }
+        .Some((now, d.entries[at].sound[start..].to_vec()))
+    })
+}
+
+/// Shows the words so far on the phone.
+pub fn Line.tell(line: Line, text: str) {
+    std.sync.Shared.with_mutex(line.desk, { mut d => if d.recording() is .Some(at) { d.entries[at].reply.text = text.clone() } })
+}
+
 /// Makes `serve` return. A recording that is being recognised is finished first.
 pub fn Line.close(line: Line) { std.sync.Shared.with_mutex(line.desk, { mut d => d.stopping = true }) }
 

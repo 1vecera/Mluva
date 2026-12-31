@@ -92,7 +92,7 @@ priv layer Seat(hub: std.sync.Shared<std.sync.Mutex<Hub>>): phone.Computer needs
 }
 
 /// Serves the page whenever the settings ask for it, until `wants` closes.
-pub fn run(hub: std.sync.Shared<std.sync.Mutex<Hub>>, wants: std.sync.Channel<Settings>, page: str, runtime: str)
+pub fn run(hub: std.sync.Shared<std.sync.Mutex<Hub>>, a: mluva.engine.Shared, wants: std.sync.Channel<Settings>, page: str, runtime: str)
 needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, phone.Signature } {
     let want = Settings {}
     let open = true
@@ -112,8 +112,27 @@ needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.s
                 let done: Result<(), phone.Error> = provide { Seat(hub), phone.Keys.Curl } { try phone.serve(settings, mine) }
                 if done is .Err(e) { std.sync.Shared.with_mutex(hub, { mut h => h.trouble = e.message.clone() }) }
             }
+            // The recording that is being made on the phone, and how much of it the recogniser has.
+            let live = ""
+            let sent: u64 = 0
             loop {
                 let next = wants.recv_timeout(200_000_000)
+                if line.more(live, sent) is .Some((id, piece)) {
+                    if id != live {
+                        if !live.is_empty() { let _ = a.phone_sound.send([]) }
+                        a.shown.with { mut s => s.preview = "" }
+                        live = id.clone()
+                        sent = 0
+                        a.order(.PhoneBegins(live.clone()))
+                    }
+                    sent += piece.len()
+                    if !piece.is_empty() { let _ = a.phone_sound.send(piece.clone()) }
+                    line.tell(a.shown.with { mut s => s.preview.clone() })
+                } else if !live.is_empty() {
+                    let _ = a.phone_sound.send([])
+                    live = ""
+                    sent = 0
+                }
                 let status = line.status()
                 let stop = std.sync.Shared.with_mutex(hub, { mut h =>
                     h.status = status
@@ -128,6 +147,7 @@ needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.s
                     .Err(_) => ()
                 }
             }
+            if !live.is_empty() { let _ = a.phone_sound.send([]) }
             std.sync.Shared.with_mutex(hub, { mut h => h.closing = !open })
             line.close()
             std.tasks.Task.join_ok(move server)

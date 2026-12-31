@@ -35,7 +35,7 @@ priv fn baseline() -> Baseline needs { std.sys.Fs } fails { std.sys.IoError, std
 }
 
 /// A database in `root` with the rows of an earlier release, opened by this package.
-priv fn released(root: str, dump: str) -> History needs { std.sys.Fs } fails { Error } {
+priv fn released(root: str, dump: str) -> History needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let path = "$root/history.sqlite3"
     let db = open_database(path)?
     let written = try script(mut db, dump)
@@ -106,6 +106,31 @@ test "opening the oldest database keeps its rows and adds every later column" {
         assert again.recent(100)? == expected
         assert mode_of("$root/history.sqlite3")? == 0o600
     }
+}
+
+test "two parts of the app may create the history at the same moment" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let root = folder.path().clone()
+        for round in 0..150 {
+            let path = "$root/$round/history.sqlite3"
+            let (one, two) = scope {
+                let first = fork { opens(path, true) }
+                let second = fork { opens(path, false) }
+                (std.tasks.Task.join_ok(move first), std.tasks.Task.join_ok(move second))
+            }
+            assert one && two
+        }
+    }
+}
+
+/// `syncs` adds the account's tables as well.
+priv fn opens(path: str, syncs: bool) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let .Ok(h) = (try History.open(path)) else { return false }
+    if syncs { let _ = try AccountLedger.open(mut h, "somebody") }
+    History.close(move h)
+    true
 }
 
 test "corrections, reprocessing and restoring match the release" {

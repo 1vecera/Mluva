@@ -1,13 +1,14 @@
 #!/bin/sh
 # A phone records into the running app: `private.sh OUT tests/phone.sh`. The keys of the sign-in are synthetic, and
-# a stand-in for `curl` hands them out.
+# a stand-in for `curl` hands them out. With LIVE=1 the service gives words while the phone records.
 here=$(dirname "$(readlink -f "$0")"); fixtures=${FIXTURES:?the folder with signing-key.der and keys.json}
 conf="$XDG_CONFIG_HOME/mluva-blood"; mkdir -p -m 700 "$conf"
 echo '{"welcome_completed": true, "microphone_target": null}' >"$conf/config.json"
 echo '{"enabled": true, "origin": "https://recorder.example", "team": "https://test.cloudflareaccess.com", "audience": "app"}' >"$conf/phone.json"
 mkdir "$OUT/bin"; printf '#!/bin/sh\ncat "%s"\n' "$fixtures/keys.json" >"$OUT/bin/curl"; chmod +x "$OUT/bin/curl"; export PATH="$OUT/bin:$PATH"
-python3 "$here/../speech/tests/fake_services.py" '[{"status": 200, "body": "{\"text\": \"Bring the keys on Thursday.\", \"language_code\": \"eng\"}"}]' >"$OUT/service.log" & service=$!
-sleep 0.5; export ELEVENLABS_API_KEY=synthetic-key MLUVA_BLOOD_ENDPOINT="$(head -1 "$OUT/service.log")"
+if [ -n "${LIVE:-}" ]; then uv run "$here/talker.py" >"$OUT/service.log" 2>&1 & service=$!; while ! grep -q -m1 '^ws://' "$OUT/service.log"; do sleep 0.2; done
+else python3 "$here/../speech/tests/fake_services.py" '[{"status": 200, "body": "{\"text\": \"Bring the keys on Thursday.\", \"language_code\": \"eng\"}"}]' >"$OUT/service.log" & service=$!; fi
+sleep 0.5; export ELEVENLABS_API_KEY=synthetic-key MLUVA_BLOOD_ENDPOINT="$(grep -m1 -E '^(ws|http)://' "$OUT/service.log")"
 "$APP" >"$OUT/app.log" 2>&1 & app=$!
 sleep 3
 "$APP" watch >"$OUT/watch.txt" & watch=$!

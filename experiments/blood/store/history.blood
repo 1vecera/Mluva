@@ -105,7 +105,23 @@ priv fn entry_at(rows: bsqlite.RowSet, row: u64) -> Entry {
 pub linear struct History { priv db: bsqlite.Database, priv path: str }
 
 /// Opens or creates the database at `path` and adds whatever an older release left out.
-pub fn History.open(path: str) -> History needs { std.sys.Fs } fails { Error } {
+pub fn History.open(path: str) -> History needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let again: u64 = 0
+    loop {
+        // Two connections that create the tables together do not wait for each other: one is refused at once.
+        match try open_history(path) {
+            .Ok(h) => return h
+            .Err(e) => if again == TRIES || !(e is .Database(_)) { fail e }
+        }
+        again += 1
+        std.sys.Clock.sleep(std.time.millis(PAUSE_MS))
+    }
+}
+
+priv const TRIES: u64 = 5
+priv const PAUSE_MS: i64 = 100
+
+priv fn open_history(path: str) -> History needs { std.sys.Fs } fails { Error } {
     let db = open_database(path)?
     errdefer bsqlite.Database.close(move db)
     let _ = run(mut db, "PRAGMA foreign_keys = ON", [])?

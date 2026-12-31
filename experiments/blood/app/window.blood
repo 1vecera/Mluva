@@ -52,6 +52,7 @@ pub struct State {
     pub page: Page = .Workspace
     pub look: mluva.look.Look
     pub sidebar: bool = false
+    trouble: str = ""
     /// The recording, as the overlay shows it.
     pub live: mluva.engine.Shown = mluva.engine.Shown {}
     pub now_ns: u64 = 0
@@ -74,6 +75,9 @@ pub struct State {
     pub meeting: mluva.meeting.State = mluva.meeting.State {}
     pub asks: Vec<Ask> = []
 }
+
+/// `say`, for a condition that lasts: it stands there whenever nothing newer has to be said.
+pub fn State.warn(mut s: State, words: str) { s.trouble = words.clone() }
 
 pub fn State.say(mut s: State, words: str) {
     s.notice = words.clone()
@@ -115,6 +119,7 @@ pub fn State.hear(mut s: State, move n: mluva.desk.News) {
         .Retry { id, file } => s.asks.push(.Retry { id, file })
         .OwnWords(w) => s.settings.words = move w
         .Said(what) => s.say(what)
+        .Trouble(what) => s.warn(what)
         .Phoned { .. } | .PhoneRows(_) => ()
         .CopyThis { text, said } => s.asks.push(.Copy { text, said })
     }
@@ -232,7 +237,7 @@ priv fn dock(mut v: ui.View<Msg>, s: State) {
     let l = s.look
     v.row("dock", ui.Box { h: .Fixed(46.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 4.0) }) { mut v =>
         let doing = match s.live.phase { .Idle => "Ready to dictate", .Preparing => "Preparing microphone…", .Recording => "Recording", .Processing => "Transcribing…", .Failed => s.live.preview }
-        mluva.look.two_lines(mut v, l, "status", if s.notice.len() > 0 { s.notice } else { doing }, .Small)
+        mluva.look.two_lines(mut v, l, "status", if s.notice.len() > 0 { s.notice } else if s.trouble.len() > 0 && s.live.phase is .Idle { s.trouble } else { doing }, .Small)
         v.describe_live_polite()
         match s.live.phase {
             .Recording => mluva.look.icon_text_button(mut v, l, "stop", mluva.icon.STOP, "Stop", .Danger, .Record)

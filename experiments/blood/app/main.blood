@@ -218,6 +218,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         paper: std.sync.Mutex.new(mluva.ink.blank())
         camera: std.sync.Channel.unbounded<mluva.ink.Job>()
         returned: std.sync.Channel.unbounded<str>()
+        phone_sound: std.sync.Channel.unbounded<Vec<u8>>()
         sketches: std.sync.Channel.unbounded<mluva.ink.Sketch>()
         desk: std.sync.Channel.unbounded<mluva.desk.Ask>()
         shown: std.sync.Mutex.new(mluva.engine.Shown {})
@@ -274,7 +275,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         let eyes = fork { shared.fields.follow() }
         let porter = fork { mluva.models.run(shared.home, models, stock, shared, bell_out) }
         let phone_hub = hub.share()
-        let operator = fork { mluva.phone.run(phone_hub, dials, page, sound) }
+        let operator = fork { mluva.phone.run(phone_hub, shared, dials, page, sound) }
         let hands = fork { mluva.keys.run(session, wanted, program, shared, news, bell_out) }
         let camera = fork { mluva.ink.run(easel, shared.paper, shared.camera, shared.sketches, news, bell_out) }
         let taper = fork { mluva.meeting.recorder(talks, shared.config, shared.keys, bell_out) }
@@ -354,10 +355,13 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                         let drop: [u8; 256] = [0; 256]
                         let _ = try bell_in.read(mut drop)
                         shared.shown.with { mut now =>
-                            a.overlay.phase = now.phase
                             a.overlay.hear(now.preview, std.sys.Clock.now())
-                            a.overlay.level = now.level
-                            a.overlay.started_ns = now.started_ns
+                            // The phone's recording has its own time and loudness.
+                            if !(a.phoning && now.phase is .Idle) {
+                                a.overlay.phase = now.phase
+                                a.overlay.level = now.level
+                                a.overlay.started_ns = now.started_ns
+                            }
                             a.window.live = now.clone()
                             quit = now.quit
                         }

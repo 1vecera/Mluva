@@ -22,6 +22,7 @@ for i in range(8):
     ask(f"{live}/chunks/{i}", tone, "application/octet-stream")
     if i == 5:
         subprocess.run(["grim", out + "/1-recording.png"])
+        print("so far:", ask(live)["text"])
     time.sleep(0.25)
 print(ask(live + "/stop", b'{"sequence":8}'))
 for _ in range(60):
