@@ -148,6 +148,8 @@ priv fn App.command(mut a: App, place: mluva.control.Place) needs { std.sys.Cloc
         if a.window.agent.press() is .Some(why) { a.window.say(why) }
         return
     }
+    if place is .Transcript { mluva.window.update(mut a.window, .Agent(.Wheel(.Transcript))); return }
+    if place is .Cancelled { a.window.agent.call_off(); return }
     if place is .Left {
         // Nobody is there to stop it any more: what was said stays a draft.
         if a.window.agent.disarm(.Interrupted) && a.window.agent.attempt.phase is .Recording { a.window.asks.push(.Agent(.Stop)) }
@@ -160,7 +162,7 @@ priv fn App.command(mut a: App, place: mluva.control.Place) needs { std.sys.Cloc
         .Settings => mluva.window.update(mut a.window, .Show(.Settings))
         .Commands => mluva.window.update(mut a.window, .Commands(true))
         .Latest => a.window.open_latest()
-        .Left => ()
+        .Left | .Transcript | .Cancelled => ()
         .Window | .Agent | .Keep => ()
     }
 }
@@ -217,6 +219,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         orders: std.sync.Channel.unbounded<mluva.engine.Order>()
         places: std.sync.Channel.unbounded<mluva.control.Place>()
         pressed: std.sync.Atomic.new(0u64)
+        choosing: std.sync.Atomic.new(false)
         fields
         home: mluva.models.home(paths, program)
         loading: std.sync.Atomic.new(false)
@@ -495,6 +498,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
             )
         } {
             mluva.editor.tend(mut r, .Main, editor_place(), mut app.window.workspace.editor)
+            shared.choosing.store(app.window.agent.wheel.open, .Relaxed)
             let now = app.wanted_keys()
             if now != bound { bound = now.clone(); app.window.agent.wheel.transcript_key = now.record.clone(); let _ = wanted.send(now) }
             // Only a message sent to the window itself may move its keyboard focus.

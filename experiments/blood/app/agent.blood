@@ -229,6 +229,11 @@ pub fn State.disarm(mut s: State, why: Reason) -> bool {
     true
 }
 
+/// The cancel key: it closes the wheel, or keeps a message that is about to go out.
+pub fn State.call_off(mut s: State) {
+    if s.wheel.open { s.wheel.open = false } else { let _ = s.disarm(.Cancelled) }
+}
+
 /// The recording gave no words at all.
 pub fn State.abandon(mut s: State, why: Reason) { if s.attempt.pending() { s.enter(.Draft(why)) } }
 

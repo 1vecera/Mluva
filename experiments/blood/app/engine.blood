@@ -72,6 +72,8 @@ pub struct Shared {
     pub places: std.sync.Channel<mluva.control.Place>
     /// When the recording key last went down.
     pub pressed: std.sync.Atomic<u64>
+    /// Whether the wheel of agent sessions is open.
+    pub choosing: std.sync.Atomic<bool>
     pub recordings: str
     pub home: mluva.models.Home
     /// A model is being loaded, and the wish to stop recognising.

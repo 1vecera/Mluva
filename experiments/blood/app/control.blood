@@ -7,7 +7,7 @@ pub enum Command { Press, Release, Toggle, Cancel, Quit }
 
 /// What to bring up in the main window.
 @derive(Copy, Eq, Show)
-pub enum Place { Window, History, Settings, Commands, Agent, Keep, Latest, Left }
+pub enum Place { Window, History, Settings, Commands, Agent, Keep, Latest, Left, Transcript, Cancelled }
 
 @derive(Copy, Eq, Show)
 pub enum Order { Record(Command), Bring(Place) }
@@ -103,6 +103,13 @@ pub fn obey(a: mluva.engine.Shared, word: str, bell: std.os.Fd) -> bool needs { 
         }
         .Some(.Record(c)) => {
             if c is .Press { a.pressed.store(std.sys.Clock.now(), .Relaxed) }
+            // The desktop catches these keys before the wheel sees them.
+            if c is .Cancel { let _ = a.places.send(.Cancelled) }
+            if c is .Press | .Toggle && a.choosing.load(.Relaxed) {
+                let _ = a.places.send(.Transcript)
+                let _ = try std.os.write_all(bell, [1])
+                return true
+            }
             if c is .Release && !mluva.keys.ends(a.pressed.load(.Relaxed), std.sys.Clock.now()) { return true }
             a.order(order(c))
             if c is .Quit { return false }

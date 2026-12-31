@@ -61,6 +61,13 @@ test "keeping, editing or cancelling takes the permission back for good" {
         s.wait(AT + CANCEL_NS)
         assert sent(s) == 0 && s.attempt.phase is .Draft(_)
     }
+    let called = spoken("Run the tests")
+    called.wheel.open = true
+    called.call_off()
+    assert !called.wheel.open && called.attempt.pending()
+    called.call_off()
+    called.wait(AT + CANCEL_NS)
+    assert sent(called) == 0
     let s = ready()
     assert s.record() is .None
     assert s.disarm(.Kept)
