@@ -1,0 +1,138 @@
+/// The phone page's place in the app: its settings, the server thread, and what the page may ask of this computer.
+namespace mluva.phone
+
+/// Where the page is reached; saved as `phone.json`. The three addresses come from Cloudflare.
+pub struct Settings { pub enabled: bool = false, pub origin: str = "", pub team: str = "", pub audience: str = "" }
+
+pub enum Msg { Enable(bool), Origin(str), Team(str), Audience(str) }
+
+pub fn load(path: str) -> Settings needs { std.sys.Fs } {
+    let s = Settings {}
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(body) = text else { return s }
+    let .Ok(v) = (try std.json.Value.parse(body)) else { return s }
+    if v.get_view("enabled") is .Some(on) { s.enabled = on.as_bool() ?? false }
+    if v.get_view("origin") is .Some(t) { s.origin = t.as_str() ?? "" }
+    if v.get_view("team") is .Some(t) { s.team = t.as_str() ?? "" }
+    if v.get_view("audience") is .Some(t) { s.audience = t.as_str() ?? "" }
+    s
+}
+
+pub fn Settings.save(s: Settings, path: str) needs { std.sys.Fs } fails { store.Error } {
+    let o = std.json.object()
+    o.push("enabled", .Bool { value: s.enabled })
+    o.push("origin", .Str { value: s.origin.clone() })
+    o.push("team", .Str { value: s.team.clone() })
+    o.push("audience", .Str { value: s.audience.clone() })
+    store.write_private(path, std.bytes.of_str(o.finish().encode()), false)?
+}
+
+pub fn Settings.ready(s: Settings) -> bool { s.enabled && !s.origin.is_empty() && !s.team.is_empty() && !s.audience.is_empty() }
+
+pub fn Settings.change(mut s: Settings, m: Msg) {
+    match m {
+        .Enable(on) => s.enabled = on
+        .Origin(t) => s.origin = t.trim().clone()
+        .Team(t) => s.team = t.trim().clone()
+        .Audience(t) => s.audience = t.trim().clone()
+    }
+}
+
+pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: Settings, told: str) {
+    mluva.look.switch_row(mut v, l, "phone", "Phone recorder", "Record in your phone’s browser and get the text on this computer. It answers on this computer only; Cloudflare Access and Tunnel lead to it.", s.enabled, .Enable(!s.enabled))
+    if !s.enabled { return }
+    mluva.look.setting(mut v, l, "origin", "Page address", "The HTTPS address your tunnel gives it") { mut v => mluva.look.field(mut v, l, "f", "https://recorder.example", s.origin, .Fixed(300.0), { move t => .Origin(move t) }) }
+    mluva.look.setting(mut v, l, "team", "Cloudflare Access team", "") { mut v => mluva.look.field(mut v, l, "f", "https://team.cloudflareaccess.com", s.team, .Fixed(300.0), { move t => .Team(move t) }) }
+    mluva.look.setting(mut v, l, "audience", "Access application audience", told) { mut v => mluva.look.field(mut v, l, "f", "Audience tag", s.audience, .Fixed(300.0), { move t => .Audience(move t) }) }
+}
+
+/// What the page's threads and the window tell each other.
+pub struct Hub {
+    /// Why no recording can start now, or "".
+    pub obstacle: str = ""
+    pub incognito: bool = false
+    pub status: phone.Status = phone.Status { port: 0, recording: false, processing: false, seconds: 0.0, level: 0.0 }
+    pub trouble: str = ""
+    /// The page's latest recordings from the history.
+    pub kept: Vec<phone.Reply> = []
+    /// Recordings that wait for the recogniser, and the answers to them.
+    pub waiting: Vec<phone.Recording> = []
+    pub answers: Vec<(str, phone.Answer)> = []
+    /// The recording key was pressed while the phone records.
+    pub stop: bool = false
+    closing: bool = false
+}
+
+/// What the settings say about the server.
+pub fn Hub.told(h: Hub) -> str {
+    if !h.trouble.is_empty() { h.trouble.clone() } else if h.status.port > 0 { "The page answers on this computer’s port ${h.status.port}." } else { "The page is off." }
+}
+
+priv layer Seat(hub: std.sync.Shared<std.sync.Mutex<Hub>>): phone.Computer needs { std.os.Libc, std.sys.Clock, std.sys.Process } {
+    fn obstacle() -> str { std.sync.Shared.with_mutex(hub, { h => h.obstacle.clone() }) }
+    fn incognito() -> bool { std.sync.Shared.with_mutex(hub, { h => h.incognito }) }
+    fn recent() -> Vec<phone.Reply> fails { phone.Error } { std.sync.Shared.with_mutex(hub, { h => h.kept.clone() }) }
+    fn find(identifier: str) -> Option<phone.Reply> fails { phone.Error } {
+        std.sync.Shared.with_mutex(hub, { h => h.kept.find({ r => r.identifier == identifier }) })
+    }
+    fn copy(text: str) -> bool { mluva.platform.copy(text) }
+    fn recognise(move recording: phone.Recording) -> phone.Answer {
+        let id = recording.identifier.clone()
+        std.sync.Shared.with_mutex(hub, { mut h => h.waiting.push(move recording) })
+        loop {
+            std.sys.Clock.sleep(std.time.millis(60))
+            let (answer, over) = std.sync.Shared.with_mutex(hub, { mut h =>
+                let at = h.answers.find_index({ a => a.0 == id })
+                (if at is .Some(i) { (try h.answers.remove(i)).ok() } else { Option<(str, phone.Answer)>.None }, h.closing)
+            })
+            if answer is .Some(a) { return a.1.clone() }
+            if over { return phone.Answer { text: "", message: "Mluva is closing." } }
+        }
+    }
+}
+
+/// Serves the page whenever the settings ask for it, until `wants` closes.
+pub fn run(hub: std.sync.Shared<std.sync.Mutex<Hub>>, wants: std.sync.Channel<Settings>, page: str, runtime: str)
+needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, phone.Signature } {
+    let want = Settings {}
+    let open = true
+    while open {
+        if !want.ready() {
+            std.sync.Shared.with_mutex(hub, { mut h => h.trouble = if want.enabled { "Fill in the three addresses to start the page." } else { "" } })
+            match (try wants.recv()) { .Ok(next) => want = next.clone(), .Err(_) => open = false }
+            continue
+        }
+        let line = phone.Line.new()
+        std.sync.Shared.with_mutex(hub, { mut h => h.trouble = "" })
+        let settings = phone.Settings { origin: want.origin.clone(), team: want.team.clone(), audience: want.audience.clone(), page: page.clone(), runtime: runtime.clone() }
+        scope {
+            let server = fork {
+                let mine = line.share()
+                defer mine.release()
+                let done: Result<(), phone.Error> = provide { Seat(hub), phone.Keys.Curl } { try phone.serve(settings, mine) }
+                if done is .Err(e) { std.sync.Shared.with_mutex(hub, { mut h => h.trouble = e.message.clone() }) }
+            }
+            loop {
+                let next = wants.recv_timeout(200_000_000)
+                let status = line.status()
+                let stop = std.sync.Shared.with_mutex(hub, { mut h =>
+                    h.status = status
+                    let s = h.stop
+                    h.stop = false
+                    s
+                })
+                if stop { line.stop_recording() }
+                match next {
+                    .Ok(w) => { want = w.clone(); break }
+                    .Err(.Closed) => { open = false; break }
+                    .Err(_) => ()
+                }
+            }
+            std.sync.Shared.with_mutex(hub, { mut h => h.closing = !open })
+            line.close()
+            std.tasks.Task.join_ok(move server)
+        }
+        phone.Line.release(move line)
+        std.sync.Shared.with_mutex(hub, { mut h => h.status = phone.Status { port: 0, recording: false, processing: false, seconds: 0.0, level: 0.0 } })
+    }
+}

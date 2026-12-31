@@ -1,0 +1,70 @@
+/// Where things go in a home folder, and which names are ours.
+namespace install
+
+/// Why nothing was changed: a sentence for the person.
+@derive(Eq, Show)
+pub struct Trouble { pub text: str }
+
+priv fn trouble(text: str) -> Trouble { Trouble { text: text.clone() } }
+
+/// The version that a bundle carries. The number of the app itself is in `app/package.blood`.
+pub const VERSION: str = "0.1.0"
+/// The desktop's name for the app; the shortcuts portal looks for a desktop file with this name.
+pub const APP_ID: str = "cz.mluva.Blood"
+pub const PROGRAM: str = "mluva-blood"
+pub const INSTALLER: str = "mluva-blood-install"
+pub const PLUGIN: str = "mluva.blood"
+
+/// The folders of one person and the variables that other programs get.
+pub struct Places { pub home: str, pub data: str, pub config: str, pub environ: Vec<(str, str)> }
+
+/// Reads the folders by the XDG rules, which ignore a relative path.
+pub fn Places.read(environ: [(str, str)]) -> Places fails { Trouble } {
+    let home = variable(environ, "HOME")
+    if !home.starts_with("/") || home == "/" { fail trouble("HOME must be a full path.") }
+    // These characters mean something else in a desktop file or in a systemd unit.
+    for bad in ["\"", "\\", "$$", "%", "`", "\n"] {
+        if home.contains(bad) { fail trouble("The home folder has a character that desktop files cannot hold.") }
+    }
+    let data = variable(environ, "XDG_DATA_HOME")
+    let config = variable(environ, "XDG_CONFIG_HOME")
+    Places {
+        data: if data.starts_with("/") { data } else { "$home/.local/share" }
+        config: if config.starts_with("/") { config } else { "$home/.config" }
+        home
+        environ: environ.to_vec()
+    }
+}
+
+priv fn variable(environ: [(str, str)], name: str) -> str {
+    for (key, value) in environ { if key == name { return value.clone() } }
+    ""
+}
+
+/// Everything the app keeps: its versions here, and the person's history beside them.
+pub fn Places.own_data(p: Places) -> str { "${p.data}/$PROGRAM" }
+pub fn Places.own_config(p: Places) -> str { "${p.config}/$PROGRAM" }
+/// The folder of the versions.
+pub fn Places.app(p: Places) -> str { "${p.own_data()}/app" }
+/// The link to the version in use.
+pub fn Places.current(p: Places) -> str { "${p.app()}/current" }
+/// What the last installation put outside the versions' folder.
+pub fn Places.receipt(p: Places) -> str { "${p.app()}/receipt.json" }
+pub fn Places.command(p: Places) -> str { "${p.home}/.local/bin/$PROGRAM" }
+pub fn Places.entry(p: Places) -> str { "${p.data}/applications/$APP_ID.desktop" }
+pub fn Places.icon(p: Places) -> str { "${p.data}/icons/hicolor/scalable/apps/$APP_ID.svg" }
+/// Named by the rule for app units, so that the portals see the app's own name.
+pub fn Places.unit(p: Places) -> str { "${p.config}/systemd/user/app-$APP_ID.service" }
+pub fn Places.unit_link(p: Places) -> str { "${p.config}/systemd/user/graphical-session.target.wants/app-$APP_ID.service" }
+/// Omarchy looks for plugins here, whatever `XDG_CONFIG_HOME` says.
+pub fn Places.plugin(p: Places) -> str { "${p.home}/.config/omarchy/plugins/$PLUGIN" }
+
+/// Every place outside the versions' folder that an installation may fill.
+fn Places.outside(p: Places) -> Vec<str> { [p.command(), p.entry(), p.icon(), p.unit(), p.unit_link(), p.plugin()] }
+
+/// Refuses every path that is not one of ours, whatever a receipt says. The other Mluva owns `mluva`,
+/// `mluva-shell` and its neighbours, `com.mluva.Linux` and `mluva.dictation`.
+fn Places.guard(p: Places, path: str) fails { Trouble } {
+    if p.outside().contains(path) || path == p.own_data() || path == p.own_config() || path.starts_with("${p.own_data()}/") { return }
+    fail trouble("Refused to change a path that does not belong to Mluva Blood: $path")
+}

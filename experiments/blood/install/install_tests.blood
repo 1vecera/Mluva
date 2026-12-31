@@ -1,0 +1,267 @@
+/// Installing, replacing and removing in a temporary home. The desktop's programs are stand-ins on a PATH of their
+/// own, which write down what they were asked; `fail` names the call that ends badly.
+namespace install
+
+priv const STAND_IN: str = """
+#!/bin/sh
+me="$${0##*/} $$*"; root="$${0%/bin/*}"
+echo "$$me" >> "$$root/calls"
+read -r bad < "$$root/fail"
+case "$$me" in "$$bad"*) exit 7 ;; esac
+case "$$me" in "omarchy plugin list"*) echo '[{"id":"other"},{"id":"mluva.blood"}]' ;; esac
+exit 0
+"""
+
+/// A home folder with the other Mluva in it, the stand-ins, and one bundle.
+struct Stage { root: str, places: Places, bundle: str }
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) catch { NotFound { .. } => "/" })?
+    write(path, std.bytes.of_str(text), 0o755)?
+}
+
+/// A bundle whose program is the text `program`.
+priv fn bundle(root: str, name: str, program: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Trouble, std.sys.IoError, NotFound } {
+    put("$root/$name-build/$PROGRAM", program)?
+    put("$root/$name-build/$INSTALLER", "installer")?
+    put("$root/$name-build/JetBrainsMono-Regular.ttf", "font")?
+    let here = std.sys.Fs.resolve(".")?
+    let checkout = here[0..here.find("/experiments/blood")?]
+    let _ = pack("$root/$name-build", "$checkout/experiments/blood/widget", "$checkout/linux/resources/com.mluva.Linux.svg", "$root/$name")?
+    "$root/$name"
+}
+
+priv fn stage(t: std.r#test.TempDir) -> Stage needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Trouble, std.sys.IoError, NotFound } {
+    let root = t.path().clone()
+    let home = "$root/home"
+    put("$home/.local/bin/mluva", "other")?
+    put("$home/.local/bin/mluva-shell", "other")?
+    put("$home/.local/share/mluva/app/program", "other")?
+    put("$home/.local/share/applications/com.mluva.Linux.desktop", "other")?
+    put("$home/.config/mluva/config.json", "other")?
+    put("$home/.config/omarchy/plugins/mluva.dictation/manifest.json", "{\"id\":\"mluva.dictation\"}")?
+    put("$home/.local/share/mluva-blood/history.sqlite3", "history")?
+    for name in ["omarchy", "omarchy-shell", "systemctl", "update-desktop-database"] { put("$root/bin/$name", STAND_IN)? }
+    put("$root/fail", "nothing\n")?
+    let places = Places.read([("HOME", home), ("PATH", "$root/bin"), ("XDG_CONFIG_HOME", "relative")])?
+    Stage { places, bundle: bundle(root, "one", "first")?, root }
+}
+
+/// Every path of a folder with its kind and content, to compare a home before and after.
+priv fn picture(path: str) -> str needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    if !(kind(path) is .Some(.Dir)) { return "$path ${mark(path)?}\n" }
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(path)? { names.push(entry.name.clone()) }
+    names.sort()
+    let all = "$path\n"
+    for name in names { all.push(picture("$path/$name")?) }
+    all
+}
+
+priv fn permit(folder: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(folder, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn calls(s: Stage) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text("${s.root}/calls") catch { std.sys.IoError { .. } | std.Malformed { .. } => "nothing" }) }
+
+priv fn text(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => "nothing" } }
+
+test "a first installation writes only its own names and leaves the desktop's extras alone" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mluva-install")?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let s = stage(t)?
+        let p = s.places
+        let said = install(p, s.bundle, Options {})?
+        assert said[0].starts_with("Mluva Blood 0.1.0-")
+        assert text(p.command()) == "first"
+        assert std.sys.Fs.read_link(p.command())? == "${p.home}/.local/share/mluva-blood/app/current/mluva-blood"
+        assert std.sys.Fs.stat("${p.current()}/mluva-blood")?.mode & 0o777 == 0o755
+        assert text(p.entry()).contains("Exec=\"${p.home}/.local/bin/mluva-blood\"\n")
+        assert text(p.icon()).starts_with("<svg")
+        assert kind(p.unit()).is_none() && kind(p.plugin()).is_none()
+        assert calls(s) == "update-desktop-database ${p.data}/applications\n"
+        // A second run of the same bundle changes nothing.
+        let before = picture(p.home)?
+        let _ = install(p, s.bundle, Options {})?
+        assert picture(p.home)? == before
+    }
+}
+
+test "a newer bundle replaces the older one and keeps the widget and the autostart" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mluva-install")?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let s = stage(t)?
+        let p = s.places
+        let _ = install(p, s.bundle, Options { widget: .Some(true), autostart: .Some(true) })?
+        assert calls(s).contains("omarchy plugin enable mluva.blood\n") && calls(s).contains("systemctl --user daemon-reload\n")
+        assert std.sys.Fs.read_link(p.unit_link())? == p.unit()
+        let first = std.sys.Fs.read_link(p.current())?
+        assert text("${p.plugin()}/manifest.json").contains("\"$first/Widget.qml\"")
+        assert text("${p.plugin()}/$first/Widget.qml").contains("setting(\"command\", \"${p.command()}\")")
+
+        std.sys.Fs.remove("${s.root}/calls")?
+        let _ = install(p, bundle(s.root, "two", "second")?, Options {})?
+        let second = std.sys.Fs.read_link(p.current())?
+        assert second != first && text(p.command()) == "second"
+        assert text("${p.plugin()}/manifest.json").contains("\"$second/Widget.qml\"")
+        // The person may have turned the widget off, so it is not turned on again.
+        assert !calls(s).contains("enable")
+        assert kind(p.unit()) is .Some(.File)
+        // The version before stays for an app that still runs from it; older ones go.
+        let _ = install(p, bundle(s.root, "three", "third")?, Options { widget: .Some(false), autostart: .Some(false) })?
+        assert kind("${p.app()}/$first").is_none() && kind("${p.app()}/$second").is_some()
+        assert kind(p.plugin()).is_none() && kind(p.unit()).is_none() && kind(p.unit_link()).is_none()
+        assert calls(s).contains("omarchy plugin disable mluva.blood\n")
+    }
+}
+
+test "a failure at any step brings back what was there" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mluva-install")?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let s = stage(t)?
+        let p = s.places
+        let all = Options { widget: .Some(true), autostart: .Some(true) }
+        let steps = ["omarchy plugin validate", "omarchy-shell shell rescanPlugins", "omarchy plugin list", "omarchy plugin enable"]
+        let empty = picture(p.home)?
+        for step in steps {
+            put("${s.root}/fail", "$step\n")?
+            let e = (try install(p, s.bundle, all)).err()
+            assert e is .Some(why) && why.text.ends_with("Nothing was changed.")
+            assert picture(p.home)? == empty
+        }
+        put("${s.root}/fail", "nothing\n")?
+        let _ = install(p, s.bundle, all)?
+        let first = picture(p.home)?
+        let two = bundle(s.root, "two", "second")?
+        for step in steps[0..3] {
+            put("${s.root}/fail", "$step\n")?
+            assert (try install(p, two, all)).is_err()
+            assert picture(p.home)? == first
+        }
+    }
+}
+
+test "a damaged bundle is refused before anything is used" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mluva-install")?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let s = stage(t)?
+        let before = picture(s.places.home)?
+        put("${s.bundle}/extra", "x")?
+        assert (try install(s.places, s.bundle, Options {})).err() == .Some(trouble("The bundle has files that its manifest does not name. Nothing was changed."))
+        std.sys.Fs.remove("${s.bundle}/extra")?
+        put("${s.bundle}/$PROGRAM", "changed")?
+        assert (try install(s.places, s.bundle, Options {})).err() == .Some(trouble("The bundle is damaged: mluva-blood has a wrong checksum. Nothing was changed."))
+        std.sys.Fs.remove("${s.bundle}/$PROGRAM")?
+        std.sys.Fs.symlink("/bin/sh", "${s.bundle}/$PROGRAM")?
+        assert (try install(s.places, s.bundle, Options {})).is_err()
+        assert picture(s.places.home)? == before
+    }
+}
+
+test "files of somebody else and a linked application folder are left alone" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mluva-install")?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let s = stage(t)?
+        let p = s.places
+        put(p.entry(), "somebody else's")?
+        let before = picture(p.home)?
+        let e = (try install(p, s.bundle, Options {})).err()
+        assert e is .Some(why) && why.text.contains("Kept a file")
+        assert picture(p.home)? == before
+        std.sys.Fs.remove(p.entry())?
+
+        // A receipt that names the other Mluva is not obeyed, neither by an upgrade nor by a removal.
+        let _ = install(p, s.bundle, Options {})?
+        let other = "${p.home}/.local/bin/mluva-shell"
+        let honest = text(p.receipt())
+        put(p.receipt(), std.json.encode(Receipt { version: "0.1.0-x", files: [Placed { path: other.clone(), mark: mark(other)? }] }))?
+        assert (try uninstall(p, true)).err() is .Some(why) && why.text.contains("does not belong to Mluva Blood")
+        assert (try install(p, s.bundle, Options {})).is_err()
+        assert text(other) == "other"
+        for path in [other, "${p.data}/mluva", "${p.data}/mluva/app", "${p.config}/mluva", "${p.data}/applications/com.mluva.Linux.desktop", "${p.home}/.config/omarchy/plugins/mluva.dictation", p.home.clone()] {
+            assert (try p.guard(path)).is_err()
+        }
+        put(p.receipt(), honest)?
+        let _ = uninstall(p, true)?
+
+        // The app's data folder leads to the other Mluva.
+        std.sys.Fs.symlink("${p.data}/mluva", p.own_data())?
+        assert (try install(p, s.bundle, Options {})).is_err()
+        assert text("${p.data}/mluva/app/program") == "other"
+    }
+}
+
+test "removing takes out what was put there and keeps the history and changed files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mluva-install")?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let s = stage(t)?
+        let p = s.places
+        let _ = install(p, s.bundle, Options { widget: .Some(true), autostart: .Some(true) })?
+        put(p.entry(), "changed by hand")?
+        // A folder that cannot move aside stops the removal, and everything comes back.
+        let before = picture(p.home)?
+        permit("${p.home}/.config/omarchy/plugins", 0o555)?
+        let e = (try uninstall(p, false)).err()
+        permit("${p.home}/.config/omarchy/plugins", 0o755)?
+        assert e is .Some(why) && why.text.ends_with("Nothing was changed.")
+        assert picture(p.home)? == before
+        let said = uninstall(p, false)?
+        assert said[0] == "Kept ${p.entry()}, because it has been changed."
+        for path in [p.app(), p.command(), p.icon(), p.unit(), p.unit_link(), p.plugin()] { assert kind(path).is_none() }
+        assert text("${p.own_data()}/history.sqlite3") == "history"
+        assert text(p.entry()) == "changed by hand"
+        assert calls(s).contains("omarchy plugin disable mluva.blood\n")
+        assert (try uninstall(p, false)).err() == .Some(trouble("Mluva Blood is not installed."))
+
+        std.sys.Fs.remove(p.entry())?
+        put("${p.own_config()}/config.json", "{}")?
+        let _ = install(p, s.bundle, Options {})?
+        let _ = uninstall(p, true)?
+        assert kind(p.own_data()).is_none() && kind(p.own_config()).is_none()
+        for path in ["${p.home}/.local/bin/mluva", "${p.data}/mluva/app/program", "${p.config}/mluva/config.json"] { assert text(path) == "other" }
+    }
+}
+
+test "a running app is not removed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("mluva-install")?
+        defer { let _ = try std.r#test.TempDir.close(move t) }
+        let s = stage(t)?
+        let p = s.places
+        let _ = install(p, s.bundle, Options {})?
+        // A program of the system plays the app.
+        let folder = std.sys.Fs.resolve(p.current())?
+        write("$folder/$PROGRAM", read("/usr/bin/sleep")?, 0o755)?
+        let cmd = std.sys.command("$folder/$PROGRAM")
+        cmd.args = ["20"]
+        let before = picture(p.home)?
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        let e = (try uninstall(p, true)).err()
+        std.sys.IoChild.abort(move child)
+        assert e is .Some(why) && why.text.starts_with("Mluva Blood is running from ")
+        assert picture(p.home)? == before
+        let _ = uninstall(p, false)?
+    }
+}
+
+test "a home that desktop files cannot name is refused" {
+    assert (try Places.read([("HOME", "relative")])).is_err()
+    assert (try Places.read([("HOME", "/home/a%b")])).is_err()
+    let p = Places.read([("HOME", "/home/a"), ("XDG_DATA_HOME", "/data")])?
+    assert p.own_data() == "/data/mluva-blood" && p.config == "/home/a/.config"
+}
+
+test "the words of the command line" {
+    assert parse(["install", "/b", "--widget", "--no-autostart"]) == .Install { from: "/b", widget: .Some(true), autostart: .Some(false) }
+    assert parse(["uninstall", "--delete-data"]) == .Uninstall { delete_data: true }
+    let bad: Vec<Vec<str>> = [[], ["what"], ["install", "--what"], ["uninstall", "now"], ["pack", "a"]]
+    for words in bad { assert parse(words) is .Unknown }
+}

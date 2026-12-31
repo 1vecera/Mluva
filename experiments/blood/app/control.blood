@@ -41,6 +41,43 @@ pub fn send(word: str) needs { std.sys.Env, std.os.Libc } fails { std.os.Errno }
     std.os.write_all(fd, std.bytes.of_str(word))?
 }
 
+/// What the bar's button shows, as one line.
+priv fn status(s: mluva.engine.Shown, now: u64) -> str {
+    let phase = match s.phase {
+        .Idle => "idle"
+        .Preparing => "preparing"
+        .Recording => "recording"
+        .Processing => "processing"
+        .Failed => "error"
+    }
+    let elapsed = if s.phase is .Recording && now > s.started_ns { (now - s.started_ns) / 1_000_000_000 } else { 0 }
+    "{\"phase\":\"$phase\",\"elapsed\":$elapsed}\n"
+}
+
+/// Prints the running app's status each time it changes, for as long as somebody reads it.
+pub fn watch() needs { std.sys.Env, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let last = ""
+    loop {
+        let now = (try ask("status")).ok() ?? "{\"phase\":\"stopped\",\"elapsed\":0}\n"
+        if now != last {
+            let told = try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(now))
+            if told is .Err(_) { return }
+            last = now
+        }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+}
+
+/// Sends one word and reads the answer until the app hangs up.
+priv fn ask(word: str) -> str needs { std.sys.Env, std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.unix_connect(path())?
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, std.bytes.of_str(word))?
+    let buf: [u8; 128] = [0; 128]
+    let n = fd.read(mut buf)?
+    std.text.from_utf8_slice(buf[0..n]) catch { _ => "" }
+}
+
 /// A key records for the field in front, so its words may be inserted there.
 priv fn order(c: Command) -> mluva.engine.Order {
     match c {
@@ -83,8 +120,15 @@ pub fn serve(listener: std.os.Fd, a: mluva.engine.Shared, bell: std.os.Fd) needs
         let .Ok(fd) = (try std.os.unix_accept(listener)) else { break }
         let buf: [u8; 16] = [0; 16]
         let n = (try fd.read(mut buf)).ok() ?? 0
-        std.os.close_quiet(move fd)
         let word = std.text.from_utf8_slice(buf[0..n]) catch { _ => "" }
-        more = obey(a, word.trim(), bell)
+        if word.trim() == "status" {
+            let line = a.shown.with { mut s => status(s, std.sys.Clock.now()) }
+            // The phone's microphone counts as well.
+            if a.talking.load(.Relaxed) == mluva.engine.PHONE { line = "{\"phase\":\"recording\",\"elapsed\":0}\n" }
+            let _ = try std.os.write_all(fd, std.bytes.of_str(line))
+        } else {
+            more = obey(a, word.trim(), bell)
+        }
+        std.os.close_quiet(move fd)
     }
 }

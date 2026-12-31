@@ -1,0 +1,198 @@
+/// Installing and replacing. Every step is written down first, so a failure brings back what was there.
+namespace install
+
+/// What the person asked for. `.None` keeps what the last installation did.
+pub struct Options { pub widget: Option<bool> = .None, pub autostart: Option<bool> = .None }
+
+/// One thing outside the versions' folder and what it looked like when we put it there.
+@derive(Eq, Show, std.Json)
+struct Placed { path: str, mark: str }
+
+@derive(Eq, Show, std.Json)
+struct Receipt { version: str = "", files: Vec<Placed> = [] }
+
+fn Receipt.mark(r: Receipt, path: str) -> str {
+    for f in r.files { if f.path == path { return f.mark.clone() } }
+    ""
+}
+
+/// The receipt of the last installation, or an empty one.
+fn Places.last(p: Places) -> Receipt needs { std.sys.Fs } fails { Trouble } {
+    for folder in [p.own_data(), p.app()] {
+        if kind(folder) is .Some(.Symlink) { fail trouble("Refusing to use a linked application folder: $folder") }
+    }
+    if kind(p.receipt()).is_none() { return Receipt {} }
+    let raw = read(p.receipt())?
+    let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail trouble("The receipt of the last installation is damaged.") }
+    let last = std.json.decode<Receipt>(text) catch { std.json.Bad { .. } => fail trouble("The receipt of the last installation is damaged.") }
+    for f in last.files { p.guard(f.path)? }
+    last
+}
+
+/// Refuses to replace a thing that we did not put there or that somebody has changed since.
+priv fn check_owner(last: Receipt, path: str, next: str) needs { std.sys.Fs } fails { Trouble } {
+    let now = mark(path)?
+    if now.is_empty() || now == next || now == last.mark(path) { return }
+    fail trouble("Kept a file that Mluva Blood did not put there or that has been changed: $path. Move it away and try again.")
+}
+
+/// Puts one file in its place, unless it is there already.
+fn Journal.place(mut j: Journal, last: Receipt, mut next: Receipt, path: str, text: [u8]) needs { std.sys.Fs } fails { Trouble } {
+    let wanted = "file ${sha256(text)}"
+    check_owner(last, path, wanted)?
+    if mark(path)? != wanted { j.write(path, text)? }
+    next.files.push(Placed { path: path.clone(), mark: wanted })
+}
+
+fn Journal.place_link(mut j: Journal, last: Receipt, mut next: Receipt, path: str, target: str) needs { std.sys.Fs } fails { Trouble } {
+    let wanted = "link $target"
+    check_owner(last, path, wanted)?
+    if mark(path)? != wanted { j.point(path, target)? }
+    next.files.push(Placed { path: path.clone(), mark: wanted })
+}
+
+/// Takes out something of the last installation that is no longer wanted.
+fn Journal.take(mut j: Journal, last: Receipt, path: str) needs { std.sys.Fs } fails { Trouble } {
+    if last.mark(path).is_empty() { return }
+    check_owner(last, path, "")?
+    j.remove(path)?
+}
+
+/// Only one installation at a time. The lock ends with the program.
+fn Journal.lock(mut j: Journal) -> std.os.Fd needs { std.sys.Fs } fails { Trouble } {
+    j.folder(j.places.app())?
+    let path = "${j.places.app()}/.lock"
+    if kind(path).is_none() { j.steps.push(.Gone(path.clone())) }
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow) catch { e => fail io(e) }
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_err() {
+        std.sys.Fs.close_quiet(move fd)
+        // The file belongs to the other one.
+        j.steps.clear()
+        fail trouble("Another installation of Mluva Blood is running.")
+    }
+    fd
+}
+
+/// Installs the bundle in the folder `from`. Returns what happened, as sentences.
+pub fn install(p: Places, from: str, o: Options) -> Vec<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if !available() { fail trouble("Installing is not available on this system yet.") }
+    let last = p.last()?
+    let j = Journal { places: p.clone() }
+    let lock = j.lock()?
+    defer std.sys.Fs.close_quiet(move lock)
+    let widget = o.widget ?? !last.mark(p.plugin()).is_empty()
+    let autostart = o.autostart ?? !last.mark(p.unit()).is_empty()
+    let version = j.put(last, from, widget, autostart) catch { e => {
+        let left = j.undo()
+        // The bar may have seen the new plugin already.
+        if widget { let _ = p.run("omarchy-shell", ["shell", "rescanPlugins"]) }
+        p.refresh(autostart)
+        if left.is_empty() { fail trouble("${e.text} Nothing was changed.") }
+        fail trouble("${e.text} This could not be brought back: ${std.text.join(left, "; ")}")
+    } }
+    j.keep()
+    let running = p.running()
+    p.prune(version, last.version, running)
+    p.refresh(autostart || !last.mark(p.unit()).is_empty())
+    let said = ["Mluva Blood $version is installed. Start it with ${p.command()}."]
+    if running is .Some(folder) && !folder.ends_with("/$version") { said.push("An older version is still running. Quit it and start it again.") }
+    if !variable(p.environ, "PATH").split(":").contains("${p.home}/.local/bin") { said.push("${p.home}/.local/bin is not in PATH.") }
+    said
+}
+
+fn Journal.put(mut j: Journal, last: Receipt, from: str, widget: bool, autostart: bool) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let p = j.places
+    // Checked after copying, so what was checked is what runs.
+    let stage = "${p.app()}/.new"
+    remove(stage)?
+    j.steps.push(.Gone(stage.clone()))
+    copy(from, stage)?
+    let version = verify(stage)?
+    let folder = "${p.app()}/$version"
+    let there = if kind(folder).is_some() { (try verify(folder)).ok() } else { Option<str>.None }
+    if there == .Some(version.clone()) { remove(stage)? } else { j.publish(stage, folder)? }
+
+    let next = Receipt { version: version.clone() }
+    j.place_link(last, mut next, p.command(), "${p.current()}/$PROGRAM")?
+    j.place(last, mut next, p.entry(), std.bytes.of_str(p.entry_text()))?
+    j.place(last, mut next, p.icon(), read("$folder/icon.svg")?)?
+    if autostart {
+        j.place(last, mut next, p.unit(), std.bytes.of_str(p.unit_text()))?
+        j.place_link(last, mut next, p.unit_link(), p.unit())?
+    } else {
+        j.take(last, p.unit_link())?
+        j.take(last, p.unit())?
+    }
+    // The one step that changes the version in use.
+    if (try std.sys.Fs.read_link(p.current())).ok() != .Some(version.clone()) { j.point(p.current(), version)? }
+    if widget { j.place_plugin(last, mut next, "$folder/widget", version)? } else if !last.mark(p.plugin()).is_empty() {
+        let _ = p.run("omarchy", ["plugin", "disable", PLUGIN])
+        j.take(last, p.plugin())?
+        let _ = p.run("omarchy-shell", ["shell", "rescanPlugins"])
+    }
+    let receipt = std.bytes.of_str(std.json.encode_pretty(next))
+    if mark(p.receipt())? != "file ${sha256(receipt)}" { j.write(p.receipt(), receipt)? }
+    version
+}
+
+/// Puts the bar's plugin in place and turns it on the first time. Each version has a folder of its own in it,
+/// because the bar keeps the QML of a path that it has loaded once.
+fn Journal.place_plugin(mut j: Journal, last: Receipt, mut next: Receipt, source: str, version: str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let p = j.places
+    let target = p.plugin()
+    j.folder(std.path.parent(target) catch { NotFound { .. } => "/" })?
+    let stage = beside(target, "new")?
+    remove(stage)?
+    j.steps.push(.Gone(stage.clone()))
+    std.sys.Fs.create_dir_mode(stage, 0o755) catch { e => fail io(e) }
+    copy(source, "$stage/$version")?
+    remove("$stage/$version/manifest.json")?
+    write("$stage/manifest.json", swapped("$source/manifest.json", "\"Widget.qml\"", "\"$version/Widget.qml\"")?, 0o644)?
+    // The bar's PATH may lack the person's own programs.
+    write("$stage/$version/Widget.qml", swapped("$source/Widget.qml", "\"mluva-blood\"", "\"${p.command()}\"")?, 0o644)?
+    let wanted = mark(stage)?
+    check_owner(last, target, wanted)?
+    next.files.push(Placed { path: target.clone(), mark: wanted.clone() })
+    if mark(target)? == wanted {
+        remove(stage)?
+        return
+    }
+    if p.run("omarchy", ["plugin", "validate", stage.clone()]).is_none() { fail trouble("Omarchy did not accept the bar widget.") }
+    j.publish(stage, target)?
+    if p.run("omarchy-shell", ["shell", "rescanPlugins"]).is_none() { fail trouble("The Omarchy bar did not answer.") }
+    p.wait_for_plugin()?
+    if last.mark(target).is_empty() && p.run("omarchy", ["plugin", "enable", PLUGIN]).is_none() { fail trouble("The Omarchy bar did not take the widget.") }
+}
+
+/// The text of a file with one word replaced. The word must be there.
+priv fn swapped(path: str, old: str, new: str) -> Vec<u8> needs { std.sys.Fs } fails { Trouble } {
+    let raw = read(path)?
+    let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail trouble("The bar widget is damaged.") }
+    if !text.contains(old) { fail trouble("The bar widget is damaged.") }
+    std.bytes.of_str(text.replace(old, new))
+}
+
+/// The bar reads its plugins after it has answered.
+fn Places.wait_for_plugin(p: Places) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    for _ in 0..40 {
+        let listing = p.run("omarchy", ["plugin", "list", "--json"]) ?? ""
+        let plugins = std.json.Value.parse(listing) catch { std.json.Bad { .. } => fail trouble("Omarchy returned an invalid plugin list.") }
+        for i in 0..plugins.len() {
+            if plugins.at_view(i) is .Some(one) && one.get_view("id") is .Some(id) && id.as_str() == .Some(PLUGIN.clone()) { return }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    fail trouble("Omarchy did not find the installed widget.")
+}
+
+/// Deletes the versions that are neither in use, nor running, nor the one before.
+fn Places.prune(p: Places, version: str, before: str, running: Option<str>) needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list(p.app()) catch { std.sys.IoError { .. } => return } {
+        let path = "${p.app()}/${entry.name}"
+        if !(kind(path) is .Some(.Dir)) || entry.name == version || entry.name == before { continue }
+        if running is .Some(folder) && folder.ends_with("/${entry.name}") { continue }
+        let _ = try remove(path)
+    }
+}

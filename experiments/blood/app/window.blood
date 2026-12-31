@@ -22,6 +22,7 @@ pub enum Ask {
     Tell(mluva.agent.Msg)
     Models(mluva.models.Ask)
     StopDownload
+    Phone(mluva.phone.Settings)
     Ink(mluva.ink.Settings)
 }
 
@@ -108,6 +109,7 @@ pub fn State.hear(mut s: State, move n: mluva.desk.News) {
         .Retry { id, file } => s.asks.push(.Retry { id, file })
         .OwnWords(w) => s.settings.words = move w
         .Said(what) => s.say(what)
+        .Phoned { .. } | .PhoneRows(_) => ()
         .CopyThis { text, said } => s.asks.push(.Copy { text, said })
     }
 }

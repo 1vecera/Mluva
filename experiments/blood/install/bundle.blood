@@ -1,0 +1,67 @@
+/// A bundle: one folder with a build and `manifest.json`, which names every file and its checksum.
+///
+///     mluva-blood  mluva-blood-install  libwgpu_native.so  JetBrainsMono-*.ttf  OFL.txt  icon.svg  widget/
+namespace install
+
+priv const MANIFEST: str = "manifest.json"
+
+@derive(Eq, Show, std.Json)
+pub struct Manifest { pub name: str, pub version: str, pub system: str, pub files: Vec<Item> }
+
+priv fn system() -> str { match std.os.target() { .Linux => "linux", .MacOs => "macos", _ => "other" } }
+
+/// Checks a bundle and returns the name of its version: the number and the first letters of the manifest's checksum,
+/// so that two builds of one number never share a folder.
+pub fn verify(folder: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let path = "$folder/$MANIFEST"
+    if !(kind(path) is .Some(.File)) { fail trouble("This is not a bundle of Mluva Blood: $folder") }
+    let raw = read(path)?
+    let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail trouble("The bundle's manifest is damaged.") }
+    let m = std.json.decode<Manifest>(text) catch { std.json.Bad { .. } => fail trouble("The bundle's manifest is damaged.") }
+    if m.name != PROGRAM { fail trouble("The bundle is for another program.") }
+    if m.system != system() { fail trouble("The bundle is for another system.") }
+    if m.version.is_empty() || !std.bytes.of_str(m.version).all({ c => (c >= '0' && c <= '9') || c == '.' }) { fail trouble("The bundle's version is invalid.") }
+    let found = checksums(folder)?
+    found.retain({ item => item.path != MANIFEST })
+    for item in m.files {
+        let same = found.find({ f => f.path == item.path })
+        if same is .Some(f) {
+            if f.sha256 != item.sha256 { fail trouble("The bundle is damaged: ${item.path} has a wrong checksum.") }
+        } else { fail trouble("The bundle is damaged: ${item.path} is missing.") }
+    }
+    if found.len() != m.files.len() { fail trouble("The bundle has files that its manifest does not name.") }
+    for needed in [PROGRAM, INSTALLER, "icon.svg", "widget/manifest.json"] {
+        if !found.any({ f => f.path == needed }) { fail trouble("The bundle is damaged: $needed is missing.") }
+    }
+    "${m.version}-${sha256(raw)[0..12]}"
+}
+
+/// Programs and libraries may run; everything else may only be read.
+priv fn mode(name: str) -> u32 { if name.starts_with("mluva-") || name.ends_with(".so") { 0o755 } else { 0o644 } }
+
+/// Copies a folder of ordinary files into a new one.
+priv fn copy(from: str, to: str) needs { std.sys.Fs } fails { Trouble } {
+    std.sys.Fs.create_dir_mode(to, 0o755) catch { e => fail io(e) }
+    for entry in std.sys.Fs.list(from) catch { e => fail io(e) } {
+        let source = "$from/${entry.name}"
+        match kind(source) {
+            .Some(.File) => write("$to/${entry.name}", read(source)?, mode(entry.name))?
+            .Some(.Dir) => copy(source, "$to/${entry.name}")?
+            _ => fail trouble("Not an ordinary file: $source")
+        }
+    }
+}
+
+/// Makes a bundle in the new folder `out` from the folder of a finished build, the widget's folder and the icon.
+/// The program then finds its library beside itself, not in the toolchain.
+pub fn pack(build: str, widget: str, icon: str, out: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if kind(out).is_some() { fail trouble("The bundle's folder exists already: $out") }
+    copy(build, out)?
+    std.sys.Fs.create_dir_mode("$out/widget", 0o755) catch { e => fail io(e) }
+    for name in ["manifest.json", "Widget.qml", "RecordingLight.qml"] { write("$out/widget/$name", read("$widget/$name")?, 0o644)? }
+    write("$out/icon.svg", read(icon)?, 0o644)?
+    carry_libraries(out)?
+    let m = Manifest { name: PROGRAM.clone(), version: VERSION.clone(), system: system(), files: checksums(out)? }
+    write("$out/$MANIFEST", std.bytes.of_str(std.json.encode_pretty(m)), 0o644)?
+    verify(out)?
+}

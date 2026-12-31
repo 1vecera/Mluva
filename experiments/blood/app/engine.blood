@@ -26,6 +26,8 @@ pub enum Order {
     Cancel
     /// Recognises a kept recording again.
     Retry { id: str, file: str }
+    /// Recognises what a phone recorded.
+    Phone { id: str, pcm: Vec<u8>, incognito: bool }
     Quit
 }
 
@@ -74,8 +76,8 @@ pub struct Shared {
     /// The bytes of a model that arrived, and the wish to stop its download.
     pub fetched: std.sync.Atomic<u64>
     pub fetch_stop: std.sync.Atomic<bool>
-    /// A meeting is being recorded, so a dictation has to wait.
-    pub talking: std.sync.Atomic<bool>
+    /// Why a dictation has to wait: `MEETING`, `PHONE` or 0.
+    pub talking: std.sync.Atomic<u64>
     /// Drawing on the screen: its settings, what is drawn now, the camera's work and finished drawings.
     pub drawing: std.sync.Mutex<mluva.ink.Settings>
     pub paper: std.sync.Mutex<mluva.ink.Paper>
@@ -97,6 +99,13 @@ pub fn Shared.release(move a: Shared) needs { std.os.Libc } {
     desktop.Fields.close(move fields)
     std.sync.Channel.release(move places)
 }
+
+pub const MEETING: u64 = 1
+pub const PHONE: u64 = 2
+/// The recording key was pressed while the phone recorded.
+pub const PHONE_ENDS: u64 = 3
+/// The program name in the history of a phone's recording begins with this.
+pub const FROM_PHONE: str = "mluva-web:"
 
 priv const CHUNK_NS: u64 = 40_000_000
 priv const FIRST_SOUND_NS: u64 = 3_000_000_000
@@ -307,7 +316,14 @@ priv fn Brain.fit(mut b: Brain, home: mluva.models.Home, c: store.Config) needs 
 /// One dictation, from the key to the desk. Returns whether the app should quit.
 priv fn dictate(a: Shared, mut brain: Brain, bell: std.os.Fd, goal: Goal, conversation: str) -> bool
 needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, speech.Socket } fails { speech.Error } {
-    if a.talking.load(.Relaxed) {
+    let other = a.talking.load(.Relaxed)
+    if other == PHONE {
+        // Either device may end the phone's recording.
+        a.talking.store(PHONE_ENDS, .Relaxed)
+        let _ = a.desk.send(.Dropped)
+        return false
+    }
+    if other == MEETING {
         let _ = a.desk.send(.Dropped)
         fail failed("Finish the meeting before starting a dictation.")
     }
@@ -380,6 +396,33 @@ priv fn retry(a: Shared, mut brain: Brain, bell: std.os.Fd, id: str, file: str) 
     }))
 }
 
+/// Recognises a phone's recording as if it had been dictated here. Only the clipboard gets the words.
+priv fn from_phone(a: Shared, mut brain: Brain, bell: std.os.Fd, id: str, pcm: [u8], incognito: bool)
+needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, speech.Socket } {
+    show(a, bell) { mut s =>
+        s.phase = .Processing
+        s.preview = ""
+    }
+    let config = a.config.with { mut c => c.clone() }
+    if incognito { config.incognito_mode = true }
+    let setup = a.keys.with { mut k => mluva.setup.speech_setup(config, k) }
+    let file = ""
+    if !config.incognito_mode {
+        let made = try mluva.wav.Writer.open(a.recordings, "${std.time.format_rfc3339(std.sys.Clock.wall()).replace(":", "")}.wav")
+        if move made is .Ok(w) {
+            let open = move w
+            let _ = try open.add(pcm)
+            file = mluva.wav.Writer.finish(move open)
+        }
+    }
+    let from = std.sys.Clock.now()
+    let heard: Result<speech.Heard, speech.Error> = try { recognise(a, mut brain, setup, config, pcm)? }
+    let _ = a.desk.send(.Finished(Take {
+        session: id.clone(), config: config.clone(), heard, file, route: route_name(setup.provider, setup.model, false)
+        recognition_ms: milliseconds(std.sys.Clock.now() - from), spoken_ms: (pcm.len() / 32).to_i64(), application: "$FROM_PHONE$id"
+    }))
+}
+
 /// Runs until `Quit` or until the orders end.
 pub fn run(a: Shared, bell: std.os.Fd) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, speech.Socket } {
     let quit = false
@@ -399,6 +442,10 @@ pub fn run(a: Shared, bell: std.os.Fd) needs { std.os.Libc, std.sys.Fs, std.sys.
                 .Quit => true
                 .Toggle(goal) => dictate(a, mut brain, bell, goal, "")?
                 .Continue(id) => dictate(a, mut brain, bell, .Copy, id)?
+                .Phone { id, pcm, incognito } => {
+                    from_phone(a, mut brain, bell, id, pcm, incognito)
+                    false
+                }
                 .Retry { id, file } => {
                     retry(a, mut brain, bell, id, file)
                     false

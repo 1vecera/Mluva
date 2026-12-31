@@ -371,3 +371,8 @@ priv fn new_identifier() -> str needs { std.sys.Random } fails { Error } {
     let identifier = std.Uuid.v4() catch { std.os.Errno { .. } => fail Error.Io { message: "The system gave no random numbers" } }
     identifier.text()
 }
+
+/// The newest recordings whose words went to a program with a name that begins with `prefix`.
+pub fn History.sent_to(mut h: History, prefix: str, limit: i64) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+    entries(mut h.db, "SELECT $ENTRY_COLUMNS FROM transcription_history h WHERE substr(h.application_identifier, 1, ?) = ? ORDER BY h.created_at DESC LIMIT ?", [.Int(prefix.len().to_i64()), text(prefix), .Int(limit)])?
+}

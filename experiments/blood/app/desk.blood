@@ -89,6 +89,9 @@ pub enum News {
     /// Something the person should read.
     Said(str)
     CopyThis { text: str, said: str }
+    /// What became of a phone's recording, and the page's latest ones.
+    Phoned { id: str, answer: phone.Answer }
+    PhoneRows(Vec<phone.Reply>)
     Targets(Vec<Row>)
     Details(Details)
     /// The kept sound of a recording, for the recorder to recognise again.
@@ -105,7 +108,11 @@ priv linear struct Desk {
     /// The drawings that belong to the next recording that is kept.
     priv drawn: str
     priv keyframes: u64
+    priv sent: Sent
 }
+
+/// The words that were delivered last, for the phone's page.
+priv struct Sent { text: str = "", copied: bool = false }
 
 priv fn title_of(e: store.Entry, text: str) -> str { if e.title is .Some(t) { t.clone() } else { store.fallback_title(text) } }
 
@@ -214,6 +221,7 @@ struct Delivery { outcome: str, said: str }
 
 /// Copies the words and, when the recording was for a field, puts them there once.
 priv fn deliver(fields: desktop.Fields, text: str, t: mluva.engine.Take) -> Delivery needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    // A phone's words are for whoever holds the phone, so no window gets them.
     let r = if t.goal is .Field { fields.insert(t.target, text) } else { fields.to_clipboard(text) }
     Delivery { outcome: r.outcome(), said: r.guidance }
 }
@@ -350,6 +358,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
     }
     if t.config.incognito_mode {
         let sent = deliver(fields, text, t)
+        d.sent = Sent { text: text.clone(), copied: sent.outcome == "copied" }
         let _ = news.send(.Opened(Conversation { title: "Incognito dictation", text, raw: heard.text.clone() }))
         let _ = news.send(.Said(sent.said.clone()))
         return
@@ -369,6 +378,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
     }
     let from = std.sys.Clock.now()
     let sent = deliver(fields, text, t)
+    d.sent = Sent { text: text.clone(), copied: sent.outcome == "copied" }
     let took = ((std.sys.Clock.now() - from) / 1_000_000).to_i64()
     let _ = try d.time(t, .Some(took))
     let said = "${sent.said}$lost"
@@ -379,6 +389,33 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
     }
     let _ = news.send(.Said(said))
     let _ = news.send(.Changed)
+}
+
+/// Finishes a phone's recording and tells the page.
+priv fn Desk.answer_phone(mut d: Desk, t: mluva.engine.Take, news: std.sync.Channel<News>, fields: desktop.Fields, sketches: std.sync.Channel<mluva.ink.Sketch>)
+needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, words.LocalTime } fails { store.Error } {
+    d.sent = Sent {}
+    let done = try d.finish(t, news, fields, sketches)
+    let message = match t.heard {
+        .Err(e) => e.message.clone()
+        .Ok(_) => if d.sent.text.is_empty() { "No speech detected." } else { "" }
+    }
+    let _ = news.send(.Phoned { id: t.session.clone(), answer: phone.Answer { text: d.sent.text.clone(), copied: d.sent.copied, message } })
+    let _ = news.send(.PhoneRows(d.phoned()?))
+    done?
+}
+
+/// The page's latest recordings.
+priv fn Desk.phoned(mut d: Desk) -> Vec<phone.Reply> needs { std.sys.Fs } fails { store.Error } {
+    let rows: Vec<phone.Reply> = []
+    for e in d.history.sent_to(mluva.engine.FROM_PHONE, 30)? {
+        let id = e.application_identifier ?? ""
+        rows.push(phone.Reply {
+            identifier: id[mluva.engine.FROM_PHONE.len()..id.len()].clone(), phase: if e.delivered_text.is_empty() { "failed" } else { "completed" }
+            text: e.delivered_text.clone(), copied: e.delivery_outcome == "copied"
+        })
+    }
+    rows
 }
 
 /// Puts the second recognition of a kept recording in place of the first.
@@ -414,7 +451,7 @@ priv fn Desk.rows(mut d: Desk, entries: [store.Entry], twelve_hours: bool) -> Ve
 priv fn Desk.answer(mut d: Desk, ask: Ask, config: std.sync.Mutex<store.Config>, news: std.sync.Channel<News>, fields: desktop.Fields, sketches: std.sync.Channel<mluva.ink.Sketch>)
 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, words.LocalTime } fails { store.Error } {
     match ask {
-        .Finished(t) => if t.retry.is_empty() { d.finish(t, news, fields, sketches)? } else { d.finish_retry(t, news)? }
+        .Finished(t) => if t.application.starts_with(mluva.engine.FROM_PHONE) { d.answer_phone(t, news, fields, sketches)? } else if t.retry.is_empty() { d.finish(t, news, fields, sketches)? } else { d.finish_retry(t, news)? }
         .Dropped => { let _ = news.send(.Dropped) }
         .Outcome { id, outcome } => {
             let e = d.history.find(id)?
@@ -525,8 +562,10 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
             paths: paths.clone()
             drawn: ""
             keyframes: 0
+            sent: Sent {}
         }
         defer desk.close()
+        if (try desk.phoned()) is .Ok(rows) { let _ = news.send(.PhoneRows(rows)) }
         let _ = try desk.prune(config.with { mut c => c.clone() })
         while (try asks.recv()) is .Ok(ask) {
             if (try desk.answer(ask, config, news, fields, sketches)) is .Err(e) { let _ = news.send(.Said(e.text())) }

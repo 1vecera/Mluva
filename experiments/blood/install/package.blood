@@ -1,0 +1,10 @@
+/// Puts a finished build of Mluva in Blood into a home folder, replaces it, and takes it out again.
+/// It writes only names of its own; the other Mluva stays as it is.
+Package {
+    name: "install"
+    version: "0.1.0"
+    src: "."
+    entry: "install.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    test_caps: [.Random, .Scheduler]
+}

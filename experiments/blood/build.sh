@@ -6,3 +6,4 @@ mkdir -p build
 tools/blood build mluva.main -o build/mluva-blood
 fonts=../../rust/mluva-gtk/resources/fonts
 cp $fonts/JetBrainsMono-*.ttf $fonts/OFL.txt build/
+rm -rf build/phone; cp -r phone/web build/phone

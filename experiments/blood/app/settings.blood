@@ -70,11 +70,16 @@ pub enum Msg {
     Agent(mluva.agent.Msg)
     Models(mluva.models.Act)
     Ink(mluva.ink.Settings)
+    Phone(mluva.phone.Msg)
 }
 
 pub struct State {
     pub section: Section = .Speech
     /// What the page shows; the desk has saved it unless `unsaved` is set.
+    pub phone: mluva.phone.Settings = mluva.phone.Settings {}
+    /// What the phone page's server says, and when its changed settings are due.
+    pub phone_told: str = ""
+    pub phone_changed: u64 = 0
     pub ink: mluva.ink.Settings = mluva.ink.Settings {}
     pub models: mluva.models.State = mluva.models.State {}
     /// The microphones that are plugged in, once somebody looked.
@@ -190,6 +195,10 @@ pub fn update(mut s: State, move m: Msg, now_ns: u64, mut asks: Vec<mluva.window
         }
         .Why => s.why = !s.why
         .Agent(m) => asks.push(.Tell(move m))
+        .Phone(m) => {
+            s.phone.change(m)
+            s.phone_changed = if m is .Enable(_) { 1 } else { now_ns }
+        }
         .Ink(next) => {
             s.ink = next.clone()
             asks.push(.Ink(next.clone()))
@@ -219,6 +228,10 @@ priv fn State.save(mut s: State, mut asks: Vec<mluva.window.Ask>) {
 /// Saves typed settings once the typing has paused.
 pub fn State.tick(mut s: State, now_ns: u64, mut asks: Vec<mluva.window.Ask>) {
     if s.unsaved > 0 && now_ns > s.unsaved + TYPING_NS { s.save(mut asks) }
+    if s.phone_changed > 0 && now_ns > s.phone_changed + TYPING_NS {
+        s.phone_changed = 0
+        asks.push(.Phone(s.phone.clone()))
+    }
 }
 
 priv fn provider_row(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, p: speech.Provider) {
@@ -566,6 +579,7 @@ pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, agent: mluva.agen
                 .Recording => {
                     recording(mut v, l, s)
                     drawing(mut v, l, s.ink)
+                    v.scope("phone", .Phone) { mut v => mluva.phone.draw(mut v, l, s.phone, s.phone_told) }
                     mluva.look.divider(mut v, l, "agent-line")
                     v.scope("agent", .Agent) { mut v => mluva.agent.settings(mut v, l, agent, s.config.global_recording_key) }
                 }

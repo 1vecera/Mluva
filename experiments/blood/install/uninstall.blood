@@ -1,0 +1,44 @@
+/// Taking out what an installation put there, and nothing else.
+namespace install
+
+/// Removes the app. The history, the settings and the recordings stay unless `delete_data` is set.
+pub fn uninstall(p: Places, delete_data: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if !available() { fail trouble("Installing is not available on this system yet.") }
+    let last = p.last()?
+    if last.version.is_empty() { fail trouble("Mluva Blood is not installed.") }
+    if p.running() is .Some(folder) { fail trouble("Mluva Blood is running from $folder. Quit it before uninstalling.") }
+    let j = Journal { places: p.clone() }
+    let had_plugin = !last.mark(p.plugin()).is_empty()
+    let said = j.clear(last, delete_data) catch { e => {
+        let left = j.undo()
+        if had_plugin { let _ = p.run("omarchy-shell", ["shell", "rescanPlugins"]) }
+        if left.is_empty() { fail trouble("${e.text} Nothing was changed.") }
+        fail trouble("${e.text} This could not be brought back: ${std.text.join(left, "; ")}")
+    } }
+    j.keep()
+    if (try std.sys.Fs.list(p.own_data())) is .Ok(rest) && rest.is_empty() { let _ = try remove(p.own_data()) }
+    if had_plugin { let _ = p.run("omarchy-shell", ["shell", "rescanPlugins"]) }
+    p.refresh(!last.mark(p.unit()).is_empty())
+    said
+}
+
+fn Journal.clear(mut j: Journal, last: Receipt, delete_data: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let p = j.places
+    let said: Vec<str> = []
+    for f in last.files {
+        let now = mark(f.path)?
+        if now != f.mark {
+            if !now.is_empty() { said.push("Kept ${f.path}, because it has been changed.") }
+            continue
+        }
+        if f.path == p.plugin() { let _ = p.run("omarchy", ["plugin", "disable", PLUGIN]) }
+        j.remove(f.path)?
+    }
+    j.remove(p.app())?
+    if delete_data {
+        j.remove(p.own_config())?
+        j.remove(p.own_data())?
+        said.push("Mluva Blood, its settings and its history were removed.")
+    } else { said.push("Mluva Blood was removed. Its settings and history stay in ${p.own_config()} and ${p.own_data()}.") }
+    said
+}
