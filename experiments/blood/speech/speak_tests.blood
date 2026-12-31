@@ -1,0 +1,17 @@
+namespace speech
+
+test "a status sentence needs a plain voice name and no control characters" {
+    assert(speakable("Release checklist has finished a turn.", "abc-DEF_1"))
+    assert(!speakable("", "abc") && !speakable("two\nlines", "abc") && !speakable("fine", "a/b") && !speakable("fine", ""))
+}
+
+test "sound arrives in pieces and the last one says so" {
+    let part = spoken(std.bytes.of_str("{\"audio\":\"AAEC/w==\",\"is_final\":false}"))?
+    assert(part.sound == [0u8, 1, 2, 255].to_vec() && !part.last)
+    assert(spoken(std.bytes.of_str("{\"is_final\":true}"))?.last)
+}
+
+test "a refusal is explained without the service's own words" {
+    let told: Result<Spoken, Error> = try { spoken(std.bytes.of_str("{\"error\":\"quota_exceeded\",\"message\":\"internal\"}"))? }
+    assert(told is .Err(Error { message: "ElevenLabs speech quota is exhausted. Text status is still available." }))
+}

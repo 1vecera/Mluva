@@ -13,5 +13,5 @@ if [ -z "${ELEVENLABS_API_KEY:-}" ]; then
   export ELEVENLABS_API_KEY=stand-in-key MLUVA_BLOOD_ENDPOINT="$(url)"
 fi
 trap 'kill ${server:-} 2>/dev/null || :; rm -f "$log"' EXIT
-sh "$here/tests/private.sh" "$out" sh "$here/tests/scene.sh"
+sh "$here/tests/private.sh" "$out" sh "$here/tests/${SCENE:-scene.sh}"
 echo "field: $(cat "$out/field.txt" 2>/dev/null)"

@@ -1,0 +1,102 @@
+/// Antigravity CLI sessions. Each holds a lock on a file while it lives, lists itself in a database
+/// and takes messages from a folder.
+namespace agents
+
+/// The live sessions, oldest first.
+priv fn antigravity_sessions(folder: str) -> Vec<Target> needs { std.os.Libc, std.sys.Fs } {
+    let presence = "$folder/presence"
+    let names = names_in(presence, 4_096, { name => name.ends_with(".lock") && name.len() == 41 })
+    if names.is_empty() { return [] }
+    let holders = lock_holders()
+    let live: Vec<Target> = []
+    for name in names {
+        let id = name[0..36].clone()
+        let lock = "$presence/$name"
+        if live.len() == 64 || (try std.Uuid.parse(id)).is_err() || !own_entry(lock, .File, 0) { continue }
+        let .Some(pid) = lock_holder(holders, lock) else { continue }
+        let since = (try std.sys.Fs.lstat(lock)).ok()
+        live.push(Target {
+            kind: .Antigravity, name: "agy", status: .Idle, session_id: id, pid, started: process_start(pid), presence: lock,
+            active_ms: if since is .Some(stat) { (stat.modified.ns / 1_000_000).to_u64() } else { 0 },
+        })
+    }
+    // Name order breaks ties, as names come sorted.
+    live.sort_by({ (a: Target, b: Target) -> std.Ordering => a.active_ms.cmp(b.active_ms) })
+    if !live.is_empty() { describe(mut live, "$folder/conversation_summaries.db") }
+    live
+}
+
+/// Adds each session's title, folder and state from Antigravity's database.
+priv fn describe(mut live: Vec<Target>, path: str) needs { std.sys.Fs } {
+    if !there(path) { return }
+    let .Ok(db) = (try bsqlite.Database.open(path)) else { return }
+    for target in mut live {
+        let id: bsqlite.OwnedVal = .Text(std.bytes.of_str(target.session_id))
+        let sql = "SELECT title, status, workspace_uris FROM conversation_summaries WHERE conversation_id = ?1"
+        let .Ok(rows) = (try db.query_params(sql, [id])) else { continue }
+        if rows.is_empty() { continue }
+        target.title = cell_text(rows, 0, 0).trim()
+        let status = cell_text(rows, 0, 1)
+        target.status = if status.contains("RUNNING") { .Working } else if status.contains("BLOCKED") { .Blocked } else { .Idle }
+        target.project = first_folder(cell_text(rows, 0, 2))
+    }
+    bsqlite.Database.close(move db)
+}
+
+/// The first folder in a list such as `["file:///home/me/my%20project"]`.
+priv fn first_folder(list: str) -> str {
+    let .Ok(v) = (try std.json.Value.parse(list)) else { return "" }
+    let .Some(first) = v.at_view(0) else { return "" }
+    let uri = first.as_str() ?? ""
+    if !uri.starts_with("file://") { return uri }
+    let .Ok(bytes) = (try std.enc.percent_decode_bytes(std.bytes.of_str(uri[7..]))) else { return uri[7..].clone() }
+    bytes.into_str_lossy()
+}
+
+/// Adds the live sessions to the list, joining those Herdr already shows.
+priv fn merge_antigravity(mut targets: Vec<Target>, sessions: [Target]) needs { std.sys.Fs } {
+    for session in sessions {
+        let at = targets.find_index({ t => t.kind is .Antigravity && same_antigravity(t, session) })
+        let .Some(i) = at else { targets.push(session.clone()); continue }
+        let target = targets[i].clone()
+        target.session_id = session.session_id.clone()
+        target.pid = session.pid
+        target.started = session.started.clone()
+        target.presence = session.presence.clone()
+        if target.title.is_empty() { target.title = session.title.clone() }
+        if target.project.is_empty() { target.project = session.project.clone() }
+        if target.status is .Unknown { target.status = session.status }
+        targets[i] = target
+    }
+}
+
+priv fn same_antigravity(target: Target, session: Target) -> bool needs { std.sys.Fs } {
+    if !target.session_id.is_empty() { return target.session_id == session.session_id }
+    runs_in(target, session.pid)
+}
+
+/// Puts `text` into the session's message folder, after checking that the same process still holds
+/// its lock.
+priv fn send_antigravity(folder: str, target: Target, text: str) -> (Outcome, Option<Watch>)
+needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let lock = target.presence.clone()
+    let same = own_entry(lock, .File, 0) && process_start(target.pid) == target.started && lock_holder(lock_holders(), lock) == Option.Some(target.pid)
+    let brain = "$folder/brain/${target.session_id}"
+    if !same || !own_entry(brain, .Folder, 0) { return (.Rejected, .None) }
+    let messages = "$brain/.system_generated/messages"
+    let .Ok(uuid) = (try std.Uuid.v7()) else { return (.Rejected, .None) }
+    let id = uuid.text()
+    let o = std.json.object()
+    let named = [
+        ("id", id.clone()), ("recipient", target.session_id.clone()), ("sender", "mluva"), ("priority", "MESSAGE_PRIORITY_HIGH"),
+        ("timestamp", std.time.format_rfc3339(std.sys.Clock.wall())), ("content", text.clone()),
+    ]
+    for pair in named { o.push(pair.0, .Str { value: pair.1.clone() }) }
+    o.push("renderDetails", texts([("messageTitle", "Message from Mluva (Voice Dictation)")]))
+    if (try std.sys.Fs.make_dir_all("$messages/undelivered")).is_err() { return (.Rejected, .None) }
+    if (try std.sys.Fs.write_atomic("$messages/$id.json", std.bytes.of_str(o.finish().encode()))).is_err() { return (.Rejected, .None) }
+    // This empty file tells the session about the message; the session removes it when it takes it.
+    let notice = "$messages/undelivered/$id"
+    if (try std.sys.Fs.write(notice, [])).is_err() { return (.Unconfirmed, .None) }
+    (.Accepted, .Some(Watch { notice }))
+}

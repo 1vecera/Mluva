@@ -1,0 +1,314 @@
+/// One running agent session: what it is, where it runs, and how far a dictation can be taken for it.
+namespace agents
+
+/// The product a session belongs to.
+@derive(Copy, Eq) pub enum Kind { ClaudeCode, ClaudeDesktop, CodexCli, CodexDesktop, Antigravity, OpenCode, Unknown }
+
+/// The product's name for people.
+pub fn Kind.label(k: Kind) -> str {
+    match k {
+        .ClaudeCode => "Claude Code", .ClaudeDesktop => "Claude Desktop", .CodexCli => "Codex CLI", .CodexDesktop => "Codex Desktop",
+        .Antigravity => "Antigravity CLI", .OpenCode => "OpenCode", .Unknown => "Agent",
+    }
+}
+
+/// The product's name in saved choices and in Herdr.
+pub fn Kind.id(k: Kind) -> str {
+    match k {
+        .ClaudeCode => "claude", .ClaudeDesktop => "claude_desktop", .CodexCli => "codex", .CodexDesktop => "codex_desktop",
+        .Antigravity => "agy", .OpenCode => "opencode", .Unknown => "unknown",
+    }
+}
+
+/// The product Herdr names, or `.Unknown`.
+pub fn Kind.from_herdr(name: str) -> Kind {
+    match name {
+        "claude" | "claude_code" | "claude-code" => .ClaudeCode,
+        "codex" => .CodexCli,
+        "agy" | "antigravity" | "antigravity-cli" | "antigravity_cli" => .Antigravity,
+        "opencode" | "open-code" | "opencode2" => .OpenCode,
+        _ => .Unknown,
+    }
+}
+
+fn Kind.from_id(name: str) -> Kind {
+    if name == "claude_desktop" { return .ClaudeDesktop }
+    if name == "codex_desktop" { return .CodexDesktop }
+    Kind.from_herdr(name)
+}
+
+/// True for a session that runs Claude Code, in a terminal or inside the desktop app.
+fn Kind.runs_claude_code(k: Kind) -> bool { k is .ClaudeCode | .ClaudeDesktop }
+
+/// What a session is doing, as its own agent or Herdr reports it. `Blocked` waits for the person.
+@derive(Copy, Eq) pub enum Status { Idle, Working, Blocked, Done, Unknown }
+
+pub fn Status.id(s: Status) -> str {
+    match s { .Idle => "idle", .Working => "working", .Blocked => "blocked", .Done => "done", .Unknown => "unknown" }
+}
+
+fn Status.from_id(name: str) -> Status {
+    match name { "idle" => .Idle, "working" => .Working, "blocked" => .Blocked, "done" => .Done, _ => .Unknown }
+}
+
+/// How far a finished dictation can be taken, weakest first: kept as a draft, placed in the agent's
+/// composer, accepted by the agent's own message queue, or written and submitted.
+@derive(Copy, Eq, Ord) pub enum Delivery { DraftOnly, Prefill, Queue, Send }
+
+pub fn Delivery.id(d: Delivery) -> str {
+    match d { .DraftOnly => "draft_only", .Prefill => "prefill", .Queue => "queue", .Send => "send" }
+}
+
+/// The word the wheel and the panel print.
+pub fn Delivery.verb(d: Delivery) -> str {
+    match d { .DraftOnly => "Draft only", .Prefill => "Prefill", .Queue => "Queue", .Send => "Send" }
+}
+
+/// History's word once a message was accepted at this level.
+pub fn Delivery.outcome(d: Delivery) -> str {
+    match d { .DraftOnly => "draft-kept", .Prefill => "prefilled", .Queue => "queued", .Send => "sent" }
+}
+
+/// What carries a dictation to a session: Herdr, Claude Code's inbox for messages between sessions,
+/// a new Claude desktop chat opened by link, or Antigravity's message queue.
+@derive(Copy, Eq) pub enum Route { DraftOnly, Herdr, ClaudeInbox, ClaudeNewChat, AntigravityQueue }
+
+pub fn Route.id(r: Route) -> str {
+    match r {
+        .DraftOnly => "none", .Herdr => "herdr", .ClaudeInbox => "claude_inbox", .ClaudeNewChat => "claude_new_chat",
+        .AntigravityQueue => "antigravity_queue",
+    }
+}
+
+priv fn Route.delivery(r: Route) -> Delivery {
+    match r { .DraftOnly => .DraftOnly, .Herdr => .Send, .ClaudeInbox | .AntigravityQueue => .Queue, .ClaudeNewChat => .Prefill }
+}
+
+/// Herdr writes into a working agent's composer but never answers a waiting prompt. The two queues
+/// also wait behind a prompt, which the message never answers.
+priv fn Route.accepts(r: Route, status: Status) -> bool {
+    match r {
+        .DraftOnly => false,
+        .Herdr => status is .Idle | .Done | .Working,
+        .ClaudeInbox | .AntigravityQueue => status != .Unknown,
+        .ClaudeNewChat => true,
+    }
+}
+
+/// The longest text a route carries whole. Claude Desktop cuts a link's text at this length.
+pub fn Route.max_characters(r: Route) -> Option<u64> { if r is .ClaudeNewChat { .Some(14_336) } else { .None } }
+
+/// A pane on a Herdr server. `guard` is Herdr's identity for the exact agent process in the pane; it
+/// is empty when Herdr will not vouch for the session, which then cannot be sent to through Herdr.
+@derive(Eq) pub struct Pane { socket: str = "", epoch: str = "", id: str = "", guard: str = "" }
+
+/// The other machine and the terminal's name there: `rohan` and `t7` for `rohan/t7`. Only the new
+/// Herdr names machines this way.
+priv fn Pane.address(p: Pane) -> (str, str) {
+    if p.epoch.starts_with("core:") {
+        if (try p.id.rsplit_once("/")) is .Ok(parts) { if !parts.before.is_empty() { return (parts.before.clone(), parts.after.clone()) } }
+    }
+    ("", p.id.clone())
+}
+
+priv fn Pane.same_place(a: Pane, b: Pane) -> bool { a.socket == b.socket && a.epoch == b.epoch && a.id == b.id }
+
+/// A Claude Code session's registry entry and the inbox socket it names.
+@derive(Eq) pub struct Inbox { entry: str = "", socket: str = "" }
+
+/// Where a session outside Herdr runs.
+@derive(Eq) pub enum Host { Terminal, Tmux(str), Background, App }
+
+/// A running agent session, wherever it runs.
+@derive(Eq) pub struct Target {
+    kind: Kind = .Unknown,
+    /// Herdr's label, else the agent's own handle.
+    name: str = "",
+    /// The agent's own title for the session; empty until it has one.
+    title: str = "",
+    /// The folder it works in.
+    project: str = "",
+    status: Status = .Unknown,
+    /// The agent's own session ID.
+    session_id: str = "",
+    /// The agent process, 0 when unknown, and its start time, which tells a reused number apart.
+    pid: u64 = 0,
+    started: str = "",
+    herdr: Option<Pane> = .None,
+    inbox: Option<Inbox> = .None,
+    /// The file whose lock an Antigravity session holds while it lives.
+    presence: str = "",
+    host: Host = .Terminal,
+    /// A new chat in the Claude desktop app rather than a running session.
+    new_chat: bool = false,
+    /// A remembered choice that is no longer found.
+    missing: bool = false,
+    /// When the session last changed what it is doing, in milliseconds since 1970; 0 when unknown.
+    active_ms: u64 = 0,
+    /// What Herdr shows as the agent's current message; empty when it has none.
+    note: str = "",
+}
+
+/// The strongest way to reach the session, whatever it is doing now.
+pub fn Target.route(t: Target) -> Route {
+    if t.guarded() { return .Herdr }
+    if t.inbox.is_some() && t.kind.runs_claude_code() { return .ClaudeInbox }
+    if !t.presence.is_empty() && t.kind is .Antigravity { return .AntigravityQueue }
+    if t.new_chat && t.kind is .ClaudeDesktop { return .ClaudeNewChat }
+    .DraftOnly
+}
+
+pub fn Target.delivery(t: Target) -> Delivery { t.route().delivery() }
+
+/// The session is there and a dictation may be delivered now.
+pub fn Target.can_receive(t: Target) -> bool { !t.missing && t.kind != .Unknown && t.route().accepts(t.status) }
+
+/// The session is there but nothing reaches it, so a dictation stays an editable draft.
+pub fn Target.draft_only(t: Target) -> bool { !t.missing && t.route() is .DraftOnly }
+
+/// Why a session takes drafts only, or what happens to a message that is not simply sent.
+pub fn Target.hint(t: Target) -> Option<str> {
+    let blocked = t.status is .Blocked
+    match t.route() {
+        .Herdr => .None,
+        .ClaudeInbox if blocked => .Some("Waits behind its prompt, as a message from another Claude session"),
+        .ClaudeInbox => .Some("Arrives as a message from another Claude session"),
+        .ClaudeNewChat => .Some("Opens Claude with it in a new chat; you send it there"),
+        .AntigravityQueue if blocked => .Some("Waits behind its prompt, as a message in Antigravity's queue"),
+        .AntigravityQueue => .Some("Arrives as a message in Antigravity's queue"),
+        .DraftOnly if t.herdr.is_some() => .Some("Draft only: Herdr can't send to it now"),
+        .DraftOnly if t.kind.runs_claude_code() => .Some("Draft only: this session has no inbox"),
+        .DraftOnly if t.kind is .Antigravity | .OpenCode => .Some("Draft only: this session has no queue"),
+        .DraftOnly => .Some("Draft only: nothing can reach it"),
+    }
+}
+
+fn Target.guarded(t: Target) -> bool { if t.herdr is .Some(pane) { !pane.guard.is_empty() } else { false } }
+
+/// True when both are the same running session, whichever way reaches it now. Its product, session
+/// ID and process decide, so a restarted session or a new one in the same pane never takes over a
+/// choice. Without session IDs Herdr decides: by its guard, else by the pane.
+pub fn Target.same_instance(a: Target, b: Target) -> bool {
+    if a.new_chat || b.new_chat { return a.new_chat == b.new_chat && a.kind == b.kind }
+    if !a.session_id.is_empty() && !b.session_id.is_empty() {
+        let same_start = a.started.is_empty() || b.started.is_empty() || a.started == b.started
+        return a.kind == b.kind && a.session_id == b.session_id && a.pid == b.pid && same_start
+    }
+    let .Some(left) = a.herdr else { return false }
+    let .Some(right) = b.herdr else { return false }
+    if !left.same_place(right) || left.guard != right.guard { return false }
+    a.guarded() || (a.session_id.is_empty() && b.session_id.is_empty())
+}
+
+/// The name a person recognizes: the session's title, else its handle.
+pub fn Target.display_name(t: Target) -> str { if t.title.trim().is_empty() { t.name.clone() } else { t.title.clone() } }
+
+/// What tells this session apart from another with the same name.
+pub fn Target.locator(t: Target) -> str {
+    if t.herdr is .Some(pane) { return pane.id.clone() }
+    if t.host is .Tmux(pane) { return pane.clone() }
+    if t.name != t.display_name() { return t.name.clone() }
+    if t.pid != 0 { "pid ${t.pid}" } else { t.session_id.clone() }
+}
+
+/// The other machine the session runs on; empty on this computer.
+pub fn Target.machine(t: Target) -> str { if t.herdr is .Some(pane) { pane.address().0 } else { "" } }
+
+/// Where the session runs, in a few words.
+pub fn Target.place(t: Target) -> str {
+    if t.herdr is .Some(pane) { return "Herdr ${pane.id}" }
+    if t.new_chat { return "app" }
+    match t.host { .Terminal => "terminal", .Tmux(pane) => "tmux $pane", .Background => "background", .App => "app" }
+}
+
+/// Where to look after a delivery that could not be confirmed.
+fn Target.place_to_check(t: Target) -> str {
+    match t.route() { .Herdr => "Herdr", .ClaudeNewChat => "Claude", _ => "the session" }
+}
+
+/// The folder's own name.
+pub fn Target.project_name(t: Target) -> str { (try std.path.file_name(t.project)).ok() ?? "Local" }
+
+/// A second line for tooltips: product, place, handle and folder.
+pub fn Target.whereabouts(t: Target) -> str {
+    let kind = t.kind.label()
+    if t.herdr is .Some(pane) { return "$kind · ${pane.id} · Herdr ${t.name} · ${t.project_name()}" }
+    "$kind · ${t.locator()} · ${t.place()} · ${t.project_name()}"
+}
+
+/// Whether a query names this session by handle, pane or session ID. Titles change and repeat.
+pub fn Target.answers_to(t: Target, query: str) -> bool {
+    if t.name == query || (!t.session_id.is_empty() && t.session_id == query) { return true }
+    if t.herdr is .Some(pane) { pane.id == query } else { false }
+}
+
+/// One sentence about what the session is doing; it claims nothing about a particular turn.
+pub fn Target.status_sentence(t: Target) -> str {
+    let name = ""
+    let count: u64 = 0
+    for c in t.display_name().chars() {
+        let kept = std.text.is_alphanumeric(c) || c == ' ' || c == '-' || c == '_'
+        if kept && count < 48 { name.push_char(c); count += 1 }
+    }
+    name = name.trim()
+    if name.is_empty() { name = "Your agent" }
+    match t.status {
+        .Idle => "$name is ready for your next message.",
+        .Working => "$name is working; its latest result is not confirmed yet.",
+        .Blocked if t.herdr.is_some() => "$name needs your attention in Herdr before it can continue.",
+        .Blocked => "$name needs your attention before it can continue.",
+        .Done => "$name has finished a turn; open its session to review the result.",
+        .Unknown => "$name is unavailable or its current activity is not clear yet.",
+    }
+}
+
+/// The choice as saved between runs, in the installed app's shape. How a session is reached is found
+/// afresh and never saved.
+pub fn Target.saved(t: Target) -> str {
+    let empty = Pane {}
+    let pane: view Pane = if t.herdr is .Some(p) { p } else { empty }
+    let o = std.json.object()
+    let texts = [
+        ("socket", pane.socket.clone()), ("server_epoch", pane.epoch.clone()), ("pane_id", pane.id.clone()), ("guard", pane.guard.clone()),
+        ("name", t.name.clone()), ("title", t.title.clone()), ("kind", t.kind.id()), ("project", t.project.clone()),
+        ("status", t.status.id()), ("session_id", t.session_id.clone()),
+    ]
+    for pair in texts { o.push(pair.0, .Str { value: pair.1.clone() }) }
+    o.push("pid", std.json.Value.from_u64(t.pid))
+    if !t.started.is_empty() { o.push("started", .Str { value: t.started.clone() }) }
+    if t.new_chat { o.push("app", .Str { value: "claude_new_chat" }) }
+    o.finish().encode()
+}
+
+/// Reads a saved choice, also one written before sessions were known; `.None` when it is unreadable.
+pub fn Target.from_saved(text: str) -> Option<Target> {
+    let .Ok(v) = (try std.json.Value.parse(text)) else { return .None }
+    if !v.is_object() { return .None }
+    let pane = Pane { socket: field(v, "socket"), epoch: field(v, "server_epoch"), id: field(v, "pane_id"), guard: field(v, "guard") }
+    let in_herdr = !pane.socket.is_empty() || !pane.id.is_empty()
+    .Some(Target {
+        kind: Kind.from_id(field(v, "kind")), name: field(v, "name"), title: field(v, "title"), project: field(v, "project"),
+        status: Status.from_id(field(v, "status")), session_id: field(v, "session_id"), pid: number(v, "pid"), started: field(v, "started"),
+        herdr: if in_herdr { .Some(pane) } else { .None }, new_chat: field(v, "app") == "claude_new_chat",
+    })
+}
+
+/// The text at a path such as `status.app` in a JSON object; empty when it is not there.
+priv fn field(v: std.json.Value, path: str) -> str {
+    let at: view std.json.Value = v
+    for key in path.split(".") {
+        let .Some(next) = at.get_view(key) else { return "" }
+        at = next
+    }
+    at.as_str() ?? ""
+}
+
+/// The whole number at a path; 0 when it is not there.
+priv fn number(v: std.json.Value, path: str) -> u64 {
+    let at: view std.json.Value = v
+    for key in path.split(".") {
+        let .Some(next) = at.get_view(key) else { return 0 }
+        at = next
+    }
+    at.as_u64() ?? 0
+}

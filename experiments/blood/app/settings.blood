@@ -66,6 +66,7 @@ pub enum Msg {
     /// The welcome steps.
     Step(u64)
     Finish
+    Agent(mluva.agent.Msg)
 }
 
 pub struct State {
@@ -177,6 +178,7 @@ pub fn update(mut s: State, move m: Msg, now_ns: u64, mut asks: Vec<mluva.window
             s.key = ""
         }
         .Why => s.why = !s.why
+        .Agent(m) => asks.push(.Tell(move m))
         .Step(n) => s.step = n
         .Finish => {
             apply(mut s.config, .Welcomed)
@@ -475,7 +477,7 @@ priv fn advanced(mut v: ui.View<Msg>, l: mluva.look.Look) {
     }
 }
 
-pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, agent: mluva.agent.State) {
     v.row("settings", ui.Box { h: .Fill }) { mut v =>
         v.col("sections", ui.Box { w: .Fixed(210.0), gap: 2.0, pad: ui.Insets.all(12.0) }) { mut v =>
             for i in 0..SECTIONS.len() {
@@ -492,7 +494,11 @@ pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
             mluva.look.heading(mut v, l, "title", s.section.name(), .Title)
             match s.section {
                 .Speech => speech_page(mut v, l, s)
-                .Recording => recording(mut v, l, s)
+                .Recording => {
+                    recording(mut v, l, s)
+                    mluva.look.divider(mut v, l, "agent-line")
+                    v.scope("agent", .Agent) { mut v => mluva.agent.settings(mut v, l, agent, s.config.global_recording_key) }
+                }
                 .Recorder => recorder(mut v, l, s)
                 .Workspace => workspace(mut v, l, s)
                 .Words => own_words(mut v, l, s)

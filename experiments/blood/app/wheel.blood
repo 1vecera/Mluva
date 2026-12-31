@@ -1,0 +1,360 @@
+/// The session wheel: every running agent session around a ring, chosen with one letter.
+namespace mluva.wheel
+
+/// The letters clockwise from one o'clock: the home row, then the rows above and below it.
+pub const KEYS: str = "asdfghjklqwertyuiopzxcvbnm"
+/// Widths in characters that names are tried at until the wheel fits the screen.
+priv const MEASURES: [u64; 5] = [58, 72, 44, 34, 26]
+priv const LINE: f32 = 18.0
+priv const GAP: f32 = 17.0
+/// The longest caption, whose room every name keeps so that a change of state moves nothing.
+priv const CAPTION: u64 = 10
+priv const MACHINE: u64 = 12
+priv const SETTLE: f32 = 8.0
+
+pub enum Msg { Choose(u64), Page(bool), Record, Transcript, Close }
+
+pub struct State {
+    pub open: bool = false
+    /// Counts openings, because every opening is a new window.
+    pub opens: u64 = 0
+    pub entries: Vec<agents.Target> = []
+    pub selected: Option<agents.Target> = .None
+    pub page: u64 = 0
+    /// The keys as the person set them, and what Herdr calls this computer.
+    pub agent_key: str = "F12"
+    pub transcript_key: str = "F9"
+    pub local: str = ""
+    pub motion: mluva.dial.Motion
+    last_ns: u64 = 0
+}
+
+priv fn per_page() -> u64 { KEYS.len() }
+priv fn State.pages(s: State) -> u64 { std.num.max((s.entries.len() + per_page() - 1) / per_page(), 1) }
+priv fn State.count(s: State) -> u64 { std.num.min(s.entries.len() - std.num.min(s.page * per_page(), s.entries.len()), per_page()) }
+
+/// Where the chosen session is among all of them.
+priv fn State.position(s: State) -> Option<u64> {
+    let .Some(wanted) = s.selected else { return .None }
+    for i in 0..s.entries.len() { if s.entries[i].same_instance(wanted) { return .Some(i) } }
+    .None
+}
+
+/// Its place on the page that is shown.
+priv fn State.here(s: State) -> Option<u64> {
+    let at = s.position()?
+    if at / per_page() == s.page { .Some(at % per_page()) } else { .None }
+}
+
+/// Points the hand at the choice; only a choice changing on the same wheel swings.
+priv fn State.aim(mut s: State, swing: bool) {
+    let count = s.count()
+    let here = s.here()
+    let same = s.motion.chosen.len() == count
+    s.motion.fit(count, here)
+    s.motion.warn_target = if s.selected is .Some(t) { if warns(t) { 1.0 } else { 0.0 } } else { 0.0 }
+    s.motion.aim(if here is .Some(i) { .Some(mluva.dial.clock_angle(i, count)) } else { .None }, swing && same)
+}
+
+/// With no choice yet, the first session that can take a message is chosen.
+priv fn State.choose_first(mut s: State) {
+    if s.selected is .Some(_) { return }
+    for t in s.entries { if t.can_receive() { s.selected = .Some(t.clone()); return } }
+}
+
+/// Opens the wheel on the page of the remembered choice, or of the first session that can take a message.
+pub fn State.show(mut s: State, now_ns: u64) {
+    s.choose_first()
+    s.page = (s.position() ?? 0) / per_page()
+    s.open = true
+    s.opens += 1
+    s.last_ns = now_ns
+    s.aim(false)
+    s.motion.open()
+}
+
+/// Takes in what is running now. A choice that is gone stays chosen and is shown as gone.
+pub fn State.hear(mut s: State, move entries: Vec<agents.Target>) {
+    s.entries = move entries
+    let at = s.position()
+    if at is .Some(i) { s.selected = .Some(s.entries[i].clone()) } else if s.selected is .Some(old) {
+        let gone = old.clone()
+        gone.missing = true
+        s.selected = .Some(gone)
+    } else if s.open { s.choose_first() }
+    s.page = std.num.min(s.page, s.pages() - 1)
+    if s.open { s.aim(true) }
+}
+
+/// Moves everything on by the time that has passed.
+pub fn State.tick(mut s: State, now_ns: u64) {
+    if !s.open { return }
+    s.motion.advance(std.num.min((now_ns - std.num.min(s.last_ns, now_ns)).to_f32() / 1_000_000_000.0, 0.05))
+    s.last_ns = now_ns
+}
+
+pub fn update(mut s: State, move msg: Msg) {
+    match move msg {
+        .Choose(slot) => {
+            if slot >= s.count() { return }
+            s.selected = .Some(s.entries[s.page * per_page() + slot].clone())
+            s.aim(true)
+        }
+        .Page(forward) => {
+            let next = if forward { std.num.min(s.page + 1, s.pages() - 1) } else { s.page - std.num.min(s.page, 1) }
+            if next == s.page { return }
+            s.page = next
+            s.aim(false)
+            s.motion.page(forward)
+        }
+        .Close => s.open = false
+        .Record | .Transcript => ()
+    }
+}
+
+priv fn warns(t: agents.Target) -> bool { !t.can_receive() && !t.draft_only() }
+
+priv fn mark(t: agents.Target) -> mluva.dial.Mark {
+    if t.draft_only() { return .Draft }
+    if t.status is .Blocked { return .Blocked }
+    if !t.can_receive() { return .Gone }
+    if t.status is .Working { .Working } else { .Ready }
+}
+
+/// The word after a name: a state or a delivery worth knowing, never a plain send to an idle session.
+pub fn caption(t: agents.Target) -> str {
+    if t.draft_only() { return "draft only" }
+    if t.status is .Blocked { return if t.can_receive() { "waiting" } else { "blocked" } }
+    if !t.can_receive() { return "gone" }
+    if !(t.delivery() is .Send) { return t.delivery().verb().lower() }
+    if t.status is .Working { "working" } else { "" }
+}
+
+/// A name as it is drawn: its lines, what tells it apart from another of the same name, and its size.
+priv struct Name { title: str, rows: Vec<mluva.wrap.Row>, tag: str, caption: str, machine: str, remote: bool, w: f32, h: f32 }
+
+priv struct Cells { large: f32, small: f32 }
+
+/// What tells a session apart when another on the same machine has its name.
+priv fn tag(s: State, t: agents.Target, mixed: bool) -> str {
+    let shared = false
+    let kinds = false
+    for other in s.entries {
+        if other.display_name() == t.display_name() && other.machine() == t.machine() && !other.same_instance(t) {
+            shared = true
+            if other.kind != t.kind { kinds = true }
+        }
+    }
+    let place = t.locator()
+    if mixed && !t.machine().is_empty() { place = place.replace("${t.machine()}/", "") }
+    if shared { return if kinds { "${t.kind.label()} $place" } else { place } }
+    if t.kind is .ClaudeDesktop | .CodexDesktop { t.kind.label() } else { "" }
+}
+
+/// A machine's name, shortened in the middle.
+priv fn short(name: str) -> str {
+    let all = words.scalars(name)
+    if all.len() <= MACHINE { return name.clone() }
+    "${words.text_of(all[0..6])}…${words.text_of(all[all.len() - 5..])}"
+}
+
+priv fn name_all(s: State, measure: u64, cells: Cells) -> Vec<Name> {
+    let mixed = false
+    let here = if s.local.is_empty() { "local" } else { s.local.clone() }
+    let widest: u64 = 0
+    for t in s.entries { if !t.machine().is_empty() { mixed = true; if t.machine() == here { here = "local" } } }
+    if mixed { for t in s.entries { widest = std.num.max(widest, words.scalars(short(if t.machine().is_empty() { here } else { t.machine() })).len()) } }
+    let out: Vec<Name> = []
+    for i in 0..s.count() {
+        let t = s.entries[s.page * per_page() + i]
+        let title = t.display_name()
+        let rows = mluva.wrap.rows(title, measure)
+        let mine = tag(s, t, mixed)
+        if mine == title { mine = "" }
+        let w: f32 = 0.0
+        for r in rows { w = std.num.max(w, words.scalars(title[r.start..r.end]).len().to_f32() * cells.large) }
+        if rows.len() > 0 {
+            let last = rows[rows.len() - 1]
+            let after = if mine.is_empty() { 0.0 } else { GAP + words.scalars(mine).len().to_f32() * cells.small }
+            w = std.num.max(w, words.scalars(title[last.start..last.end]).len().to_f32() * cells.large + after + GAP + CAPTION.to_f32() * cells.small)
+        }
+        if mixed { w += GAP + widest.to_f32() * cells.small }
+        let machine = if !mixed { "" } else if t.machine().is_empty() { here.clone() } else { short(t.machine()) }
+        let h = LINE * std.num.max(rows.len(), 1).to_f32()
+        out.push(Name { title, rows, tag: mine, caption: caption(t), machine, remote: !t.machine().is_empty(), w: w + GAP + 15.0, h })
+    }
+    out
+}
+
+priv fn style(ink: ui.Color, size: f32, face: u8) -> ui.Style {
+    ui.Style { color: .Some(ink), font: ui.Font { face, explicit_face: true, size_pt: size, line_height: LINE, trim_line_height: false }, transition: .Curve(motion.SWIFT.enter), ..ui.Style.plain() }
+}
+
+/// Draws at an absolute place of the surrounding stack.
+priv fn at(mut v: ui.View<Msg>, key: str, x: f32, y: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Hug, pad: ui.Insets { left: std.num.max(x, 0.0), top: std.num.max(y, 0.0), right: 0.0, bottom: 0.0 } }) { mut v => body(mut v) }
+}
+
+priv fn name_text(mut v: ui.View<Msg>, l: mluva.look.Look, n: Name, right: bool, ink: ui.Color, amber: bool, seen: f32) {
+    v.col("lines", ui.Box { w: .Hug, align: if right { .Start } else { .End } }) { mut v =>
+        for i in 0..n.rows.len() {
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(LINE), gap: GAP, align: .Center }) { mut v =>
+                let st = v.style(style(ink, 14.0, mluva.look.REGULAR))
+                v.text("t", n.title[n.rows[i].start..n.rows[i].end], st)
+                if i + 1 < n.rows.len() { return }
+                if !n.tag.is_empty() { let st = v.style(style(l.c.ink.with_alpha(0.7 * seen), 12.0, mluva.look.REGULAR)); v.text("tag", n.tag, st) }
+                if !n.caption.is_empty() { let st = v.style(style((if amber { l.c.warning } else { l.c.ink.with_alpha(0.8) }).scale_alpha(seen), 12.0, mluva.look.REGULAR)); v.text("caption", n.caption, st) }
+            }
+        }
+    }
+}
+
+priv fn machine_text(mut v: ui.View<Msg>, l: mluva.look.Look, n: Name, seen: f32) {
+    if n.machine.is_empty() { return }
+    let ink = if n.remote { if l.c.dark { mluva.dial.lit(l.c, 0.0) } else { l.c.action } } else { l.c.ink.with_alpha(0.62) }
+    let st = v.style(style(ink.scale_alpha(seen), 12.0, if n.remote { mluva.look.BOLD } else { mluva.look.REGULAR }))
+    v.row("machine", ui.Box { w: .Hug, h: .Fixed(LINE), align: .Center }) { mut v => v.text("on", n.machine, st) }
+}
+
+priv fn key_text(mut v: ui.View<Msg>, slot: u64, ink: ui.Color) {
+    let st = v.style(style(ink, 14.0, mluva.look.BOLD))
+    v.row("key", ui.Box { w: .Fixed(15.0), h: .Fixed(LINE), align: .Center, justify: .Center }) { mut v => v.text("letter", KEYS[slot..slot + 1].upper(), st) }
+}
+
+/// What the middle and the line above the legend say: the key and what happens to the words, or why nothing can be recorded.
+priv struct Hub { key: bool, action: str, hint: str, warn: bool = false, muted: bool = false }
+
+priv fn hub(s: State) -> Hub {
+    let .Some(t) = s.selected else {
+        if s.entries.len() == 0 { return Hub { key: false, action: "no sessions", hint: "Start Claude Code or Codex" } }
+        return Hub { key: false, action: "choose a session", hint: "", muted: true }
+    }
+    if t.draft_only() {
+        let why = (t.hint() ?? "").replace("Draft only: ", "")
+        return Hub { key: true, action: "draft only", hint: if why.is_empty() { "" } else { "${why[0..1].upper()}${why[1..]}" } }
+    }
+    if warns(t) {
+        if t.status is .Blocked { return Hub { key: false, action: "blocked", hint: "Answer its prompt where it runs, or choose another session", warn: true } }
+        return Hub { key: false, action: "gone", hint: "Mluva can't find it now; choose another session", warn: true }
+    }
+    let elsewhere = (s.position() ?? 0) / per_page()
+    Hub { key: true, action: t.delivery().verb().lower(), hint: if elsewhere != s.page { "Chosen on page ${elsewhere + 1}" } else { t.hint() ?? "" } }
+}
+
+priv fn legend(mut v: ui.View<Msg>, l: mluva.look.Look, key: str, what: str, on: bool, move msg: Msg) {
+    v.row(what, ui.Box { w: .Hug, gap: 9.0, align: .Center }) { mut v =>
+        if on { v.on_click(move msg) }
+        v.describe_label("$key $what")
+        let hover = v.is_hovered(v.scope_id())
+        let dim: f32 = if on { 1.0 } else { 0.4 }
+        let strong = v.style(style((if hover && on { mluva.dial.lit(l.c, 0.0) } else { l.c.ink }).scale_alpha(dim), 13.0, mluva.look.BOLD))
+        let quiet = v.style(style(l.c.ink.with_alpha((if hover && on { 1.0 } else { 0.65 }) * dim), 13.0, mluva.look.REGULAR))
+        v.text("key", key, strong)
+        v.text("what", what, quiet)
+    }
+}
+
+/// Whether the chosen session can be recorded for.
+pub fn State.ready(s: State) -> bool { if s.selected is .Some(t) { t.can_receive() || t.draft_only() } else { false } }
+
+pub fn draw(mut v: ui.View<Msg>, s: State, l: mluva.look.Look) {
+    let (width, height) = (v.width(), v.height())
+    let cells = Cells { large: v.measure_text("M", mluva.look.font(14.0, mluva.look.REGULAR)), small: v.measure_text("M", mluva.look.font(12.0, mluva.look.REGULAR)) }
+    let names = name_all(s, MEASURES[0], cells)
+    let dial: f32 = 0.0
+    let places: Vec<mluva.dial.Place> = []
+    for m in 0..MEASURES.len() {
+        if m > 0 { names = name_all(s, MEASURES[m], cells) }
+        let sizes: Vec<(f32, f32)> = []
+        for n in names { sizes.push((n.w, n.h)) }
+        let (d, p, fits) = mluva.dial.arrange(sizes, (width - 96.0, height - 168.0))
+        dial = d
+        places = p
+        if fits { break }
+    }
+    let (_, down) = mluva.dial.reach(dial, places)
+    let (cx, cy) = (width / 2.0, std.num.max((height - 96.0) / 2.0, down))
+    let shown = s.motion.wash()
+    let ground = mluva.dial.wash(l.c)
+    for i in 0..KEYS.len() { v.key(.Char { ch: KEYS.byte(i).to_u32() }, ui.Mods {}, .Choose(i)) }
+    v.key(.Escape, ui.Mods {}, .Close)
+    v.key(.Left, ui.Mods {}, .Page(false))
+    v.key(.Right, ui.Mods {}, .Page(true))
+    let back = v.style(ui.Style.plain().with_bg(ground.with_alpha(0.72 * shown)))
+    v.stack("wheel", ui.Box { style: back, w: .Fill, h: .Fill }) { mut v =>
+        // The room around the wheel puts it away.
+        v.on_click(.Close)
+        let here = s.here()
+        let marks: Vec<(f32, mluva.dial.Mark)> = []
+        let lifts: Vec<f32> = []
+        for i in 0..names.len() {
+            let t = s.entries[s.page * per_page() + i]
+            let p = places[i]
+            let n = names[i]
+            let seen = s.motion.name_shown(p.angle)
+            let (ox, oy) = mluva.dial.point(p.angle, SETTLE * (1.0 - seen))
+            let chosen = here == .Some(i)
+            at(mut v, "name-$i", cx + p.x + ox, cy + p.y + oy) { mut v =>
+                let cell = v.style(ui.Style { bg: .Some(ground.with_alpha(0.6 * seen)), radius: 4.0, ..ui.Style.plain() })
+                v.row("room", ui.Box { w: if p.right { .Hug } else { .Fixed(p.w) }, justify: if p.right { .Start } else { .End } }) { mut v => v.row("body", ui.Box { style: cell, w: .Hug, gap: GAP }) { mut v =>
+                    v.on_click(.Choose(i))
+                    v.describe_label("${KEYS[i..i + 1].upper()} · ${n.title} · ${t.whereabouts()} · ${n.caption}")
+                    v.describe_radio(chosen)
+                    let hover = v.is_hovered(v.scope_id())
+                    lifts.push(v.spring("lift", if hover { 1.0 } else { 0.0 }, motion.DRIFT))
+                    let strength: f32 = if hover || chosen { 1.0 } else if warns(t) { 0.55 } else { 0.85 }
+                    let amber: f32 = if warns(t) { 1.0 } else { 0.0 }
+                    let letter = if hover || chosen { mluva.dial.lit(l.c, amber) } else { l.c.ink }
+                    if p.right {
+                        key_text(mut v, i, letter.with_alpha(seen))
+                        machine_text(mut v, l, n, seen)
+                        name_text(mut v, l, n, true, l.c.ink.with_alpha(strength * seen), mark(t) is .Blocked | .Gone, seen)
+                    } else {
+                        name_text(mut v, l, n, false, l.c.ink.with_alpha(strength * seen), mark(t) is .Blocked | .Gone, seen)
+                        machine_text(mut v, l, n, seen)
+                        key_text(mut v, i, letter.with_alpha(seen))
+                    }
+                } }
+            }
+            marks.push((p.angle, mark(t)))
+        }
+        let half = dial + 16.0
+        at(mut v, "dial", cx - half, cy - half) { mut v =>
+            v.stack("face", ui.Box.fixed(2.0 * half, 2.0 * half)) { mut v =>
+                v.on_click(if s.ready() { .Record } else { .Close })
+                v.canvas("ring", ui.Size { w: 2.0 * half, h: 2.0 * half }) { mut c, _t => mluva.dial.paint(mut c, s.motion, dial, marks, lifts, l.c) }
+                for i in 0..names.len() {
+                    let (x, y) = mluva.dial.point(places[i].angle, dial - 10.0)
+                    at(mut v, "tick-$i", half + x - 13.0, half + y - 13.0) { mut v => v.col("hit", ui.Box.fixed(26.0, 26.0)) { mut v => v.on_click(.Choose(i)) } }
+                }
+                let h = hub(s)
+                v.row("hub", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                    if h.key {
+                        let st = v.style(style(mluva.dial.lit(l.c, 0.0).with_alpha(shown), 16.0, mluva.look.BOLD))
+                        v.text("key", s.agent_key.upper(), st)
+                        let st = v.style(style(l.c.ink.with_alpha(0.5 * shown), 16.0, mluva.look.REGULAR))
+                        v.text("lead", "→", st)
+                    }
+                    let st = v.style(style((if h.warn { l.c.warning } else { l.c.ink }).with_alpha((if h.muted { 0.6 } else { 1.0 }) * shown), 16.0, mluva.look.MEDIUM))
+                    v.text("action", h.action, st)
+                }
+            }
+        }
+        at(mut v, "footer", 0.0, std.num.min(cy + down + 16.0, height - 88.0)) { mut v =>
+            v.col("lines", ui.Box { w: .Fixed(width), gap: 12.0, align: .Center }) { mut v =>
+                let st = v.style(style(l.c.ink.with_alpha(0.78 * shown), 13.0, mluva.look.REGULAR))
+                v.row("hint", ui.Box { w: .Hug, h: .Fixed(LINE) }) { mut v => v.text("words", hub(s).hint, st) }
+                v.row("legend", ui.Box { w: .Hug, gap: 32.0, align: .Center }) { mut v =>
+                    legend(mut v, l, s.agent_key.upper(), "record", s.ready(), .Record)
+                    legend(mut v, l, s.transcript_key.upper(), "transcript only", true, .Transcript)
+                    legend(mut v, l, "Esc", "cancel", true, .Close)
+                    if s.pages() > 1 {
+                        legend(mut v, l, "←", "previous", s.page > 0, .Page(false))
+                        v.text("page", "${s.page + 1} / ${s.pages()}", st)
+                        legend(mut v, l, "→", "next", s.page + 1 < s.pages(), .Page(true))
+                    }
+                }
+            }
+        }
+    }
+}

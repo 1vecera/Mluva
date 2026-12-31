@@ -17,7 +17,9 @@ bindsym --no-repeat Mod4+F8 exec \$APP press
 bindsym --no-repeat --release Mod4+F8 exec \$APP release
 exec sh -c '"\$0" "\$@" >"\$OUT/script.log" 2>&1; swaymsg exit' $*
 C
-unset DISPLAY WAYLAND_DISPLAY SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE
+unset DISPLAY WAYLAND_DISPLAY SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS
+# The running agents and their servers stay out of reach as well.
+for name in $(env | grep -oE "^(HC_|HERDR|CLAUDE|CODEX|ANTIGRAVITY)[A-Z_]*"); do unset "$name"; done
 APP="${APP:-$here/build/mluva-blood}" OUT="$out" PATH="$here/tests:$PATH" HOME="$out/home" XDG_RUNTIME_DIR="$run" \
   XDG_CONFIG_HOME="$out/home/.config" XDG_CACHE_HOME="$out/home/.cache" XDG_DATA_HOME="$out/home/.local/share" XDG_STATE_HOME="$out/home/.local/state" \
   WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 GTK_A11Y=none GIO_USE_VFS=local GSK_RENDERER=cairo \

@@ -24,3 +24,51 @@ priv fn keyring_lookup(provider: str) -> Option<std.sys.Command> {
         _ => .None
     }
 }
+
+/// The command that keeps its input in the desktop keyring, where `keyring_lookup` finds it again.
+priv fn keyring_store(provider: str) -> Option<std.sys.Command> {
+    let label = match provider {
+        "elevenlabs" => "Mluva ElevenLabs API key"
+        "microsoft" => "Mluva Microsoft Azure Speech key"
+        "xai" => "Mluva xAI API key"
+        "mistral" => "Mluva Mistral API key"
+        _ => return .None
+    }
+    match std.os.target() {
+        .Linux => {
+            let store = std.sys.command("secret-tool")
+            store.args = ["store", "--label=$label", "application", "mluva", "provider", provider.clone()]
+            .Some(store)
+        }
+        _ => .None
+    }
+}
+
+/// Keeps a service's key in the desktop keyring, exactly as it was typed. The key goes to the keyring's
+/// program as input, never on a command line. `Keys.remember` makes the running app use it.
+pub fn save_key(provider: str, key: str) needs { std.sys.Process } fails { Error } { store_key(keyring_store(provider), provider, key)? }
+
+priv const STORE_NS: u64 = 60_000_000_000
+
+/// `save_key` with the command that keeps it, so that tests need no real keyring.
+priv fn store_key(store: Option<std.sys.Command>, provider: str, key: str) needs { std.sys.Process } fails { Error } {
+    let length: u64 = 0
+    for c in key.chars() {
+        let one = ""
+        std.text.push_char(mut one, c)
+        if trim(one).is_empty() { fail Error { message: "Enter a valid API key." } }
+        length += 1
+    }
+    if length == 0 || length > 4096 { fail Error { message: "Enter a valid API key." } }
+    let variables = key_variables(provider)
+    let instead = if variables.is_empty() { "its variable" } else { variables[0].clone() }
+    let unavailable = Error { message: "Desktop keyring unavailable. Set $instead in your launch environment instead." }
+    let .Some(command) = store else { fail unavailable }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch { _ => fail unavailable.clone() }
+    // The program may refuse before it has read everything; its exit decides.
+    let _ = try child.write_all(std.bytes.of_str(key))
+    child.close_stdin()
+    let exit = (try child.wait_within(STORE_NS)).ok() ?? .None
+    std.sys.IoChild.abort(move child)
+    if exit != .Some(.Code { code: 0 }) { fail unavailable }
+}

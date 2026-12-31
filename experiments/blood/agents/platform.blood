@@ -1,0 +1,178 @@
+/// Everything that differs between Linux and macOS: how processes, locks and socket folders are read
+/// and which programs open links. The rest of the package names no system program. On macOS these
+/// answers are not available yet, so only Herdr sessions are found there.
+namespace agents
+
+/// The environment values the package needs. Read them on the main thread and hand them to `Finder.new`.
+@derive(Eq) pub struct Places {
+    home: str = "", config_home: str = "", data_home: str = "", runtime: str = "",
+    /// `HC_SOCKET`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `ANTIGRAVITY_APP_DATA_DIR`, empty when unset.
+    herdr_socket: str = "", claude: str = "", codex: str = "", antigravity: str = "",
+}
+
+/// The names `Places.from_environ` reads.
+pub const ENVIRONMENT: [str; 8] = [
+    "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "HC_SOCKET", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTIGRAVITY_APP_DATA_DIR",
+]
+
+/// Builds the places from environment values, with the usual folder for each one that is unset.
+pub fn Places.from_environ(environ: Map<str, str>) -> Places {
+    let home = environ.lookup("HOME") ?? ""
+    let claude = environ.lookup("CLAUDE_CONFIG_DIR") ?? ""
+    // An account switcher's private copy holds no sessions of its own.
+    let own_claude = std.path.is_abs(claude) && !claude.starts_with("$home/.clauth/profiles/")
+    Places {
+        home: home.clone(), config_home: given(environ, "XDG_CONFIG_HOME", "$home/.config"), data_home: given(environ, "XDG_DATA_HOME", "$home/.local/share"),
+        runtime: given(environ, "XDG_RUNTIME_DIR", "/run/user/${user()}"), herdr_socket: given(environ, "HC_SOCKET", ""),
+        claude: if own_claude { claude } else { "$home/.claude" }, codex: given(environ, "CODEX_HOME", "$home/.codex"),
+        antigravity: given(environ, "ANTIGRAVITY_APP_DATA_DIR", "$home/.gemini/antigravity-cli"),
+    }
+}
+
+priv fn given(environ: Map<str, str>, name: str, usual: str) -> str {
+    let value = environ.lookup(name) ?? ""
+    if value.is_empty() { usual.clone() } else { value }
+}
+
+priv fn linux() -> bool { std.os.target() is .Linux }
+
+/// The account this program runs as.
+priv fn user() -> u32 { std.os.current_euid() ?? 0 }
+
+/// What a path must be before it is trusted.
+@derive(Copy, Eq) priv enum FileKind { Socket, Folder, File }
+
+/// True when `path` itself, not what a link points to, is of this kind, belongs to this account and
+/// has none of the `forbidden` permission bits.
+priv fn own_entry(path: str, entry: FileKind, forbidden: u16) -> bool needs { std.os.Libc } {
+    let found: Result<std.sys.CStat, std.os.Errno> = try std.os.lstat(path)
+    let .Ok(stat) = found else { return false }
+    let mode = std.sys.stat_mode(stat)
+    let kind: u16 = match entry { .Socket => 0o140000, .Folder => 0o040000, .File => 0o100000 }
+    mode & 0o170000 == kind && std.sys.stat_uid(stat) == user() && mode & forbidden == 0
+}
+
+/// The text of a small system file, or `.None`.
+priv fn system_text(path: str) -> Option<str> needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() }
+
+/// The fields after the program name in `/proc/<pid>/stat`.
+priv fn process_fields(pid: u64) -> Vec<str> needs { std.sys.Fs } {
+    if !linux() { return [] }
+    let .Some(text) = system_text("/proc/$pid/stat") else { return [] }
+    let .Ok(end) = (try text.rfind(")")) else { return [] }
+    text[end + 1..].split_whitespace()
+}
+
+priv fn whole_number(text: str) -> Option<u64> {
+    let value: Option<u64> = try std.num.parse_u64(text)
+    value
+}
+
+/// The start time the kernel counts for a process, which tells a reused number apart; empty when the
+/// process is gone.
+priv fn process_start(pid: u64) -> str needs { std.sys.Fs } { process_fields(pid).get_cloned(19) ?? "" }
+
+/// True for the program `top` and everything it started.
+priv fn descends(process: u64, top: u64) -> bool needs { std.sys.Fs } {
+    if top == 0 { return false }
+    let pid = process
+    for _ in 0..64 {
+        if pid == top { return true }
+        if pid <= 1 { return false }
+        pid = whole_number(process_fields(pid).get_cloned(1) ?? "") ?? 0
+    }
+    false
+}
+
+/// True when `recorded` names the group of process numbers this program lives in. A container has
+/// its own, where the same number is another process.
+priv fn same_process_numbers(recorded: str) -> bool needs { std.sys.Fs } {
+    let .Ok(own) = (try std.sys.Fs.read_link("/proc/self/ns/pid")) else { return false }
+    let .Ok(at) = (try recorded.find("pid:[")) else { return false }
+    recorded[at..] == own
+}
+
+/// Where Claude Code puts the inbox sockets of its sessions.
+priv fn inbox_folders(places: Places) -> Vec<str> {
+    if linux() { ["${places.runtime}/cc-socks", "/tmp/cc-socks-${user()}"] } else { ["/tmp/cc-socks", "/private/tmp/cc-socks"] }
+}
+
+/// The processes holding an exclusive lock on each file, by the file's number.
+priv fn lock_holders() -> Vec<(u64, u64)> needs { std.sys.Fs } { if linux() { parse_locks(system_text("/proc/locks") ?? "") } else { [] } }
+
+/// Reads lines such as `7: FLOCK  ADVISORY  WRITE 4242 00:2a:917 0 EOF` into file and process numbers.
+priv fn parse_locks(text: str) -> Vec<(u64, u64)> {
+    let result: Vec<(u64, u64)> = []
+    for line in text.lines() {
+        let words = line.split_whitespace()
+        if words.len() < 6 || words[1] != "FLOCK" || words[3] != "WRITE" { continue }
+        let place = words[5].split(":")
+        if place.len() != 3 { continue }
+        let .Some(pid) = whole_number(words[4]) else { continue }
+        let .Some(file) = whole_number(place[2]) else { continue }
+        result.push((file, pid))
+    }
+    result
+}
+
+/// The process that holds the lock on `path`. File numbers repeat across disks, so the process must
+/// also have exactly this file open.
+priv fn lock_holder(holders: [(u64, u64)], path: str) -> Option<u64> needs { std.sys.Fs } {
+    let .Ok(stat) = (try std.sys.Fs.lstat(path)) else { return .None }
+    let .Ok(whole) = (try std.sys.Fs.resolve(path)) else { return .None }
+    for held in holders {
+        if held.0 != stat.inode { continue }
+        let .Ok(open) = (try std.sys.Fs.list("/proc/${held.1}/fd")) else { continue }
+        for entry in open { if (try std.sys.Fs.read_link("/proc/${held.1}/fd/${entry.name}")) is .Ok(target) { if target == whole { return .Some(held.1) } } }
+    }
+    .None
+}
+
+/// The folder that exists once the Claude desktop app has run.
+priv fn claude_desktop_folder(places: Places) -> str {
+    if linux() { "${places.config_home}/Claude" } else { "${places.home}/Library/Application Support/Claude" }
+}
+
+/// True when some app opens `claude:` links.
+priv fn opens_claude_links() -> bool needs { std.sys.Process } {
+    if !linux() { return false }
+    let command = std.sys.command("xdg-mime")
+    command.args = ["query", "default", "x-scheme-handler/claude"]
+    command.timeout_ns = 3_000_000_000
+    let output: Option<std.sys.Output> = try std.sys.Process.run(command)
+    let .Some(done) = output else { return false }
+    done.stdout.trim().ends_with(".desktop")
+}
+
+/// How handing a link to the desktop went. `Uncertain` means the opener ran and reported a failure.
+@derive(Copy, Eq) priv enum Opened { Handed, NotStarted, Uncertain }
+
+/// Opens a link with the first of `openers` that starts.
+priv fn open_link(openers: [Vec<str>], link: str) -> Opened needs { std.sys.Process } {
+    for opener in openers {
+        let command = std.sys.command(opener[0])
+        command.args = opener.slice(1, opener.len())
+        command.args.push(link.clone())
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+        let .Ok(child) = (try std.sys.spawn_io(command, options)) else { continue }
+        let ended = try child.wait_within(1_500_000_000)
+        let opened: Opened = match ended {
+            .Ok(.Some(exit)) => if exit is .Code(0) { .Handed } else { .Uncertain },
+            .Ok(.None) => .Handed,
+            .Err(_) => .Uncertain,
+        }
+        // The app it opened may go on after us.
+        match std.sys.IoChild.detach(move child) { .Ok(_) => {}, .Err(kept) => {
+            let std.sys.IoDetachError { child: left, .. } = move kept
+            std.sys.IoChild.abort(move left)
+        } }
+        return opened
+    }
+    .NotStarted
+}
+
+/// The programs that open a link on this desktop, best first.
+priv fn link_openers() -> Vec<Vec<str>> { if linux() { [["xdg-open"], ["gio", "open"]] } else { [["open"]] } }
+
+/// The command that brings the agent in a terminal to the front of Herdr's window.
+priv fn herdr_focus() -> Vec<str> { ["herdr-app", "do", "agent.focus", "--terminal"] }

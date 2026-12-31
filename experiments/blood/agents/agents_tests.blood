@@ -1,0 +1,385 @@
+/// Finding and sending against stand-ins: the cases of the Rust tests in `herdr.rs`,
+/// `claude_sessions.rs`, `claude_inbox.rs`, `claude_desktop.rs`, `opencode.rs` and `antigravity/`.
+/// Every session, socket and program here is invented and lives in a temporary folder.
+namespace agents
+
+/// A path in this checkout, whichever folder of the experiment the tests start in.
+priv fn stand_in() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let here = std.sys.Fs.resolve(".")?
+    "${here[0..here.find("/experiments/blood")?]}/experiments/blood/agents/tests/fake_agents.py"
+}
+
+/// A running `fake_agents.py`.
+priv linear struct Peer { child: std.sys.IoChild, unread: std.bytes.Bytes, about: str }
+
+priv fn Peer.start(words: [str]) -> Peer needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    let command = std.sys.command("python3")
+    command.args = [stand_in()?]
+    for word in words { command.args.push(word.clone()) }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+    let peer = Peer { child, unread: std.bytes.Bytes.new(), about: "" }
+    errdefer peer.stop()
+    peer.about = peer.line()?
+    peer
+}
+
+/// The next line it printed.
+priv fn Peer.line(mut p: Peer) -> str fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    loop {
+        let text = p.unread.to_str()?
+        if (try text.find("\n")) is .Ok(end) {
+            p.unread = std.bytes.Bytes.new()
+            p.unread.push_str(text[end + 1..text.len()])
+            return text[0..end].clone()
+        }
+        if p.child.read_stdout_within(mut p.unread, 10_000_000_000)? == 0 { fail std.NotFound {} }
+    }
+}
+
+priv fn Peer.message(mut p: Peer) -> std.json.Value fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } { std.json.Value.parse(p.line()?)? }
+
+/// True when nothing more was received.
+priv fn Peer.quiet(mut p: Peer) -> bool {
+    let more = try p.child.read_stdout_within(mut p.unread, 200_000_000)
+    p.unread.is_empty() && !(more is .Ok(0))
+}
+
+priv fn Peer.stop(move p: Peer) needs { std.sys.Process } {
+    let Peer { child, .. } = move p
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn places(root: str) -> Places {
+    Places {
+        home: root.clone(), config_home: "$root/config", data_home: "$root/data", runtime: "$root/runtime", claude: "$root/claude",
+        codex: "$root/codex", antigravity: "$root/antigravity",
+    }
+}
+
+priv fn never() -> std.sync.Atomic<bool> { std.sync.Atomic.new(false) }
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+}
+
+priv const TERMINALS: str = r#"{"result":{"terminals":[
+  {"address":"t1","state":"live","name":"Chief","title":"claude","created_ms":1000,"status_ms":2000,"foreground":{"name":"node","argv":["/x/bin/claude"],"pid":70,"cwd":"/synthetic/one"},"status":{"state":"working","msg":"Running tests"}},
+  {"address":"t2","state":"live","name":"","title":"me@host: ~","created_ms":1100,"foreground":{"name":"bash","pid":71}},
+  {"address":"t3","state":"finished","template":"claude"},
+  {"address":"rohan/t7","state":"live","labels":{"where":"Fix build"},"created_ms":1200,"foreground":{"name":"codex","pid":70,"cwd":"/other"},"status":{"state":"blocked"}},
+  {"address":"rohan/t8","state":"live","template":"claude"}]}}"#
+
+priv const STATUS: str = r#"{"result":{"core":{"id":"fixture","name":"this-box"}}}"#
+
+priv const ONE: str = r#"{"result":{"address":"t1","state":"live","created_ms":1000,"foreground":{"name":"claude","pid":70}}}"#
+
+test "the new Herdr's agents are listed with their machine, state and last message" {
+    provide { std.sys.Host, std.os.Libc } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let root = folder.path().clone()
+        std.sys.Fs.make_dir_all("$root/runtime/herdr-core")?
+        let peer = Peer.start(["herdr", "$root/runtime/herdr-core/default.sock", "{\"server.status\":[$STATUS],\"terminal.list\":[$TERMINALS]}"])?
+        defer peer.stop()
+        let finder = Finder.new(places(root), "")
+        let found = finder.discover(never())
+        assert found.herdr && found.guarded && found.machine == "this-box" && found.errors.is_empty()
+        assert found.summary() == "Local agents · press to start and again to stop and deliver"
+        assert found.targets.len() == 3
+        let first = found.targets[0].clone()
+        assert first.kind == .ClaudeCode && first.display_name() == "Chief" && first.project == "/synthetic/one" && first.pid == 70
+        assert first.status == .Working && first.active_ms == 2000 && first.note == "Running tests" && first.can_receive()
+        assert first.herdr == .Some(Pane { socket: "$root/runtime/herdr-core/default.sock", epoch: "core:fixture", id: "t1", guard: "core:1000:70" })
+        let remote = found.targets[1].clone()
+        assert remote.kind == .CodexCli && remote.machine() == "rohan" && remote.name == "Fix build" && !remote.can_receive()
+        // A remote terminal that does not name its process cannot be sent to.
+        assert found.targets[2].draft_only()
+        assert found.current(first).status == .Working && !found.current(first).missing
+        assert found.current(Target { herdr: .None, ..first.clone() }).missing
+    }
+}
+
+priv fn core_send(folder: str, get: str, sent: str) -> (Sent, u64) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process }
+fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
+    let socket = "$folder/core-${std.sys.Clock.now()}.sock"
+    let peer = Peer.start(["herdr", socket.clone(), "{\"terminal.get\":[$get],\"terminal.send\":[$sent]}"])?
+    defer peer.stop()
+    let target = Target { kind: .ClaudeCode, name: "Chief", status: .Idle, herdr: .Some(Pane { socket, epoch: "core:fixture", id: "t1", guard: "core:1000:70" }) }
+    let result = Finder.new(places(folder), "").send(target, "spusť testy", never())
+    let received: u64 = 0
+    while !peer.quiet() {
+        let message = peer.message()?
+        received += 1
+        if received == 2 {
+            assert field(message, "method") == "terminal.send" && field(message, "params.terminal") == "t1" && field(message, "params.text") == "spusť testy"
+        }
+    }
+    (result, received)
+}
+
+test "the new Herdr is asked about the exact agent and then sent the text once" {
+    provide { std.sys.Host, std.os.Libc } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let root = folder.path().clone()
+        let (sent, asked) = core_send(root, ONE, "{\"result\":{\"turn\":3}}")?
+        assert sent.outcome == .Accepted && sent.history == "sent" && sent.message == "Sent to Chief · agent completion is separate" && asked == 2
+        // Another process in the terminal: the text never goes out.
+        let (refused, looked) = core_send(root, ONE.replace("70", "99"), "{\"result\":{\"turn\":3}}")?
+        assert refused.outcome == .Rejected && refused.message == CHANGED && looked == 1
+        let (gone, _) = core_send(root, ONE.replace("live", "finished"), "{\"result\":{\"turn\":3}}")?
+        assert gone.outcome == .Rejected
+        let (blocked, _) = core_send(root, ONE, "{\"error\":{\"data\":{\"kind\":\"blocked\"}}}")?
+        assert blocked.outcome == .Rejected && blocked.history == "draft-kept"
+        // No answer: it may have arrived, so it is neither sent again nor called sent.
+        let (lost, tries) = core_send(root, ONE, "\"hang up\"")?
+        assert lost.outcome == .Unconfirmed && tries == 2 && lost.history == "unconfirmed"
+        assert lost.message == "Delivery unconfirmed. Check Herdr before sending again; your draft is here."
+    }
+}
+
+priv const OLD_LIST: str = r#"{"result":{"agents":[
+  {"pane_id":"w1:p1","agent":"claude","agent_status":"idle","terminal_title_stripped":"Claude Code","cwd":"/synthetic/a"},
+  {"pane_id":"w1:p2","agent":"codex","name":"builder","agent_status":"working","terminal_title_stripped":"noise","agent_session":{"agent":"codex","kind":"id","value":"thread-1"}},
+  {"pane_id":"w1:p3","agent":"shell"}]}}"#
+
+test "the old Herdr sends only to the sessions it guards" {
+    provide { std.sys.Host, std.os.Libc } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let root = folder.path().clone()
+        write("$root/codex/session_index.jsonl", "{\"id\":\"thread-1\",\"thread_name\":\"Old\"}\n{\"id\":\"thread-1\",\"thread_name\":\"Fix the build\"}\n")?
+        std.sys.Fs.make_dir_all("$root/config/herdr")?
+        let guarded = "{\"result\":{\"server_epoch\":\"epoch\",\"agents\":[{\"guard\":\"$GUARD\",\"agent\":{\"pane_id\":\"w1:p2\",\"agent\":\"codex\",\"name\":\"builder\",\"agent_status\":\"idle\",\"agent_session\":{\"agent\":\"codex\",\"kind\":\"id\",\"value\":\"thread-1\"}}}]}}"
+        let receipt = "{\"result\":{\"server_epoch\":\"epoch\",\"operation_id\":\"$$OPERATION\",\"state\":\"accepted\"}}"
+        let answers = "{\"agent.guarded_list\":[$guarded],\"agent.list\":[$OLD_LIST],\"agent.prompt_guarded\":[\"hang up\"],\"agent.prompt_receipt\":[$receipt]}"
+        let peer = Peer.start(["herdr", "$root/config/herdr/herdr.sock", answers])?
+        defer peer.stop()
+        let finder = Finder.new(places(root), "")
+        let found = finder.discover(never())
+        assert found.targets.len() == 2 && found.targets[0].draft_only() && found.targets[0].name == "w1:p1" && found.targets[0].title == ""
+        let codex = found.targets[1].clone()
+        assert codex.title == "Fix the build" && codex.status == .Idle && codex.can_receive() && codex.session_id == "thread-1"
+        for _ in 0..2 { let _ = peer.message()? }
+        // The answer is lost, so only the receipt is asked for; the prompt is never repeated.
+        let sent = finder.send(codex, "spusť testy", never())
+        assert sent.outcome == .Accepted
+        let prompt = peer.message()?
+        assert field(prompt, "method") == "agent.prompt_guarded" && field(prompt, "params.guard") == GUARD && field(prompt, "params.target") == "w1:p2"
+        assert field(peer.message()?, "method") == "agent.prompt_receipt" && peer.quiet()
+    }
+}
+
+test "a Herdr without guards is shown but cannot send" {
+    provide { std.sys.Host, std.os.Libc } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let root = folder.path().clone()
+        let answers = "{\"agent.guarded_list\":[{\"error\":{\"code\":\"unknown\"}}],\"agent.list\":[$OLD_LIST]}"
+        let peer = Peer.start(["herdr", "$root/chosen.sock", answers])?
+        defer peer.stop()
+        let finder = Finder.new(places(root), "$root/chosen.sock")
+        let found = finder.discover(never())
+        assert found.targets.len() == 2 && !found.guarded
+        assert found.summary() == "Herdr needs the guarded prompt integration. Sending is unavailable."
+        let elsewhere = Finder.new(places(root), "$root/absent.sock")
+        let nothing = elsewhere.discover(never())
+        assert nothing.targets.is_empty() && nothing.summary() == NOT_OURS
+        let anywhere = Finder.new(places(root), "")
+        assert anywhere.discover(never()).summary().starts_with("No sessions found.")
+    }
+}
+
+/// A stand-in Claude Code session, and what the registry says of it.
+priv fn claude_session(root: str) -> Session needs { std.os.Libc, std.sys.Fs } fails { std.NotFound } {
+    let registry = Registry {}
+    let sessions = registry.sessions("$root/claude", 0)
+    if sessions.len() != 1 { fail std.NotFound {} }
+    sessions[0].clone()
+}
+
+priv fn claude_send(root: str, mode: str, session: str, started: str) -> (Sent, bool) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process }
+fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
+    let peer = Peer.start(["claude", root.clone(), mode.clone()])?
+    defer peer.stop()
+    let targets: Vec<Target> = []
+    merge_claude(mut targets, [claude_session(root)?])
+    let target = targets[0].clone()
+    assert target.title == "Synthetic notes" && target.name == "notes-3f" && target.route() == .ClaudeInbox && target.active_ms > 0
+    if !session.is_empty() { target.session_id = session.clone() }
+    if !started.is_empty() { target.started = started.clone() }
+    let sent = Finder.new(places(root), "").send(target, "spusť testy", never())
+    if sent.watch is .Some(w) {
+        let watch = w.clone()
+        let taken = false
+        for _ in 0..40 { if !taken { taken = watch.taken(); std.sys.Clock.sleep(std.time.millis(50)) } }
+        assert taken
+    }
+    let arrived = !peer.quiet()
+    if arrived {
+        let message = peer.message()?
+        assert field(message, "message.content") == "spusť testy" && field(message, "session_id") == "session-a" && field(message, "type") == "user"
+        assert peer.quiet()
+    }
+    (sent, arrived)
+}
+
+test "a Claude Code session takes a message once through its own inbox" {
+    provide { std.sys.Host, std.os.Libc } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let root = folder.path().clone()
+        let (queued, arrived) = claude_send("$root/a", "queues", "", "")?
+        assert arrived && queued.outcome == .Accepted && queued.history == "queued"
+        assert queued.message == "Queued for Synthetic notes · it takes the message when it is ready"
+        let (held, _) = claude_send("$root/b", "holds", "", "")?
+        assert held.outcome == .Held && held.history == "held"
+        // The same words in the transcript from before the message prove nothing.
+        let (silent, _) = claude_send("$root/c", "silent", "", "")?
+        assert silent.outcome == .Unconfirmed && silent.message == "Delivery unconfirmed. Check the session before sending again; your draft is here."
+        // Another session, process or start than the one chosen gets nothing.
+        let (cleared, reached) = claude_send("$root/d", "queues", "session-b", "")?
+        assert cleared.outcome == .Rejected && !reached
+        let (restarted, reached_too) = claude_send("$root/e", "queues", "", "1")?
+        assert restarted.outcome == .Rejected && !reached_too
+    }
+}
+
+test "the registry shows only live sessions of this account and joins Herdr's panes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let root = folder.path().clone()
+        let peer = Peer.start(["claude", root.clone(), "silent"])?
+        defer peer.stop()
+        let session = claude_session(root)?
+        let entry = "$root/claude/sessions/${session.pid}.json"
+        let text = std.sys.Fs.read_text(entry)?
+        write("$root/claude/sessions/999999999.json", text)?
+        write("$root/claude/sessions/${session.pid}.key", "secret")?
+        assert claude_session(root)? == session
+        // What this program started itself is never offered.
+        let registry = Registry {}
+        assert registry.sessions("$root/claude", std.sys.Process.pid().to_u64()).is_empty()
+        assert registry.sessions("$root/claude", 0).len() == 1
+        // Caught half-written, the session keeps its last whole entry.
+        write(entry, "{\"pid\":")?
+        assert registry.sessions("$root/claude", 0).len() == 1
+        write(entry, text.replace("\"kind\": \"interactive\"", "\"kind\": \"interactive\", \"spare\": true"))?
+        assert registry.sessions("$root/claude", 0).is_empty()
+        // The same process in Herdr on this computer is one session, not two.
+        let targets: Vec<Target> = []
+        let shown = Target { kind: .ClaudeCode, name: "Chief", status: .Blocked, pid: session.pid, herdr: .Some(Pane { socket: "/s", epoch: "core:x", id: "t1", guard: "core:1:2" }) }
+        targets.push(shown.clone())
+        merge_claude(mut targets, [session.clone()])
+        assert targets.len() == 1 && targets[0].session_id == "session-a" && targets[0].title == "Synthetic notes"
+        // Herdr would not answer its waiting prompt, so the inbox queues behind it.
+        assert targets[0].route() == .ClaudeInbox && targets[0].can_receive()
+        // A launcher in front of the session, here this test, is the same pane.
+        let launched: Vec<Target> = [Target { pid: std.sys.Process.pid().to_u64(), ..shown.clone() }]
+        merge_claude(mut launched, [session.clone()])
+        assert launched.len() == 1 && launched[0].pid == session.pid
+        let remote: Vec<Target> = [Target { herdr: .Some(Pane { socket: "/s", epoch: "core:x", id: "rohan/t1", guard: "core:1:2" }), ..shown }]
+        merge_claude(mut remote, [session])
+        assert remote.len() == 2
+    }
+}
+
+priv fn state(text: str) -> Status fails { std.json.Bad } { claude_status(std.json.Value.parse(text)?) }
+
+test "states, folders and titles are read as Claude Code writes them" {
+    assert state("{\"status\":\"busy\"}")? == .Working && state("{\"status\":\"shell\"}")? == .Working && state("{\"status\":\"idle\"}")? == .Idle
+    assert state("{\"status\":\"waiting\"}")? == .Blocked && state("{\"status\":\"idle\",\"waitingFor\":\"permission\"}")? == .Blocked
+    assert state("{}")? == .Unknown
+    assert folder_name("/home/me/můj_projekt.x") == "-home-me-m-j-projekt-x" && folder_name("/a😀") == "-a--"
+    assert held_preview("Held peer message from x: «spusť…» approve") == "spusť" && held_preview("other «a»") == ""
+}
+
+test "the end of a growing file is read once, whole lines only" {
+    provide { std.sys.Host, std.os.Libc } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let path = "${folder.path()}/log"
+        let tail = Tail {}
+        write(path, "one\ntwo\nthr")?
+        assert tail.read(path, 100, 5).1 == ["one", "two"]
+        append(path, "ee\ntoo long\nfour\n")?
+        assert tail.read(path, 100, 5).1 == ["three", "four"]
+        assert tail.read(path, 100, 5).1.is_empty()
+        write(path, "new\n")?
+        assert tail.read(path, 100, 5) == (true, ["new"])
+        let late = Tail {}
+        write(path, "first\nsecond\n")?
+        assert late.read(path, 9, 50).1 == ["second"]
+        let after = Tail.at_end(path)
+        assert after.read(path, 100, 50).1.is_empty()
+    }
+}
+
+test "an Antigravity session takes a message from its folder" {
+    provide { std.sys.Host, std.os.Libc } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let root = folder.path().clone()
+        let id = "ee04a19a-5ba3-474e-9df2-ba3e0777a3a8"
+        let peer = Peer.start(["antigravity", "$root/antigravity", id.clone()])?
+        defer peer.stop()
+        write("$root/antigravity/presence/ee04a19a-5ba3-474e-9df2-ba3e0777a3a9.lock", "")?
+        let db = bsqlite.Database.open_rw("$root/antigravity/conversation_summaries.db")?
+        let made = try db.exec("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, status TEXT, workspace_uris TEXT)")
+        let filled = try db.exec("INSERT INTO conversation_summaries VALUES ('$id', 'Add support', 'CASCADE_RUN_STATUS_RUNNING', '[\"file:///synthetic/my%20app\"]')")
+        bsqlite.Database.close(move db)
+        assert made.is_ok() && filled.is_ok()
+        let finder = Finder.new(places(root), "")
+        let found = finder.discover(never())
+        assert found.targets.len() == 1
+        let target = found.targets[0].clone()
+        assert target.title == "Add support" && target.status == .Working && target.project == "/synthetic/my app" && target.can_receive()
+        assert finder.titles.of(.Antigravity, id) == "Add support"
+        assert finder.send(Target { started: "1", ..target.clone() }, "spusť testy", never()).outcome == .Rejected
+        let sent = finder.send(target, "spusť testy", never())
+        assert sent.outcome == .Accepted && sent.history == "queued"
+        let message = peer.message()?
+        assert field(message, "content") == "spusť testy" && field(message, "recipient") == id && field(message, "sender") == "mluva"
+        assert field(message, "renderDetails.messageTitle") == "Message from Mluva (Voice Dictation)"
+        if sent.watch is .Some(w) { let watch = w.clone(); assert watch.taken() } else { assert false }
+    }
+}
+
+/// A program that notes the link it is given and ends with `code`.
+priv fn opener(log: str, code: u64) -> Vec<str> { ["sh", "-c", "printf '%s' \"$$0\" >> $log; exit $code"] }
+
+test "a new Claude chat is opened once by link, and refused when it would be cut" {
+    provide { std.sys.Host, std.os.Libc } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let log = "${folder.path()}/opened"
+        assert send_new_chat([["absent-program"], opener(log, 0)], "a b&č") == .Accepted
+        assert std.sys.Fs.read_text(log)? == "claude://claude.ai/new?q=a%20b%26%C4%8D"
+        assert send_new_chat([opener(log, 3)], "x") == .Unconfirmed
+        assert send_new_chat([["absent-program"]], "x") == .Rejected
+        let finder = Finder.new(places(folder.path()), "")
+        assert finder.send(new_chat(), "a".repeat(14_337), never()).message.starts_with("Message is too long.")
+        assert finder.send(new_chat(), "  ", never()).message == "No words recognized. Nothing was sent."
+        assert finder.send(new_chat(), "x", std.sync.Atomic.new(true)).message == "Cancelled. Nothing was sent."
+    }
+}
+
+test "places follow the environment and skip an account switcher's private folder" {
+    let environ = Map.new<str, str>()
+    environ.insert("HOME", "/home/me")
+    environ.insert("CLAUDE_CONFIG_DIR", "/home/me/.clauth/profiles/personal")
+    let usual = Places.from_environ(environ)
+    assert usual.claude == "/home/me/.claude" && usual.codex == "/home/me/.codex" && usual.config_home == "/home/me/.config"
+    environ.insert("CLAUDE_CONFIG_DIR", "/other")
+    assert Places.from_environ(environ).claude == "/other"
+    let locks = "1: POSIX  ADVISORY  WRITE 5 00:2a:9 0 EOF\n2: FLOCK  ADVISORY  WRITE 4242 00:2a:917 0 EOF\n3: FLOCK  ADVISORY  READ 7 00:2a:918 0 EOF\n"
+    assert parse_locks(locks) == [(917, 4242)]
+}

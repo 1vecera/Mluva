@@ -13,12 +13,15 @@ pub struct Shown {
     pub quit: bool = false
 }
 
+/// Where the words of a recording go: the clipboard, also the field that had the keyboard, an agent, or only into Mluva.
+@derive(Copy, Eq)
+pub enum Goal { Copy, Field, Agent, Keep }
+
 pub enum Order {
-    /// Starts a recording. `paste` also puts the words into the field that had the keyboard.
-    Press { paste: bool }
+    Press(Goal)
     Release
     /// Starts, or stops what is running; cancels while preparing.
-    Toggle { paste: bool }
+    Toggle(Goal)
     Continue(str)
     Cancel
     /// Recognises a kept recording again.
@@ -38,7 +41,9 @@ pub struct Take {
     pub route: str = ""
     pub fallback: Option<str> = .None
     pub recognition_ms: i64 = 0
-    pub paste: bool = false
+    /// How long the person spoke.
+    pub spoken_ms: i64 = 0
+    pub goal: Goal = .Copy
     pub conversation: str = ""
     /// Set when this answers `Order.Retry`.
     pub retry: str = ""
@@ -102,7 +107,7 @@ priv enum Ending { Finished, Cancelled, Quit }
 priv fn ending(orders: std.sync.Channel<Order>, preparing: bool) -> Option<Ending> {
     match orders.try_recv() {
         .Ok(.Release) => .Some(.Finished)
-        .Ok(.Toggle { .. }) => .Some(if preparing { .Cancelled } else { .Finished })
+        .Ok(.Toggle(_)) => .Some(if preparing { .Cancelled } else { .Finished })
         .Ok(.Cancel) => .Some(.Cancelled)
         .Ok(.Quit) | .Err(.Closed) => .Some(.Quit)
         _ => .None
@@ -233,7 +238,7 @@ pub fn route_name(provider: str, model: str, live: bool) -> str {
 priv fn milliseconds(ns: u64) -> i64 { (ns / 1_000_000).to_i64() }
 
 /// One dictation, from the key to the desk. Returns whether the app should quit.
-priv fn dictate(a: Shared, bell: std.os.Fd, paste: bool, conversation: str) -> bool
+priv fn dictate(a: Shared, bell: std.os.Fd, goal: Goal, conversation: str) -> bool
 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, speech.Socket } fails { speech.Error } {
     show(a, bell) { mut s =>
         s.phase = .Preparing
@@ -247,10 +252,12 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
     let recorded: Result<(), speech.Error> = try { record(a, setup, config, bell, mut sound)? }
     if recorded is .Err(e) {
         std.os.unlink_quiet(sound.file)
+        let _ = a.desk.send(.Dropped)
         fail e.clone()
     }
     if !(sound.ending is .Finished) || sound.pcm.len() == 0 {
         std.os.unlink_quiet(sound.file)
+        let _ = a.desk.send(.Dropped)
         return sound.ending is .Quit
     }
     let live = sound.live is .Some(_)
@@ -269,7 +276,8 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
         route: route_name(setup.provider, setup.model, live)
         fallback: if live { .None } else { sound.fallback.clone() }
         recognition_ms: if live { milliseconds(sound.recognition_ns) } else { milliseconds(std.sys.Clock.now() - from) }
-        paste
+        spoken_ms: (sound.pcm.len() / 32).to_i64()
+        goal
         conversation: conversation.clone()
     }))
     false
@@ -303,8 +311,8 @@ pub fn run(a: Shared, bell: std.os.Fd) needs { std.os.Libc, std.sys.Fs, std.sys.
         let done: Result<bool, speech.Error> = try {
             match order {
                 .Quit => true
-                .Press(paste) | .Toggle(paste) => dictate(a, bell, paste, "")?
-                .Continue(id) => dictate(a, bell, false, id)?
+                .Press(goal) | .Toggle(goal) => dictate(a, bell, goal, "")?
+                .Continue(id) => dictate(a, bell, .Copy, id)?
                 .Retry { id, file } => {
                     retry(a, bell, id, file)
                     false

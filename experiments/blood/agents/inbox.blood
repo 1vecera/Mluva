@@ -1,0 +1,123 @@
+/// Claude Code's own inbox for messages between sessions: a socket per session. A message is written
+/// once, and the session's transcript shows what became of it.
+namespace agents
+
+/// The longest dictation sent to a session, in bytes.
+pub const MAX_MESSAGE: u64 = 32_768
+
+/// Queues `text` in the session's inbox. Everything found at discovery is checked again first, and
+/// anything that changed refuses the message instead of sending it elsewhere.
+priv fn send_inbox(places: Places, target: Target, inbox: Inbox, text: str, stop: std.sync.Atomic<bool>, wait_ms: u64) -> (Outcome, Option<Watch>)
+needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Ok(uuid) = (try std.Uuid.v4()) else { return (.Rejected, .None) }
+    let id = uuid.text()
+    let .Some(folder) = recheck(places, target, inbox) else { return (.Rejected, .None) }
+    let config = (try std.path.parent((try std.path.parent(inbox.entry)).ok() ?? "")).ok() ?? ""
+    let watch = Watch { config, folder, session_id: target.session_id.clone(), id: id.clone(), text: text.trim(), tail: Tail {} }
+    if transcript_path(watch.config, watch.folder, watch.session_id) is .Some(path) { watch.tail = Tail.at_end(path) }
+    let line = "${inbox_message(target.session_id, id, text).encode()}\n"
+    let sent = write_message(inbox.socket, target.pid, line, stop)
+    if sent == 0 { return (.Rejected, .None) }
+    if sent < line.len() { return (.Unconfirmed, .None) }
+    let deadline = std.sys.Clock.now() + wait_ms * 1_000_000
+    loop {
+        if watch.read() is .Some(seen) {
+            return match seen { .Taken => (.Taken, .None), .Held => (.Held, .None), .Queued => (.Accepted, .Some(move watch)) }
+        }
+        if stop.load(.Relaxed) || std.sys.Clock.now() >= deadline { return (.Unconfirmed, .None) }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// The text as a user message, the session it is meant for and this message's ID; nothing else.
+priv fn inbox_message(session_id: str, id: str, text: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", .Str { value: "user" })
+    o.push("message", texts([("role", "user"), ("content", text.clone())]))
+    o.push("session_id", .Str { value: session_id.clone() })
+    o.push("uuid", .Str { value: id.clone() })
+    o.finish()
+}
+
+/// Writes one line to exactly this process and returns how many bytes went out.
+priv fn write_message(socket: str, pid: u64, line: str, stop: std.sync.Atomic<bool>) -> u64 needs { std.os.Libc, std.sys.Clock } {
+    let .Ok(fd) = (try connect_own(socket, pid)) else { return 0 }
+    defer std.os.close_quiet(move fd)
+    let sent = write_once(fd, std.bytes.of_str(line), std.sys.Clock.now() + 2 * SECOND, stop)
+    end_writing(fd)
+    sent
+}
+
+/// The session's folder, when its registry entry still names this process, this session and this
+/// inbox, at a socket only this account can reach.
+priv fn recheck(places: Places, target: Target, inbox: Inbox) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
+    let sessions = (try std.path.parent(inbox.entry)).ok() ?? ""
+    if inbox.entry != "$sessions/${target.pid}.json" || !own_entry(sessions, .Folder, OTHERS_WRITE) { return .None }
+    let .Found(session) = read_entry(inbox.entry, target.pid) else { return .None }
+    let same = session.started == process_start(target.pid) && session.started == target.started && session.session_id == target.session_id
+    if !same || session.inbox != Option.Some(inbox.clone()) { return .None }
+    let home = (try std.path.parent(inbox.socket)).ok() ?? ""
+    let trusted = inbox_folders(places).contains(home) && own_entry(home, .Folder, 0o077) && own_entry(inbox.socket, .Socket, 0)
+    if trusted { .Some(session.folder.clone()) } else { .None }
+}
+
+/// What a transcript shows of a message, weakest first: queued, held until the person approves it
+/// there, or taken into a turn.
+@derive(Copy, Eq, Ord) priv enum Seen { Queued, Held, Taken }
+
+/// Where it shows that an agent took a queued message: the new end of a Claude Code session's
+/// transcript or, for Antigravity, a `notice` file that goes away.
+pub struct Watch {
+    priv notice: str = "", priv config: str = "", priv folder: str = "", priv session_id: str = "", priv id: str = "", priv text: str = "",
+    priv tail: Tail = Tail {},
+}
+
+/// True once the agent took the message into a turn. Asking is quick and never waits. The installed
+/// app asks for 20 minutes and then leaves the message as queued.
+pub fn Watch.taken(mut w: Watch) -> bool needs { std.os.Libc, std.sys.Fs } {
+    if w.notice.is_empty() { w.read() is .Some(.Taken) } else { !there(w.notice) }
+}
+
+/// The strongest sign of the message among the lines added since the last look.
+priv fn Watch.read(mut w: Watch) -> Option<Seen> needs { std.os.Libc, std.sys.Fs } {
+    let .Some(path) = transcript_path(w.config, w.folder, w.session_id) else { return .None }
+    let best: Option<Seen> = .None
+    let (_, lines) = w.tail.read(path, BLOCK, 4 * MAX_MESSAGE + 16_384)
+    for line in lines {
+        let .Some(seen) = sign(line, w) else { continue }
+        if seen > (best ?? .Queued) || best.is_none() { best = .Some(seen) }
+    }
+    best
+}
+
+/// What one transcript line says of the message being watched.
+priv fn sign(line: str, w: Watch) -> Option<Seen> {
+    if !line.starts_with("{") || !(line.contains("\"queue-operation\"") || line.contains(w.id) || line.contains("Held peer message")) { return .None }
+    let .Ok(record) = (try std.json.Value.parse(line)) else { return .None }
+    let session = field(record, "sessionId")
+    let content = field(record, "content")
+    match field(record, "type") {
+        "queue-operation" if field(record, "commandUuid") == w.id => .Some(.Taken),
+        "queue-operation" => {
+            let queued = field(record, "operation") == "enqueue" && content.trim() == w.text && (session.is_empty() || session == w.session_id)
+            if queued { .Some(.Queued) } else { .None }
+        },
+        "user" if field(record, "uuid") == w.id => .Some(.Taken),
+        "attachment" if field(record, "attachment.source_uuid") == w.id => .Some(.Taken),
+        "system" => {
+            let quoted = held_preview(content)
+            if !quoted.is_empty() && w.text.starts_with(quoted) { .Some(.Held) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// The start of the message a notice such as `Held peer message from x: «run the te…»` quotes.
+priv fn held_preview(notice: str) -> str {
+    if !notice.starts_with("Held peer message") { return "" }
+    let .Ok(open) = (try notice.find("«")) else { return "" }
+    let from = open + "«".len()
+    let .Ok(close) = (try notice.find_from("»", from)) else { return "" }
+    let quoted = notice[from..close].clone()
+    quoted.trim_matches("…").trim()
+}

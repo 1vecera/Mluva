@@ -1,0 +1,396 @@
+/// The session wheel's shape and movement: where names stand around the ring, how the hand turns, and how both are painted.
+namespace mluva.dial
+
+/// A name's box beside the ring, measured from the ring's centre; y grows downward.
+@derive(Copy)
+pub struct Place {
+    /// Clockwise from twelve o'clock, in degrees.
+    pub angle: f32
+    /// Names on the right grow rightwards; names on the left mirror them.
+    pub right: bool
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+@derive(Copy, Eq)
+pub enum Mark { Ready, Working, Blocked, Draft, Gone }
+
+/// The first session sits at one o'clock.
+pub const START: f32 = 30.0
+priv const NAME_GAP: f32 = 16.0
+priv const CLEARANCE: f32 = 8.0
+priv const STACK_GAP: f32 = 4.0
+priv const TOUCH: f32 = 0.001
+priv const MARGIN: f32 = 28.0
+priv const SMALLEST: f32 = 120.0
+priv const HALO: f32 = 8.0
+priv const TICK: f32 = 12.0
+priv const CHOSEN_TICK: f32 = 20.0
+priv const HAND_GAP: f32 = 14.0
+priv const TURN: f32 = 6.2831855
+
+pub fn clock_angle(index: u64, count: u64) -> f32 { wrap(START + 360.0 * index.to_f32() / std.num.max(count, 1).to_f32()) }
+
+/// The ring asks for more room the more sessions there are, up to twenty.
+pub fn preferred(count: u64) -> f32 {
+    if count <= 1 { 150.0 } else if count <= 6 { 166.0 + count.to_f32() * 8.0 } else { 214.0 + (std.num.min(count, 20) - 6).to_f32() * 5.4 }
+}
+
+priv fn wrap(degrees: f32) -> f32 { degrees - 360.0 * std.f32.floor(degrees / 360.0) }
+
+priv fn radians(degrees: f32) -> f32 { degrees / 360.0 * TURN }
+
+/// A point at a clock bearing, from the centre.
+pub fn point(degrees: f32, radius: f32) -> (f32, f32) { (radius * std.f32.sin(radians(degrees)), 0.0 - radius * std.f32.cos(radians(degrees))) }
+
+/// Half the width and half the height the whole wheel needs around the ring's centre.
+pub fn reach(dial: f32, names: [Place]) -> (f32, f32) {
+    let w = dial + HALO
+    let h = dial + HALO
+    for n in names {
+        w = std.num.max(w, std.num.max(std.f32.abs(n.x), std.f32.abs(n.x + n.w)))
+        h = std.num.max(h, std.num.max(std.f32.abs(n.y), std.f32.abs(n.y + n.h)))
+    }
+    (w + MARGIN, h + MARGIN)
+}
+
+/// Places names of the given sizes clockwise from one o'clock around a ring that fits the room, and says whether they fit.
+pub fn arrange(sizes: [(f32, f32)], room: (f32, f32)) -> (f32, Vec<Place>, bool) {
+    let dial = preferred(sizes.len())
+    loop {
+        let names = layout(sizes, dial)
+        let (w, h) = reach(dial, names)
+        let fits = 2.0 * w <= room.0 && 2.0 * h <= room.1
+        if fits || dial <= SMALLEST { return (dial, names, fits) }
+        dial = std.num.max(dial * 0.95, SMALLEST)
+    }
+}
+
+/// Two names touch, or stand closer than one may below the other.
+priv fn touch(a: Place, b: Place) -> bool {
+    a.x < b.x + b.w - TOUCH && b.x < a.x + a.w - TOUCH && a.y < b.y + b.h + STACK_GAP - TOUCH && b.y < a.y + a.h + STACK_GAP - TOUCH
+}
+
+/// How far sideways a name at this height must start to stay clear of the ring.
+priv fn needed(n: Place, clear: f32) -> f32 {
+    let nearest: f32 = if n.y <= 0.0 && n.y + n.h >= 0.0 { 0.0 } else { std.num.min(std.f32.abs(n.y), std.f32.abs(n.y + n.h)) }
+    std.f32.sqrt(std.num.max(clear * clear - nearest * nearest, 0.0))
+}
+
+priv fn free_at(names: [Place], index: u64, x: f32) -> bool {
+    let moved = names[index]
+    moved.x = x
+    for i in 0..names.len() { if i != index && touch(moved, names[i]) { return false } }
+    true
+}
+
+priv fn layout(sizes: [(f32, f32)], dial: f32) -> Vec<Place> {
+    let anchor = dial + HALO + NAME_GAP
+    let clear = dial + HALO + CLEARANCE
+    let line: f32 = 1_000_000.0
+    for s in sizes { line = std.num.min(line, s.1) }
+    let names: Vec<Place> = []
+    let homes: Vec<f32> = []
+    for i in 0..sizes.len() {
+        let angle = clock_angle(i, sizes.len())
+        let (px, py) = point(angle, anchor)
+        let (w, h) = sizes[i]
+        // A name's first line, with its key, stands at its tick; further lines grow towards the equator.
+        let right = angle < 180.0
+        let upright = std.num.min(std.num.max(std.f32.cos(radians(angle)) * 2.6, -1.0), 1.0)
+        let n = Place { angle, right, x: if right { px } else { px - w }, y: py - (1.0 + upright) / 2.0 * line - (1.0 - upright) / 2.0 * std.num.max(h - line, 0.0), w, h }
+        homes.push(n.x)
+        n.x = if right { std.num.max(n.x, needed(n, clear)) } else { std.num.min(n.x, 0.0 - needed(n, clear) - w) }
+        names.push(n)
+    }
+    // From the equator outwards, so that a name that must give way goes towards its pole.
+    let done: Vec<u64> = []
+    while done.len() < names.len() {
+        let next: u64 = 0
+        let low: f32 = 1_000_000.0
+        for i in 0..names.len() {
+            let height = std.f32.abs(point(names[i].angle, anchor).1)
+            if height < low - TOUCH && !done.contains(i) { low = height; next = i }
+        }
+        let up = names[next].y + names[next].h / 2.0 < 0.0
+        let again = true
+        while again {
+            again = false
+            for j in done {
+                if touch(names[next], names[j]) {
+                    names[next].y = if up { names[j].y - STACK_GAP - names[next].h } else { names[j].y + names[j].h + STACK_GAP }
+                    again = true
+                }
+            }
+        }
+        done.push(next)
+    }
+    // A name pushed towards the pole may slide back sideways, nearer to its own tick.
+    for i in 0..names.len() {
+        let n = names[i]
+        let home = if n.right { std.num.max(homes[i], needed(n, clear)) } else { std.num.min(homes[i], 0.0 - needed(n, clear) - n.w) }
+        if free_at(names, i, home) { names[i].x = home; continue }
+        let free = n.x
+        let blocked = home
+        for _ in 0..24u64 {
+            let middle = (free + blocked) / 2.0
+            if free_at(names, i, middle) { free = middle } else { blocked = middle }
+        }
+        names[i].x = free
+    }
+    names
+}
+
+priv const WASH_IN: f32 = 0.12
+priv const SWEEP: f32 = 0.2
+priv const TICK_IN: f32 = 0.08
+priv const NAME_IN: f32 = 0.1
+priv const OPEN_DONE: f32 = 0.3
+priv const TURN_SECONDS: f32 = 0.18
+priv const TURN_DEGREES: f32 = 8.0
+priv const BRISK: f32 = 36.0
+priv const ACROSS: f32 = 26.0
+
+/// The strong ease-out of things that arrive, as the CSS curve `0.23, 1, 0.32, 1`.
+pub fn ease_out(t: f32) -> f32 {
+    if t <= 0.0 { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    let low: f32 = 0.0
+    let high: f32 = 1.0
+    for _ in 0..24u64 {
+        let s = (low + high) / 2.0
+        if 3.0 * 0.23 * s * (1.0 - s) * (1.0 - s) + 3.0 * 0.32 * s * s * (1.0 - s) + s * s * s < t { low = s } else { high = s }
+    }
+    let s = (low + high) / 2.0
+    3.0 * s * (1.0 - s) * (1.0 - s) + 3.0 * s * s * (1.0 - s) + s * s * s
+}
+
+/// Moves a value towards its target, most of the way in `tau` seconds, never past it.
+priv fn follow(mut value: f32, target: f32, tau: f32, seconds: f32) {
+    value += (target - value) * (1.0 - std.f32.exp(0.0 - seconds / tau))
+    if std.f32.abs(value - target) < 0.004 { value = target }
+}
+
+priv fn shortest(from: f32, to: f32) -> f32 { from + wrap(to - from + 180.0) - 180.0 }
+
+priv fn frequency(hop: f32) -> f32 { BRISK + (ACROSS - BRISK) * std.num.min(std.num.max((std.f32.abs(hop) - 15.0) / 165.0, 0.0), 1.0) }
+
+/// Everything that moves on the wheel, advanced by time alone.
+pub struct Motion {
+    pub hand: f32 = START
+    /// Degrees a second, clockwise positive.
+    pub speed: f32 = 0.0
+    pub target: Option<f32> = .None
+    frequency: f32 = BRISK
+    /// The light is dimmer while the hand travels.
+    pub light: f32 = 0.0
+    /// From the light's own colour (0) to amber (1).
+    pub warn: f32 = 0.0
+    pub warn_target: f32 = 0.0
+    opened: f32 = OPEN_DONE
+    turned: f32 = TURN_SECONDS
+    turn: f32 = 1.0
+    pub chosen: Vec<f32> = []
+    pub chosen_target: Option<u64> = .None
+}
+
+/// Turns the hand to a bearing, or puts it away. A swing keeps the speed it has towards the new tick, so it never passes it.
+pub fn Motion.aim(mut m: Motion, angle: Option<f32>, swing: bool) {
+    let .Some(angle) = angle else {
+        m.target = .None
+        m.light = 0.0
+        return
+    }
+    let to = shortest(m.hand, angle)
+    if swing && m.target is .Some(_) {
+        let gap = to - m.hand
+        m.frequency = frequency(gap)
+        if m.speed * gap > 0.0 { m.frequency = std.num.max(m.frequency, std.f32.abs(m.speed) / std.f32.abs(gap)) } else { m.speed = 0.0 }
+    } else {
+        m.hand = to
+        m.speed = 0.0
+        m.light = 1.0
+    }
+    m.target = .Some(to)
+}
+
+/// Starts the opening: the ring draws from one o'clock and the hand springs from there to the choice.
+pub fn Motion.open(mut m: Motion) {
+    m.opened = 0.0
+    m.turned = TURN_SECONDS
+    for i in 0..m.chosen.len() { m.chosen[i] = 0.0 }
+    m.warn = m.warn_target
+    if m.target is .Some(to) {
+        m.hand = shortest(to, START)
+        let there = shortest(m.hand, to)
+        m.target = .Some(there)
+        m.speed = 0.0
+        m.frequency = frequency(there - m.hand)
+        m.light = 0.0
+    }
+}
+
+pub fn Motion.page(mut m: Motion, forward: bool) {
+    m.turned = 0.0
+    m.turn = if forward { 1.0 } else { -1.0 }
+}
+
+/// Fits the levels to a number of ticks; the same number keeps its levels so that they can ease.
+pub fn Motion.fit(mut m: Motion, count: u64, chosen: Option<u64>) {
+    if m.chosen.len() != count {
+        m.chosen = []
+        for i in 0..count { m.chosen.push(if chosen == .Some(i) { 1.0 } else { 0.0 }) }
+    }
+    m.chosen_target = chosen
+}
+
+pub fn Motion.advance(mut m: Motion, seconds: f32) {
+    m.opened = std.num.min(m.opened + seconds, OPEN_DONE)
+    m.turned = std.num.min(m.turned + seconds, TURN_SECONDS)
+    let light: f32 = 0.0
+    if m.target is .Some(to) {
+        let gap = m.hand - to
+        let decay = std.f32.exp(0.0 - m.frequency * seconds)
+        let pull = m.speed + m.frequency * gap
+        m.hand = to + (gap + pull * seconds) * decay
+        m.speed = (m.speed - m.frequency * pull * seconds) * decay
+        if std.f32.abs(m.hand - to) < 0.05 && std.f32.abs(m.speed) < 2.0 { m.hand = to; m.speed = 0.0 }
+        light = if std.f32.abs(m.speed) > 60.0 { 0.75 } else { 1.0 }
+    }
+    follow(mut m.light, light, if light > m.light { 0.08 } else { 0.04 }, seconds)
+    follow(mut m.warn, m.warn_target, 0.08, seconds)
+    for i in 0..m.chosen.len() { follow(mut m.chosen[i], if m.chosen_target == .Some(i) { 1.0 } else { 0.0 }, 0.06, seconds) }
+}
+
+/// How much of the wash, the hub and the legend has faded in.
+pub fn Motion.wash(m: Motion) -> f32 { ease_out(m.opened / WASH_IN) }
+
+/// When, in seconds into the opening, the growing ring reaches a bearing.
+priv fn reached(angle: f32) -> f32 {
+    let share = wrap(angle - START) / 360.0
+    let low: f32 = 0.0
+    let high: f32 = 1.0
+    for _ in 0..16u64 {
+        let middle = (low + high) / 2.0
+        if ease_out(middle) < share { low = middle } else { high = middle }
+    }
+    SWEEP * (low + high) / 2.0
+}
+
+pub fn Motion.name_shown(m: Motion, angle: f32) -> f32 { ease_out((m.opened - reached(angle)) / NAME_IN) * ease_out(m.turned / TURN_SECONDS) }
+priv fn Motion.tick_shown(m: Motion, angle: f32) -> f32 { ease_out((m.opened - reached(angle)) / TICK_IN) * ease_out(m.turned / TURN_SECONDS) }
+priv fn Motion.offset(m: Motion) -> f32 { m.turn * TURN_DEGREES * (1.0 - ease_out(m.turned / TURN_SECONDS)) }
+
+/// `weight` of `a` over the rest of `b`, without alpha.
+pub fn mix(a: ui.Color, b: ui.Color, weight: f32) -> ui.Color {
+    ui.Color { r: a.r * weight + b.r * (1.0 - weight), g: a.g * weight + b.g * (1.0 - weight), b: a.b * weight + b.b * (1.0 - weight), a: 1.0 }
+}
+
+/// The accent moved towards the ink: the colour of the hand, of the chosen key and of the light.
+pub fn lit(c: mluva.theme.Colors, warn: f32) -> ui.Color { mix(mix(c.warning, c.ink, 0.85), mix(c.action, c.ink, 0.72), warn) }
+
+/// The flat wash between the desktop and the wheel.
+pub fn wash(c: mluva.theme.Colors) -> ui.Color { mix(c.canvas, ui.Color.from_rgb(if c.dark { 0x000000 } else { 0xffffff }, 1.0), 0.4) }
+
+priv fn fall(distance: f32, far: f32) -> f32 {
+    let t = std.num.min(std.num.max(1.0 - distance / far, 0.0), 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// How bright the light on the ring is, so many degrees from the hand; behind a turning hand it trails off.
+pub fn light_at(offset: f32, count: u64, speed: f32) -> f32 {
+    let share = 0.55 * 360.0 / std.num.max(count, 1).to_f32()
+    let spread = std.num.min(share, 16.0)
+    let shoulder = std.num.min(std.num.max(share, 12.0), 34.0)
+    let behind = if speed >= 0.0 { offset < 0.0 } else { offset > 0.0 }
+    let tail: f32 = if behind { std.num.min(std.f32.abs(speed) * 0.045, 40.0) } else { 0.0 }
+    let distance = std.f32.abs(offset)
+    let flat = spread / 3.0
+    let core: f32 = if distance <= flat { 1.0 } else { fall(distance - flat, spread - flat + tail) }
+    std.num.max(core, 0.3 * fall(distance, std.num.max(shoulder, spread) + tail))
+}
+
+priv fn spot(center: ui.canvas.Pt, degrees: f32, radius: f32) -> ui.canvas.Pt {
+    let (x, y) = point(degrees, radius)
+    ui.canvas.Pt { x: center.x + x, y: center.y + y }
+}
+
+priv fn stroke(width: f32, ink: ui.Color) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width, ink } }
+
+priv fn dot(mut c: ui.canvas.Ctx, at: ui.canvas.Pt, radius: f32, ink: ui.Color) { c.arc(at, radius / 2.0, 0.0, TURN, stroke(radius, ink)) }
+
+/// The ring, one tick per session, the light and the hand. `lifts` says how far each tick answers to the pointer on its name.
+pub fn paint(mut c: ui.canvas.Ctx, m: Motion, dial: f32, marks: [(f32, Mark)], lifts: [f32], t: mluva.theme.Colors) {
+    let center = ui.canvas.Pt { x: c.bounds.x + c.bounds.w / 2.0, y: c.bounds.y + c.bounds.h / 2.0 }
+    let quarter = TURN / 4.0
+    let from = radians(START) - quarter
+    let drawn = ease_out(m.opened / SWEEP)
+    if drawn > 0.0 { c.arc(center, dial, from, from + TURN * drawn, stroke(1.0, t.ink.with_alpha(0.24))) }
+    let turn = m.offset()
+    let shown = m.wash()
+    let light = lit(t, m.warn)
+    if m.target is .Some(_) && m.light > 0.01 {
+        // A bright line on the ring over a soft halo of the same shape.
+        let white = ui.Color.from_rgb(0xffffff, 1.0)
+        let accent = mix(t.warning, t.action, m.warn)
+        let core = if t.dark { mix(light, white, 0.45) } else { accent }
+        let glow = if t.dark { light } else { accent }
+        let steps: u64 = 28
+        let share = 0.55 * 360.0 / std.num.max(marks.len(), 1).to_f32()
+        let before = std.num.min(std.num.max(share, 12.0), 34.0) + std.num.min(std.f32.abs(m.speed) * 0.045, 40.0)
+        let span = 2.0 * before
+        for i in 0..steps {
+            let offset = (i.to_f32() + 0.5) / steps.to_f32() * span - before
+            let level = light_at(offset, marks.len(), m.speed) * m.light * shown
+            if level < 0.01 { continue }
+            let a0 = radians(m.hand + turn + offset - span / steps.to_f32() / 2.0) - quarter
+            let a1 = a0 + radians(span / steps.to_f32())
+            for w in 0..4u64 { c.arc(center, dial, a0, a1, stroke(4.0 + 4.0 * w.to_f32(), glow.with_alpha((if t.dark { 0.13 } else { 0.07 }) * level))) }
+            c.arc(center, dial, a0, a1, stroke(2.0, core.with_alpha(level)))
+        }
+    }
+    for i in 0..marks.len() {
+        let (angle, kind) = marks[i]
+        let seen = m.tick_shown(angle)
+        if seen <= 0.0 { continue }
+        let chosen = m.chosen[i]
+        let lift = lifts[i] * (1.0 - chosen)
+        let length = TICK + (CHOSEN_TICK - TICK) * chosen + 4.0 * lift
+        let width = 1.5 + chosen + 0.5 * lift
+        let rest = if kind is .Blocked { t.warning } else { t.ink }
+        let alpha: f32 = if kind is .Blocked { 0.95 } else { 0.72 + 0.28 * lift }
+        let ink = mix(light, rest, chosen).with_alpha((alpha + (1.0 - alpha) * chosen) * seen)
+        let at = angle + turn
+        match kind {
+            .Gone => {
+                dot(mut c, spot(center, at, dial - TICK / 2.0), 1.5, t.ink.with_alpha(0.4 * (1.0 - chosen) * seen))
+                if chosen > 0.0 { c.arc(spot(center, at, dial - TICK / 2.0), 2.0 + 2.0 * chosen, 0.0, TURN, stroke(1.5, light.with_alpha(chosen * seen))) }
+            }
+            .Draft => {
+                // A hollow tick: nothing can be sent there.
+                let half = (3.0 + 0.5 * chosen) / dial / TURN * 360.0
+                let line = stroke(1.0 + 0.5 * chosen, ink)
+                let (a, b) = (spot(center, at - half, dial), spot(center, at + half, dial))
+                let (d, e) = (spot(center, at - half, dial - length), spot(center, at + half, dial - length))
+                c.line(a, b, line)
+                c.line(b, e, line)
+                c.line(e, d, line)
+                c.line(d, a, line)
+            }
+            _ => {
+                c.line(spot(center, at, dial - length), spot(center, at, dial), stroke(width, ink))
+                if kind is .Working { dot(mut c, spot(center, at, dial - length - 7.0), 2.0, t.success.with_alpha(0.95 * seen)) }
+            }
+        }
+    }
+    if m.target is .Some(_) {
+        // The hand starts outside the words in the middle and ends just short of the chosen tick.
+        let (sine, cosine) = (std.f32.sin(radians(m.hand)) / 88.0, std.f32.cos(radians(m.hand)) / 22.0)
+        let start = 1.0 / std.f32.sqrt(sine * sine + cosine * cosine)
+        let end = dial - CHOSEN_TICK - HAND_GAP
+        let ink = if t.dark { light } else { mix(t.warning, t.ink, m.warn) }
+        if end > start { c.line(spot(center, m.hand + turn, start), spot(center, m.hand + turn, end), stroke(1.75, ink.with_alpha(shown))) }
+    }
+}

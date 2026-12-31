@@ -1,0 +1,126 @@
+/// The rules that keep a dictated message from going out twice, late or against the person's wish.
+namespace mluva.agent
+
+priv const AT: u64 = 5_000_000_000
+
+priv fn session(status: agents.Status) -> agents.Target {
+    agents.Target {
+        kind: .ClaudeCode, title: "Notes", session_id: "session-a", pid: 7, started: "70", status
+        inbox: .Some(agents.Inbox { entry: "/run/7.json", socket: "/run/7.sock" })
+    }
+}
+
+priv fn ready() -> State {
+    let s = State { settings: Settings { enabled: true }, wheel: mluva.wheel.State { motion: mluva.dial.Motion {} } }
+    s.wheel.entries = [session(.Idle)]
+    s.wheel.selected = .Some(session(.Idle))
+    s.tick(AT)
+    s
+}
+
+priv fn spoken(text: str) -> State {
+    let s = ready()
+    assert s.record() is .None
+    s.released()
+    s.recognized(text, "history-1")
+    s
+}
+
+/// How many messages were handed to a courier so far.
+priv fn sent(s: State) -> u64 {
+    let n: u64 = 0
+    for a in s.asks { if a is .Job(j) { if j is .Send { .. } { n += 1 } } }
+    n
+}
+
+/// Lets the window's clock run up to `until`.
+priv fn State.wait(mut s: State, until: u64) { while s.now + SECOND / 10 < until { s.tick(s.now + SECOND / 10) }; s.tick(until) }
+
+priv fn seen(status: agents.Status) -> agents.Found { agents.Found { targets: [session(status)], herdr: true, guarded: true, machine: "here", errors: [] } }
+
+test "the words go out once, two seconds after the last of them" {
+    let s = spoken("Run the tests")
+    s.wait(AT + CANCEL_NS - 1)
+    assert sent(s) == 0
+    s.wait(AT + CANCEL_NS)
+    s.wait(AT + CANCEL_NS + 1)
+    assert sent(s) == 1 && s.attempt.phase is .Submitting
+}
+
+test "a second press sends at once and the countdown does not send again" {
+    let s = spoken("Run the tests")
+    assert s.press() is .None
+    s.wait(AT + CANCEL_NS)
+    assert sent(s) == 1
+}
+
+test "keeping, editing or cancelling takes the permission back for good" {
+    for why in [Reason.Kept, Reason.Edited, Reason.Cancelled] {
+        let s = spoken("Run the tests")
+        assert s.disarm(why)
+        s.wait(AT + CANCEL_NS)
+        assert sent(s) == 0 && s.attempt.phase is .Draft(_)
+    }
+    let s = ready()
+    assert s.record() is .None
+    assert s.disarm(.Kept)
+    s.recognized("Run the tests", "history-1")
+    s.wait(AT + CANCEL_NS)
+    assert sent(s) == 0
+}
+
+test "after a sleep nobody saw the countdown, so nothing is sent" {
+    let s = spoken("Run the tests")
+    s.tick(AT + 60 * SECOND)
+    assert sent(s) == 0 && s.attempt.phase is .Draft(.Interrupted)
+}
+
+test "silence and a message that is too long stay here" {
+    assert spoken("  ").attempt.phase is .Draft(.Empty)
+    assert spoken("x".repeat(MAX_MESSAGE + 1)).attempt.phase is .Draft(.TooLong)
+}
+
+test "a session in an unknown state or one that is gone gets nothing" {
+    for found in [seen(.Unknown), agents.Found { targets: [], herdr: true, guarded: true, machine: "here", errors: [] }] {
+        let s = spoken("Run the tests")
+        s.hear(.Found(found.clone()))
+        s.wait(AT + CANCEL_NS)
+        assert sent(s) == 0 && s.attempt.phase is .Draft(.Unavailable)
+    }
+}
+
+test "a send nobody could confirm is never repeated" {
+    let s = spoken("Run the tests")
+    assert s.press() is .None
+    s.hear(.Sent { id: s.attempt.id.clone(), outcome: .Unconfirmed, message: "Unknown.", history: "history-1", word: "unconfirmed" })
+    assert s.attempt.phase is .Unconfirmed && s.reply == "Unknown."
+    s.wait(AT + 20 * SECOND)
+    let _ = s.send_draft("Run the tests")
+    let _ = s.press()
+    s.wait(AT + 40 * SECOND)
+    assert sent(s) == 1
+}
+
+test "another dictation leaves a waiting message in the history" {
+    let s = spoken("Run the tests")
+    s.make_way()
+    s.wait(AT + CANCEL_NS)
+    assert sent(s) == 0 && s.reply == "Sending stopped for a new dictation. The message is in History."
+}
+
+test "a recording for an agent ends after five minutes and stays a draft" {
+    let s = ready()
+    assert s.record() is .None
+    s.wait(AT + LONGEST_NS + 1)
+    assert s.asks[s.asks.len() - 1] is .Stop
+    s.recognized("Run the tests", "history-1")
+    assert s.attempt.phase is .Draft(.Interrupted)
+}
+
+test "keys: the agent's own must differ from each other and from the recording key" {
+    let s = Settings { enabled: true }
+    assert s.trouble("F8") is .None
+    assert s.trouble("F6") is .Some(_)
+    s.draft_key = s.agent_key.clone()
+    assert s.trouble("F8") is .Some(_)
+}

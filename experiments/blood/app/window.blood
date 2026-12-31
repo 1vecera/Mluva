@@ -16,6 +16,9 @@ pub enum Ask {
     Paste
     /// Gives a field the keyboard.
     Focus(ui.Id)
+    Agent(mluva.agent.Ask)
+    /// The settings page changed something of the agents'.
+    Tell(mluva.agent.Msg)
 }
 
 pub enum Msg {
@@ -35,6 +38,7 @@ pub enum Msg {
     Workspace(mluva.workspace.Msg)
     History(mluva.history.Msg)
     Settings(mluva.settings.Msg)
+    Agent(mluva.agent.Msg)
 }
 
 pub struct State {
@@ -59,6 +63,7 @@ pub struct State {
     pub workspace: mluva.workspace.State = mluva.workspace.State {}
     pub history: mluva.history.State = mluva.history.State {}
     pub settings: mluva.settings.State = mluva.settings.State {}
+    pub agent: mluva.agent.State
     pub asks: Vec<Ask> = []
 }
 
@@ -84,6 +89,8 @@ pub fn State.hear(mut s: State, move n: mluva.desk.News) {
             s.workspace.show(move c)
             s.page = .Workspace
         }
+        .Heard { id, text } => s.agent.recognized(text, id)
+        .Dropped => s.agent.abandon(.Interrupted)
         .Changed => s.refresh()
         .Configured(c) => {
             if s.settings.unsaved == 0 { s.settings.config = move c }
@@ -96,6 +103,22 @@ pub fn State.hear(mut s: State, move n: mluva.desk.News) {
         .Said(what) => s.say(what)
         .CopyThis { text, said } => s.asks.push(.Copy { text, said })
     }
+}
+
+/// Once per turn: a waiting message stays a draft as soon as its text is edited or no longer in view.
+pub fn State.tick(mut s: State) {
+    s.agent.busy = !(s.live.phase is .Idle | .Failed)
+    if s.live.phase is .Processing | .Idle | .Failed && s.agent.heard_start { s.agent.released(); s.agent.heard_start = false }
+    if s.live.phase is .Recording {
+        s.agent.heard_start = true
+        // This recording is not the agent's, so a message that still waits stays a draft.
+        if !(s.agent.attempt.phase is .Nothing | .Recording | .Finalizing) { s.agent.make_way() }
+    }
+    if s.agent.attempt.phase is .Grace { .. } {
+        if s.workspace.changed_ns > 0 { let _ = s.agent.disarm(.Edited) } else if !(s.page is .Workspace) || s.workspace.open.id != s.agent.attempt.history { let _ = s.agent.disarm(.Kept) }
+    }
+    s.agent.tick(s.now_ns)
+    while (try s.agent.asks.remove(0)) is .Ok(ask) { s.asks.push(.Agent(move ask)) }
 }
 
 pub struct Command { title: str, words: str, keys: str, icon: str }
@@ -254,9 +277,10 @@ pub fn draw(mut v: ui.View<Msg>, s: State) {
                         match s.page {
                             .Workspace => v.scope("workspace", .Workspace) { mut v => mluva.workspace.draw(mut v, l, s.workspace, s.live, s.now_ns) }
                             .History => v.scope("history", .History) { mut v => mluva.history.draw(mut v, l, s.history, s.rows, s.more, s.search) }
-                            .Settings => v.scope("settings", .Settings) { mut v => mluva.settings.draw(mut v, l, s.settings) }
+                            .Settings => v.scope("settings", .Settings) { mut v => mluva.settings.draw(mut v, l, s.settings, s.agent) }
                         }
                     }
+                    if s.page is .Workspace { v.scope("agent", .Agent) { mut v => mluva.agent.draw(mut v, l, s.agent) } }
                     dock(mut v, s)
                 }
             }
@@ -316,6 +340,7 @@ pub fn update(mut s: State, move m: Msg) {
             .More => update(mut s, .More)
             other => mluva.history.update(mut s.history, move other, mut s.asks)
         }
+        .Agent(m) => mluva.agent.update(mut s.agent, move m, s.workspace.editor.words())
         .Settings(m) => mluva.settings.update(mut s.settings, move m, s.now_ns, mut s.asks)
     }
 }

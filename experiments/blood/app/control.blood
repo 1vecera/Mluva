@@ -7,7 +7,7 @@ pub enum Command { Press, Release, Toggle, Cancel, Quit }
 
 /// What to bring up in the main window.
 @derive(Copy, Eq, Show)
-pub enum Place { Window, History, Settings, Commands }
+pub enum Place { Window, History, Settings, Commands, Agent }
 
 @derive(Copy, Eq, Show)
 pub enum Order { Record(Command), Bring(Place) }
@@ -23,6 +23,7 @@ pub fn parse(word: str) -> Option<Order> {
         "history" => .Some(.Bring(.History))
         "settings" => .Some(.Bring(.Settings))
         "commands" => .Some(.Bring(.Commands))
+        "agent" => .Some(.Bring(.Agent))
         _ => .None
     }
 }
@@ -39,9 +40,9 @@ pub fn send(word: str) needs { std.sys.Env, std.os.Libc } fails { std.os.Errno }
 /// A key records for the field in front, so its words may be pasted there.
 priv fn order(c: Command) -> mluva.engine.Order {
     match c {
-        .Press => .Press { paste: true }
+        .Press => .Press(.Field)
         .Release => .Release
-        .Toggle => .Toggle { paste: true }
+        .Toggle => .Toggle(.Field)
         .Cancel => .Cancel
         .Quit => .Quit
     }

@@ -1,0 +1,107 @@
+/// Local sockets with a time limit on every step, and Herdr's one-line questions and answers.
+namespace agents
+
+/// Why something could not be done, as a sentence for the person.
+@derive(Eq) pub struct Error { message: str }
+
+/// Nothing trustworthy answered at a socket.
+@derive(Copy) priv struct Refused {}
+
+priv const SECOND: u64 = 1_000_000_000
+/// How often a wait looks whether it should stop.
+priv const SLICE_MS: i32 = 50
+priv const MAX_ANSWER: u64 = 1_048_576
+
+priv const UNAVAILABLE: str = "Herdr is unavailable. Your message stays in Mluva."
+priv const NOT_OURS: str = "Choose a local Herdr socket owned by your account and not writable by others."
+
+/// Connects to a local socket and keeps the connection only if this account answers there and, when
+/// `pid` is not 0, exactly that process.
+priv fn connect_own(path: str, pid: u64) -> std.os.Fd needs { std.os.Libc } fails { Refused } {
+    let .Ok(fd) = (try std.os.unix_connect_nonblocking(path)) else { fail Refused {} }
+    errdefer std.os.close_quiet(move fd)
+    let .Ok(peer) = (try std.os.unix_peer(fd)) else { fail Refused {} }
+    let process = (peer.pid() ?? 0).to_u64()
+    if peer.uid() != user() || (pid != 0 && process != pid) { fail Refused {} }
+    fd
+}
+
+/// Waits until the socket can be read or written; false once `deadline` has passed or `stop` is set.
+priv fn ready(fd: std.os.Fd, events: i16, deadline: u64, stop: std.sync.Atomic<bool>) -> bool needs { std.os.Libc, std.sys.Clock } {
+    while !stop.load(.Relaxed) && std.sys.Clock.now() < deadline {
+        let batch = std.os.poll_batch_fd(fd.borrow(), events)
+        let polled = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), SLICE_MS)
+        if polled is .Ok(count) { if count > 0 { return true } }
+    }
+    false
+}
+
+/// Writes `bytes` once and returns how many went out; fewer than all means the rest never will.
+priv fn write_once(fd: std.os.Fd, bytes: [u8], deadline: u64, stop: std.sync.Atomic<bool>) -> u64 needs { std.os.Libc, std.sys.Clock } {
+    let sent: u64 = 0
+    while sent < bytes.len && ready(fd, std.os.POLLOUT, deadline, stop) {
+        let written = try std.os.send(fd, bytes[sent..bytes.len])
+        match written { .Ok(count) => { if count == 0 { return sent }; sent += count }, .Err(e) => if !again(e) { return sent } }
+    }
+    sent
+}
+
+/// True for a wait that was interrupted rather than a broken connection.
+priv fn again(e: std.os.Errno) -> bool { e.code == std.os.EAGAIN || e.code == std.os.EINTR }
+
+/// Says that nothing more follows.
+priv fn end_writing(fd: std.os.Fd) needs { std.os.Libc } {
+    // The message is already out; a session that closed first has read it.
+    let _told = (try std.os.shutdown_write(fd)).is_ok()
+}
+
+/// One line without its end; `.None` when it does not arrive whole in time.
+priv fn read_line(fd: std.os.Fd, deadline: u64, stop: std.sync.Atomic<bool>) -> Option<str> needs { std.os.Libc, std.sys.Clock } {
+    let line = std.bytes.Bytes.new()
+    let block = Vec.filled(65_536, 0u8)
+    while line.len() <= MAX_ANSWER && ready(fd, std.os.POLLIN, deadline, stop) {
+        let got = try std.os.recv(fd, mut block)
+        match got {
+            .Ok(count) => {
+                if count == 0 { return .None }
+                for i in 0..count {
+                    if block[i] == '\n' {
+                        line.push_bytes(block[0..i])
+                        return (try line.to_str()).ok()
+                    }
+                }
+                line.push_bytes(block[0..count])
+            },
+            .Err(e) => if !again(e) { return .None },
+        }
+    }
+    .None
+}
+
+/// Asks a Herdr server one question and returns its whole answer, which holds `result` or `error`.
+priv fn ask(path: str, method: str, params: std.json.Value, seconds: u64, stop: std.sync.Atomic<bool>) -> std.json.Value
+needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { Error } {
+    if !std.path.is_abs(path) || !own_entry(path, .Socket, 0o022) { fail Error { message: NOT_OURS.clone() } }
+    let deadline = std.sys.Clock.now() + seconds * SECOND
+    let .Ok(id) = (try std.Uuid.v4()) else { fail Error { message: UNAVAILABLE.clone() } }
+    let o = std.json.object()
+    o.push("id", .Str { value: id.text() })
+    o.push("method", .Str { value: method.clone() })
+    o.push("params", params)
+    let .Ok(fd) = (try connect_own(path, 0)) else { fail Error { message: UNAVAILABLE.clone() } }
+    defer std.os.close_quiet(move fd)
+    let question = "${o.finish().encode()}\n"
+    let sent = write_once(fd, std.bytes.of_str(question), deadline, stop)
+    let answer = if sent == question.len() { read_line(fd, deadline, stop) } else { Option.None<str> }
+    let .Some(line) = answer else { fail Error { message: UNAVAILABLE.clone() } }
+    let .Ok(value) = (try std.json.Value.parse(line)) else { fail Error { message: "Herdr returned an invalid response." } }
+    if field(value, "id") != id.text() { fail Error { message: "Herdr returned a response for a different request." } }
+    value
+}
+
+/// A question's parameters, all texts.
+priv fn texts(pairs: [(str, str)]) -> std.json.Value {
+    let o = std.json.object()
+    for pair in pairs { o.push(pair.0, .Str { value: pair.1.clone() }) }
+    o.finish()
+}

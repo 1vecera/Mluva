@@ -41,6 +41,11 @@ pub struct Conversation {
 
 pub enum Ask {
     Finished(mluva.engine.Take)
+    /// A recording ended without words to work on.
+    Dropped
+    /// What became of a conversation's text at its agent.
+    Outcome { id: str, outcome: str }
+    Step { session: str, event: store.RouteEvent, route: store.Route, seconds: f64 }
     Recent { query: str, limit: i64 }
     Open(str)
     SaveText { id: str, text: str }
@@ -73,6 +78,9 @@ pub enum Ask {
 pub enum News {
     Rows { rows: Vec<Row>, more: bool }
     Opened(Conversation)
+    /// The words of a recording for an agent, saved as conversation `id`.
+    Heard { id: str, text: str }
+    Dropped
     /// The list changed; ask for it again.
     Changed
     Configured(store.Config)
@@ -212,8 +220,27 @@ priv fn policy(c: store.Config) -> str {
 
 priv fn some(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text.clone()) } }
 
+/// Notes how long the steps of a dictation took, and how recognition ended. No text goes there.
+priv fn Desk.time(mut d: Desk, t: mluva.engine.Take, delivery_ms: Option<i64>) needs { std.sys.Fs, std.sys.Clock } fails { store.Error } {
+    if t.config.incognito_mode || !t.retry.is_empty() { return }
+    let service: store.Provider = match t.config.transcription_provider {
+        "microsoft" => .MicrosoftMai, "xai" => .XaiGrok, "mistral" => .MistralVoxtral, "local" => .Local, "litellm" => .Litellm
+        _ => store.Provider.scribe(t.config.transcription_model)
+    }
+    let ended: store.Outcome = if t.heard is .Err(_) { .Failed } else if t.fallback is .Some(_) { .SafeFallback } else { .Completed }
+    d.ledger.record(t.session, "dictation", .Capture, .Pipewire, .Completed, t.spoken_ms.to_f64() / 1_000.0)?
+    d.ledger.record(t.session, "dictation", .Recognition, service, ended, t.recognition_ms.to_f64() / 1_000.0)?
+    if delivery_ms is .Some(ms) { d.ledger.record(t.session, "dictation", .Delivery, .Desktop, .Completed, ms.to_f64() / 1_000.0)? }
+}
+
+/// Deletes what is older than the settings keep.
+priv fn Desk.prune(mut d: Desk, config: store.Config) needs { std.sys.Fs, std.sys.Clock } fails { store.Error } {
+    let days = config.retention_days()?
+    if days > 0 { let _ = d.history.prune(days, [], std.sys.Clock.wall())? }
+}
+
 /// Writes one recording into the history. `text` is what was delivered.
-priv fn Desk.keep(mut d: Desk, t: mluva.engine.Take, heard: speech.Heard, text: str, outcome: str, keep_audio: bool) -> store.Entry
+priv fn Desk.keep(mut d: Desk, t: mluva.engine.Take, heard: speech.Heard, text: str, outcome: str, keep_audio: bool, delivery_ms: i64) -> store.Entry
 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { store.Error } {
     if !keep_audio { std.os.unlink_quiet(t.file) }
     d.history.add(store.NewEntry {
@@ -223,7 +250,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { store.E
         retained_audio_path: if keep_audio { some(t.file) } else { .None }
         audio_retention_policy: .Some(policy(t.config))
         recognition_route: .Some(t.route.clone()), recognition_fallback_reason: t.fallback.clone()
-        recognition_ms: .Some(t.recognition_ms), enhancement_ms: .Some(0), delivery_ms: .Some(0)
+        recognition_ms: .Some(t.recognition_ms), enhancement_ms: .Some(0), delivery_ms: .Some(delivery_ms)
     })?
 }
 
@@ -233,28 +260,47 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
     let keep_good = !t.config.incognito_mode && t.config.audio_retention_policy.should_retain(true)
     let heard = match t.heard {
         .Err(e) => {
-            if !t.config.incognito_mode { let _ = d.keep(t, speech.Heard {}, "", "recognition-failed", keep_failed)? }
+            let _ = try d.time(t, .None)
+            if !t.config.incognito_mode { let _ = d.keep(t, speech.Heard {}, "", "recognition-failed", keep_failed, 0)? }
             let rest = if keep_failed { "The recording is kept in History to try again." } else { "The recording was erased." }
             let _ = news.send(.Said("Recognition failed: ${e.message} $rest"))
+            let _ = news.send(.Dropped)
             let _ = news.send(.Changed)
             return
         }
         .Ok(h) => speech.Heard { text: h.text.clone(), language: h.language.clone(), id: h.id.clone() }
     }
+    // Words for an agent, or only for Mluva, touch neither the clipboard nor another window.
+    let kept = t.goal is .Agent | .Keep && t.conversation.is_empty()
     if heard.text.trim().is_empty() {
-        if !keep_good { std.os.unlink_quiet(t.file) }
-        let _ = news.send(.Said("No speech detected. Ready when you are."))
+        if kept && keep_failed { let _ = d.keep(t, heard, "", "no-speech", true, 0)? } else { std.os.unlink_quiet(t.file) }
+        let _ = news.send(if t.goal is .Agent { .Heard { id: "", text: "" } } else { .Said(if kept { "No speech was recognised. Nothing was sent or copied." } else { "No speech detected. Ready when you are." }) })
+        if kept { let _ = news.send(.Changed) }
         return
     }
     let text = d.prepared(t.config, heard.text)
+    if kept {
+        let id = ""
+        if t.config.incognito_mode {
+            std.os.unlink_quiet(t.file)
+            let _ = news.send(.Opened(Conversation { title: "Incognito dictation", text: text.clone(), raw: heard.text.clone() }))
+        } else {
+            let _ = try d.time(t, .None)
+            id = d.keep(t, heard, text, "ready", keep_good, 0)?.identifier.clone()
+            let _ = news.send(.Opened(d.conversation(id)?))
+        }
+        let _ = news.send(if t.goal is .Agent { .Heard { id, text } } else { .Said("Transcript kept in Mluva. Nothing was sent or copied.") })
+        let _ = news.send(.Changed)
+        return
+    }
     if t.config.incognito_mode {
-        let sent = deliver(text, t.paste)
+        let sent = deliver(text, t.goal is .Field)
         let _ = news.send(.Opened(Conversation { title: "Incognito dictation", text, raw: heard.text.clone() }))
         let _ = news.send(.Said(sent.said.clone()))
         return
     }
     if !t.conversation.is_empty() {
-        let entry = d.keep(t, heard, text, "ready", keep_good)?
+        let entry = d.keep(t, heard, text, "ready", keep_good, 0)?
         match try d.history.append_recording(t.conversation, entry) {
             .Ok(whole) => {
                 let sent = deliver(whole, false)
@@ -266,10 +312,13 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
         let _ = news.send(.Changed)
         return
     }
-    let sent = deliver(text, t.paste)
+    let from = std.sys.Clock.now()
+    let sent = deliver(text, t.goal is .Field)
+    let took = ((std.sys.Clock.now() - from) / 1_000_000).to_i64()
+    let _ = try d.time(t, .Some(took))
     let said = sent.said.clone()
     if t.fallback is .Some(why) { said = "$said ${fallback_words(why, store.scribe_display_name(t.config.transcription_model))}" }
-    match try d.keep(t, heard, text, sent.outcome, keep_good) {
+    match try d.keep(t, heard, text, sent.outcome, keep_good, took) {
         .Ok(entry) => { let _ = news.send(.Opened(d.conversation(entry.identifier)?)) }
         .Err(e) => said = "$said Local history could not be saved: ${e.text()}"
     }
@@ -311,6 +360,17 @@ priv fn Desk.answer(mut d: Desk, ask: Ask, config: std.sync.Mutex<store.Config>,
 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, words.LocalTime } fails { store.Error } {
     match ask {
         .Finished(t) => if t.retry.is_empty() { d.finish(t, news)? } else { d.finish_retry(t, news)? }
+        .Dropped => { let _ = news.send(.Dropped) }
+        .Outcome { id, outcome } => {
+            let e = d.history.find(id)?
+            if e.delivery_outcome == outcome { return }
+            d.history.mark_delivered(id, e.delivered_text, outcome, e.retained_audio_path is .Some(_), .None)?
+            let _ = news.send(.Changed)
+        }
+        .Step { session, event, route, seconds } => {
+            let secret = config.with { mut c => c.incognito_mode }
+            if !secret { d.ledger.record_route(session, event, route, seconds)? }
+        }
         .Recent { query, limit } => {
             let clock = config.with { mut c => c.time_format.clone() }
             let found = d.history.search(query, limit + 1, .None)?
@@ -390,6 +450,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
             next.validate()?
             store.save(d.paths.settings_file(), next)?
             config.with { mut c => c = next.clone() }
+            d.prune(next)?
             let _ = news.send(.Configured(next.clone()))
         }
     }
@@ -406,6 +467,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
             paths: paths.clone()
         }
         defer desk.close()
+        let _ = try desk.prune(config.with { mut c => c.clone() })
         while (try asks.recv()) is .Ok(ask) {
             if (try desk.answer(ask, config, news)) is .Err(e) { let _ = news.send(.Said(e.text())) }
             let _ = try std.os.write_all(bell, [1])

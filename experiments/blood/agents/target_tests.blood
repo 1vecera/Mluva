@@ -1,0 +1,121 @@
+/// The cases of `rust/mluva-core/tests/agent_target.rs`.
+namespace agents
+
+priv const GUARD: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+priv fn pane(id: str, guard: str) -> Option<Pane> { .Some(Pane { socket: "/run/user/fixture/herdr.sock", epoch: "epoch", id: id.clone(), guard: guard.clone() }) }
+
+priv fn in_herdr() -> Target {
+    Target {
+        herdr: pane("w1:p2", GUARD), name: "builder", kind: .CodexCli, project: "/synthetic/project", status: .Idle,
+        session_id: "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+    }
+}
+
+priv fn outside() -> Target {
+    Target { name: "notes-3f", title: "Synthetic notes", kind: .ClaudeCode, project: "/synthetic/notes", status: .Idle, session_id: "session-a", pid: 4_100 }
+}
+
+priv fn with_inbox() -> Target {
+    Target { inbox: .Some(Inbox { entry: "/fixture/sessions/4100.json", socket: "/fixture/cc-socks/4100.sock" }), ..outside() }
+}
+
+test "kinds keep Herdr's names" {
+    for kind in [Kind.ClaudeCode, .ClaudeDesktop, .CodexCli, .CodexDesktop, .Antigravity, .OpenCode] { assert Kind.from_id(kind.id()) == kind }
+    for name in ["claude_code", "claude-code"] { assert Kind.from_herdr(name) == .ClaudeCode }
+    for name in ["agy", "antigravity-cli", "antigravity_cli"] { assert Kind.from_herdr(name) == .Antigravity }
+    for name in ["open-code", "opencode2"] { assert Kind.from_herdr(name) == .OpenCode }
+    for name in ["shell", "future_agent", "claude_desktop"] { assert Kind.from_herdr(name) == .Unknown }
+}
+
+test "deliveries are ordered and name their history outcome" {
+    assert Delivery.Send > .Queue && Delivery.Queue > .Prefill && Delivery.Prefill > .DraftOnly
+    assert Delivery.Send.outcome() == "sent" && Delivery.Queue.outcome() == "queued"
+    assert Delivery.Prefill.outcome() == "prefilled" && Delivery.DraftOnly.outcome() == "draft-kept"
+}
+
+test "Herdr sends only with its guard and never answers a waiting prompt" {
+    for status in [Status.Idle, .Done, .Working] { assert Target { status, ..in_herdr() }.can_receive() }
+    for status in [Status.Blocked, .Unknown] { assert !Target { status, ..in_herdr() }.can_receive() }
+    let unguarded = Target { herdr: pane("w1:p2", ""), ..in_herdr() }
+    assert unguarded.draft_only() && !unguarded.can_receive()
+    assert unguarded.hint() == .Some("Draft only: Herdr can't send to it now")
+    assert outside().hint() == .Some("Draft only: this session has no inbox")
+    assert Target { kind: .OpenCode, ..outside() }.hint() == .Some("Draft only: this session has no queue")
+    assert Target { kind: .CodexCli, ..outside() }.hint() == .Some("Draft only: nothing can reach it")
+    let missing = Target { missing: true, ..in_herdr() }
+    assert !missing.can_receive() && !missing.draft_only()
+    assert !Target { kind: .Unknown, ..in_herdr() }.can_receive()
+}
+
+test "a replaced or restarted session never matches a remembered choice" {
+    let chosen = Target { pid: 4_200, started: "123456", ..in_herdr() }
+    assert chosen.same_instance(Target { title: "Renamed", status: .Working, ..chosen.clone() })
+    assert chosen.same_instance(Target { herdr: pane("w1:p2", ""), ..chosen.clone() })
+    assert chosen.same_instance(Target { herdr: .None, ..chosen.clone() })
+    assert !chosen.same_instance(Target { session_id: "another", ..chosen.clone() })
+    assert !chosen.same_instance(Target { pid: 4_300, ..chosen.clone() })
+    assert !chosen.same_instance(Target { started: "999999", ..chosen.clone() })
+    assert !chosen.same_instance(Target { kind: .CodexDesktop, ..chosen.clone() })
+    let bare = Target { kind: .CodexCli, herdr: pane("w2:p1", "") }
+    let other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    assert bare.same_instance(bare)
+    assert !bare.same_instance(Target { herdr: pane("w2:p2", ""), ..bare.clone() })
+    assert !bare.same_instance(Target { herdr: pane("w2:p1", GUARD), ..bare.clone() })
+    assert !bare.same_instance(outside())
+    let guarded = Target { herdr: pane("w2:p1", GUARD), ..bare.clone() }
+    assert guarded.same_instance(guarded) && !guarded.same_instance(Target { herdr: pane("w2:p1", other), ..bare.clone() })
+}
+
+test "the inbox and Antigravity's queue wait behind a prompt and never outrank Herdr" {
+    let session = with_inbox()
+    assert session.route() == .ClaudeInbox && session.delivery() == .Queue && session.can_receive()
+    assert session.hint() == .Some("Arrives as a message from another Claude session")
+    let blocked = Target { status: .Blocked, ..with_inbox() }
+    assert blocked.can_receive() && blocked.hint() == .Some("Waits behind its prompt, as a message from another Claude session")
+    assert !Target { status: .Unknown, ..with_inbox() }.can_receive()
+    assert Target { herdr: pane("w1:p2", GUARD), ..with_inbox() }.route() == .Herdr
+    assert Target { herdr: pane("w1:p2", ""), ..with_inbox() }.route() == .ClaudeInbox
+    assert Target { kind: .ClaudeDesktop, ..with_inbox() }.route() == .ClaudeInbox
+    assert Target { kind: .CodexCli, ..with_inbox() }.route() == .DraftOnly
+    let agy = Target { kind: .Antigravity, presence: "/fixture/x.lock", ..outside() }
+    assert agy.route() == .AntigravityQueue && agy.hint() == .Some("Arrives as a message in Antigravity's queue")
+}
+
+test "places and locators tell sessions apart" {
+    assert in_herdr().locator() == "w1:p2" && in_herdr().place() == "Herdr w1:p2" && in_herdr().place_to_check() == "Herdr"
+    assert outside().locator() == "notes-3f" && outside().place() == "terminal"
+    let tmux = Target { host: .Tmux("work:@3.%7"), ..outside() }
+    assert tmux.locator() == "work:@3.%7" && tmux.place() == "tmux work:@3.%7"
+    assert Target { title: "", ..outside() }.locator() == "pid 4100"
+    assert in_herdr().whereabouts() == "Codex CLI · w1:p2 · Herdr builder · project"
+    assert outside().whereabouts() == "Claude Code · notes-3f · terminal · notes"
+    assert in_herdr().answers_to("builder") && in_herdr().answers_to("w1:p2") && outside().answers_to("session-a")
+    assert !outside().answers_to("Synthetic notes") && !Target { session_id: "", ..outside() }.answers_to("")
+}
+
+test "only the new Herdr names another machine" {
+    let on = Target { herdr: .Some(Pane { epoch: "core:fixture", id: "remote-box/t9" }), ..outside() }
+    assert on.machine() == "remote-box" && on.locator() == "remote-box/t9"
+    assert Target { herdr: .Some(Pane { epoch: "core:fixture", id: "t9" }) }.machine() == ""
+    assert Target { herdr: .Some(Pane { epoch: "core:fixture", id: "/t9" }) }.machine() == ""
+    assert Target { herdr: pane("left/right", "") }.machine() == ""
+}
+
+test "the status sentence claims nothing about a turn" {
+    assert outside().status_sentence() == "Synthetic notes is ready for your next message."
+    assert Target { status: .Blocked, ..in_herdr() }.status_sentence() == "builder needs your attention in Herdr before it can continue."
+    assert Target { title: "«»", status: .Done, ..outside() }.status_sentence() == "Your agent has finished a turn; open its session to review the result."
+}
+
+test "a saved choice keeps the installed app's shape" {
+    let saved = std.json.Value.parse(in_herdr().saved())?
+    assert field(saved, "pane_id") == "w1:p2" && field(saved, "guard") == GUARD && field(saved, "kind") == "codex"
+    assert Target.from_saved(in_herdr().saved()) == .Some(in_herdr())
+    assert Target.from_saved(with_inbox().saved()) == .Some(outside())
+    let chat = Target.from_saved(new_chat().saved()) ?? Target {}
+    assert chat.route() == .ClaudeNewChat && chat.same_instance(new_chat()) && !chat.same_instance(outside())
+    let newer = Target.from_saved("{\"name\":\"x\",\"kind\":\"codex_desktop\",\"future\":{\"nested\":true}}") ?? Target {}
+    assert newer.kind == .CodexDesktop && newer.herdr.is_none()
+    assert Target.from_saved("not JSON").is_none()
+}
