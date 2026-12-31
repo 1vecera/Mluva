@@ -16,11 +16,7 @@ pub fn parse(word: str) -> Option<Command> {
     }
 }
 
-/// `$XDG_RUNTIME_DIR` is private to the user, so the socket is too.
-pub fn path() -> str needs { std.sys.Env } {
-    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
-    "$dir/mluva-blood.sock"
-}
+pub fn path() -> str needs { std.sys.Env } { "${mluva.platform.runtime_dir()}/mluva-blood.sock" }
 
 /// Sends one command to the running app.
 pub fn send(word: str) needs { std.sys.Env, std.os.Libc } fails { std.os.Errno } {

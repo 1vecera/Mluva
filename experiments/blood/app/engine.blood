@@ -16,7 +16,7 @@ pub struct Settings {
     pub endpoint: str = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
     pub language: str = "auto"
     pub model: str = "scribe_v3_live"
-    /// The PipeWire source; empty means the system default.
+    /// The sound source; empty means the system default.
     pub microphone: str = ""
 }
 
@@ -43,14 +43,9 @@ priv fn show(state: std.sync.Mutex<Shown>, bell: std.os.Fd, change: (mut Shown) 
 }
 
 priv fn record(settings: Settings) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command("pw-record")
-    cmd.args = ["--rate", "16000", "--channels", "1", "--format", "s16", "--latency", "20ms"]
-    if !settings.microphone.is_empty() {
-        cmd.args.push("--target")
-        cmd.args.push(settings.microphone.clone())
+    let .Some(cmd) = mluva.platform.recorder(settings.microphone) else {
+        fail std.sys.IoError { kind: .NotFound, path: "sound recorder" }
     }
-    cmd.args.push("--raw")
-    cmd.args.push("-")
     std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
     })?
@@ -88,6 +83,9 @@ priv fn dictate(
         loop {
             pcm.clear()
             let _ = try mic.read_stdout_within(mut pcm, CHUNK_NS)
+            if pcm.is_empty() && !((try mic.try_wait()) is .Ok(.None)) {
+                fail speech.Error { message: "The microphone stopped." }
+            }
             if !pcm.is_empty() { session.send(pcm.view_of(), false)? }
             hear(mut session, mut words, 0)?
             let loud = level(pcm.view_of())
@@ -146,7 +144,7 @@ needs { std.os.Libc, std.sys.Process, std.sys.Clock, speech.Socket } {
             .Press | .Toggle => match try dictate(settings, key, commands, state, bell, mut quit) {
                 .Ok(.Some(text)) => {
                     show(state, bell) { mut s => s.phase = .Idle }
-                    if !text.trim().is_empty() { let _ = mluva.deliver.insert(text) }
+                    if !text.trim().is_empty() { if mluva.platform.copy(text) { let _ = mluva.platform.paste() } }
                 }
                 .Ok(.None) => show(state, bell) { mut s => s.phase = .Idle }
                 .Err(speech.Error { message: why }) => {

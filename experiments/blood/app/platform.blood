@@ -1,0 +1,57 @@
+/// Everything that differs between operating systems. The rest of the app is plain Blood and Blood's `ui`,
+/// so a new system needs an answer to each function here and nothing else.
+namespace mluva.platform
+
+/// The command that writes raw 16 kHz mono 16-bit sound to its output, or `.None` where capture is not written yet.
+pub fn recorder(microphone: str) -> Option<std.sys.Command> {
+    match std.os.target() {
+        .Linux => {
+            let cmd = std.sys.command("pw-record")
+            cmd.args = ["--rate", "16000", "--channels", "1", "--format", "s16", "--latency", "20ms"]
+            if !microphone.is_empty() {
+                cmd.args.push("--target")
+                cmd.args.push(microphone.clone())
+            }
+            cmd.args.push("--raw")
+            cmd.args.push("-")
+            .Some(cmd)
+        }
+        _ => .None
+    }
+}
+
+/// `wl-copy` keeps running to serve the clipboard, so its output must not be captured.
+priv fn feed(program: str, args: [str], input: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.to_vec()
+    let done: Result<std.sys.Exit, std.sys.IoError> = try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true
+        })?
+        let _ = try child.write_all(std.bytes.of_str(input))
+        child.close_stdin()
+        std.sys.IoChild.wait(move child)?
+    }
+    done is .Ok(.Code { code: 0 })
+}
+
+/// Puts text on the clipboard.
+pub fn copy(text: str) -> bool needs { std.sys.Process } {
+    match std.os.target() {
+        .MacOs => feed("pbcopy", [], text)
+        _ => feed("wl-copy", ["--type", "text/plain;charset=utf-8"], text)
+    }
+}
+
+/// Presses the system's paste key once in the focused window.
+pub fn paste() -> bool needs { std.sys.Process } {
+    match std.os.target() {
+        .MacOs => feed("osascript", ["-e", "tell application \"System Events\" to keystroke \"v\" using command down"], "")
+        _ => feed("wtype", ["-M", "ctrl", "-k", "v", "-m", "ctrl"], "")
+    }
+}
+
+/// The private folder for the control socket.
+pub fn runtime_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("XDG_RUNTIME_DIR") ?? (std.sys.Env.var("TMPDIR") ?? "/tmp")
+}
