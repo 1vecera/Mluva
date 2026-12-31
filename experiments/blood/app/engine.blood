@@ -275,7 +275,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
 }
 
 /// Recognises a kept recording again; the desk replaces the words of its history entry.
-priv fn retry(a: Shared, bell: std.os.Fd, id: str, file: str) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+priv fn retry(a: Shared, bell: std.os.Fd, id: str, file: str) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, speech.Socket } {
     show(a, bell) { mut s =>
         s.phase = .Processing
         s.preview = ""

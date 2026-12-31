@@ -239,3 +239,16 @@ pub fn page<Msg>(mut v: ui.View<Msg>, key: str, width: f32, body: |mut ui.View<M
         v.col("column", ui.Box { max_w: width, gap: 14.0 }, body)
     }
 }
+
+/// A sheet over the window with everything behind it dimmed. A click beside it sends `away`.
+pub fn sheet<Msg>(mut v: ui.View<Msg>, l: Look, key: str, move away: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let veil = v.style(ui.Style { bg: .Some(l.c.canvas.with_alpha(0.55)), overlay: true, fade_enter: true, ..ui.Style.plain() })
+    v.col(key, ui.Box { style: veil, h: .Fill, align: .Center, pad: ui.Insets { left: 16.0, top: 56.0, right: 16.0, bottom: 16.0 } }) { mut v =>
+        v.on_click(move away)
+        let paper = v.style(ui.Style { bg: .Some(l.c.surface.with_alpha(0.97)), border: .Some(l.wash(0.16)), border_w: 1.0, radius: 4.0, shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.2, ..ui.Style.plain() })
+        v.col("sheet", ui.Box { style: paper, max_w: 560.0, gap: 6.0, pad: ui.Insets.all(10.0) }) { mut v =>
+            v.describe_dialog()
+            body(mut v)
+        }
+    }
+}

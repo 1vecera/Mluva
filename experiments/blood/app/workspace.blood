@@ -7,6 +7,12 @@ pub struct State {
     pub editor: mluva.editor.State = mluva.editor.State {}
     /// The title while it is being changed.
     pub title: Option<str> = .None
+    /// Whether the conversation's actions are folded out.
+    pub actions: bool = false
+    /// What is looked for while a conversation to merge with is chosen.
+    pub merging: Option<str> = .None
+    pub targets: Vec<mluva.desk.Row> = []
+    pub deleting: bool = false
 }
 
 pub enum Msg {
@@ -17,12 +23,22 @@ pub enum Msg {
     Continue
     CopyPath
     Copy
+    Actions
+    Merge
+    FindTarget(str)
+    MergeInto(str)
+    Delete
+    DeleteNow
+    CloseSheet
 }
 
 pub fn State.show(mut s: State, move c: mluva.desk.Conversation) {
     s.editor = mluva.editor.State.of(c.text)
     s.open = move c
     s.title = .None
+    s.actions = false
+    s.merging = .None
+    s.deleting = false
 }
 
 priv fn heading(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
@@ -40,7 +56,48 @@ priv fn heading(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
             v.button_box("title", if s.open.title.len() > 0 { s.open.title } else { "Untitled" }, .Fill, .Hug, st, .EditTitle)
             v.describe_click_label("Rename conversation")
             mluva.look.button(mut v, l, "continue", "Continue recording", .Plain, .Continue)
+            mluva.look.icon_button(mut v, l, "more", mluva.icon.MORE, "Conversation actions", s.actions, .Actions)
+        }
+    }
+    if s.actions {
+        v.row("actions", ui.Box { gap: 4.0, justify: .End }) { mut v =>
             mluva.look.button(mut v, l, "path", "Copy as path", .Plain, .CopyPath)
+            mluva.look.button(mut v, l, "merge", "Merge with…", .Plain, .Merge)
+            mluva.look.icon_text_button(mut v, l, "delete", mluva.icon.TRASH, "Delete…", .Danger, .Delete)
+        }
+    }
+}
+
+/// The questions that lie over the window: which conversation to merge with, and whether to delete this one.
+pub fn sheets(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+    if s.merging is .Some(query) {
+        mluva.look.sheet(mut v, l, "merge", .CloseSheet) { mut v =>
+            mluva.look.heading(mut v, l, "title", "Merge conversations", .Title)
+            mluva.look.text(mut v, l, "about", "Choose the chat to keep. “${s.open.title}” is added after it, using its title. Originals and saved rewrites are kept. This cannot be undone.", .Small)
+            mluva.look.field(mut v, l, "query", "Find a conversation", query, .Fill, { move t => .FindTarget(move t) })
+            v.key(.Escape, ui.Mods {}, .CloseSheet)
+            v.scroll("targets", ui.Box { h: .Fixed(320.0), gap: 2.0 }) { mut v =>
+                for i in 0..s.targets.len() {
+                    let row = s.targets[i]
+                    let st = v.style(ui.Style { hover_bg: .Some(l.wash(0.065)), radius: mluva.look.RADIUS, pad: ui.Insets.xy(10.0, 6.0), ..ui.Style.plain() })
+                    v.col(row.id, ui.Box { style: st, gap: 1.0 }) { mut v =>
+                        v.on_click(.MergeInto(row.id.clone()))
+                        mluva.look.clipped(mut v, l, "title", row.title, .Body)
+                        mluva.look.clipped(mut v, l, "when", row.when, .Small)
+                    }
+                }
+                if s.targets.is_empty() { mluva.look.text(mut v, l, "none", "No other matching conversations", .Quiet) }
+            }
+        }
+    } else if s.deleting {
+        mluva.look.sheet(mut v, l, "delete", .CloseSheet) { mut v =>
+            mluva.look.heading(mut v, l, "title", "Delete conversation?", .Title)
+            mluva.look.text(mut v, l, "about", "Its original, saved rewrites and retained recovery audio will be permanently deleted.", .Body)
+            v.key(.Escape, ui.Mods {}, .CloseSheet)
+            v.row("answer", ui.Box { gap: 4.0, justify: .End }) { mut v =>
+                mluva.look.button(mut v, l, "keep", "Cancel", .Plain, .CloseSheet)
+                mluva.look.button(mut v, l, "delete", "Delete", .Danger, .DeleteNow)
+            }
         }
     }
 }
@@ -95,6 +152,29 @@ pub fn update(mut s: State, move m: Msg, mut asks: Vec<mluva.window.Ask>) {
         }
         .Copy => asks.push(.Copy { text: s.editor.words(), said: "Copied. Paste in the target application." })
         .Continue => asks.push(.Continue(s.open.id.clone()))
+        .Actions => s.actions = !s.actions
+        .Merge => {
+            s.merging = .Some("")
+            asks.push(.Library(.Targets { id: s.open.id.clone(), query: "" }))
+            asks.push(.Focus(ui.key("main").child("window").child("workspace-sheet").child("merge").child("sheet").child("query")))
+        }
+        .FindTarget(words) => {
+            asks.push(.Library(.Targets { id: s.open.id.clone(), query: words.clone() }))
+            s.merging = .Some(move words)
+        }
+        .MergeInto(id) => {
+            asks.push(.Library(.Merge { into: move id, from: s.open.id.clone() }))
+            s.merging = .None
+        }
+        .Delete => s.deleting = true
+        .DeleteNow => {
+            asks.push(.Library(.Delete(s.open.id.clone())))
+            s.show(mluva.desk.Conversation {})
+        }
+        .CloseSheet => {
+            s.merging = .None
+            s.deleting = false
+        }
         .CopyPath => asks.push(.Library(.NotePath(s.open.id.clone())))
     }
 }

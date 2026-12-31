@@ -1,0 +1,285 @@
+/// Wrapping, moving, selecting, editing and following, without a window.
+namespace mluva.editor
+
+/// An editor whose rows are `columns` cells wide and that shows `lines` rows.
+priv fn at_width(text: str, columns: u64, lines: u64) -> State {
+    let s = State.of(text)
+    let _ = s.fit(ui.Rect { x: 0.0, y: 0.0, w: LEFT + RIGHT + columns.to_f32() * 10.0 + 1.0, h: lines.to_f32() * LINE }, 10.0)
+    s
+}
+
+priv fn rows(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..s.rows.len() { out.push(s.source()[s.rows[i]..s.row_stop(i)].clone()) }
+    out
+}
+
+priv fn keys(mut s: State, steps: [Step], extend: bool) { for step in steps { s.do(.Go { step, extend }) } }
+
+priv fn chosen(s: State) -> str { s.words()[s.from()..s.to()].clone() }
+
+priv fn type_text(mut s: State, text: str) { for c in text.chars() { s.take(event(.Text { text: std.text.from_scalar(c) }, ui.Mods {})) } }
+
+priv fn event(move kind: ui.InputKind, mods: ui.Mods) -> ui.InputEvent { ui.InputEvent { kind: move kind, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, mods, time_ns: 0 } }
+
+/// Whether the rows kept up to date edit by edit are the rows of a fresh wrap.
+priv fn tidy(s: State) -> bool { s.rows == wrap(s.source(), 0, s.columns()) }
+
+test "wraps at words, cuts a long word and keeps empty lines" {
+    assert rows(at_width("one two three\n\nfour", 8, 9)) == ["one two ", "three", "", "four"]
+    assert rows(at_width("ab příšernězluťoučký", 6, 9)) == ["ab ", "příšer", "nězluť", "oučký"]
+    assert rows(at_width("a\r\nb\n", 6, 9)) == ["a", "b", ""]
+    assert rows(at_width("", 6, 9)) == [""]
+}
+
+test "a wide character takes two cells and a combining mark none" {
+    assert rows(at_width("ab😀😀cd", 6, 9)) == ["ab😀😀", "cd"]
+    assert rows(at_width("日本語日本", 6, 9)) == ["日本語", "日本"]
+    assert rows(at_width("e\u{301}e\u{301}e\u{301}e\u{301}e", 5, 9)).len() == 1
+    let family = "👨\u{200d}👩\u{200d}👧"
+    let s = at_width("a${family}b", 9, 9)
+    keys(mut s, [.Right, .Right], false)
+    assert s.caret == 1 + family.len()
+    assert s.column(0, s.caret) == 3
+}
+
+test "rows stay right after any edit" {
+    let s = at_width("hello aaaaaaaaaaaaaa and then some more words\nsecond line here\n\nlast", 10, 9)
+    let seed: u64 = 7
+    let pieces = ["x", " ", "\n", "wordy", "ř", "😀", "a b c d e f", "-", ""]
+    for _i in 0..600 {
+        seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+        let n = s.doc.len() + 1
+        let a = ui.doc.snap(s.doc.text(), seed / 8 % n, .Before)
+        let b = ui.doc.snap(s.doc.text(), std.num.min(a + seed / 64 % 6, n - 1), .After)
+        s.replace(a, b, pieces[seed / 16 % pieces.len()], .Other)
+        assert tidy(s)
+    }
+    for _i in 0..600 { s.do(.Undo) }
+    assert s.words() == "hello aaaaaaaaaaaaaa and then some more words\nsecond line here\n\nlast"
+    assert tidy(s)
+}
+
+test "shortening a cut word moves its start back to the row above" {
+    let s = at_width("ab cdefghijklmn", 10, 9)
+    assert rows(s) == ["ab ", "cdefghijkl", "mn"]
+    s.replace(5, 13, "", .Other)
+    assert rows(s) == ["ab cdmn"]
+}
+
+test "arrows pass whole characters and keep the column" {
+    let s = at_width("žluťoučký\nk\nkůň běží", 20, 9)
+    keys(mut s, [.Right, .Right, .Right], false)
+    assert s.words()[0..s.caret] == "žlu"
+    keys(mut s, [.Down], false)
+    assert s.caret == s.row_stop(1)
+    keys(mut s, [.Down], false)
+    assert s.column(2, s.caret) == 3
+    keys(mut s, [.Down], false)
+    assert s.caret == s.doc.len()
+    keys(mut s, [.Start, .Left, .Up], false)
+    assert s.caret == 0
+}
+
+test "End stays on its wrapped row and Home goes back" {
+    let s = at_width("one two three", 8, 9)
+    keys(mut s, [.RowEnd], false)
+    assert s.caret == 8 && s.row_of(s.caret) == 0
+    keys(mut s, [.RowStart], false)
+    assert s.caret == 0
+    keys(mut s, [.RowEnd, .Right, .RowStart], false)
+    assert s.caret == 8 && s.row_of(s.caret) == 1
+}
+
+test "jumps by words over Czech letters, signs and apostrophes" {
+    let text = "Příliš žluťoučký, don't – stop"
+    let i: u64 = 0
+    let seen: Vec<str> = []
+    while i < text.len() {
+        let next = word_right(text, i)
+        seen.push(text[word_left(text, next)..next].clone())
+        i = next
+    }
+    assert seen == ["Příliš", "žluťoučký", "don't", "stop"]
+    let (from, to) = word_around(text, 10)
+    assert text[from..to] == "žluťoučký"
+    let (a, b) = line_around("one\ntwo\nthree", 5)
+    assert a == 4 && b == 8
+}
+
+test "Shift selects, plain arrows leave the selection at its side" {
+    let s = at_width("one two three", 40, 9)
+    keys(mut s, [.WordRight], false)
+    keys(mut s, [.WordRight], true)
+    assert chosen(s) == " two"
+    keys(mut s, [.Left], false)
+    assert s.caret == 3 && s.anchor == 3
+    s.do(.All)
+    assert chosen(s) == "one two three"
+    s.do(.Copy)
+    assert s.take_copy() == .Some("one two three") && s.take_copy() is .None
+}
+
+test "typing replaces the selection, and copy, cut and paste move text" {
+    let s = at_width("one two three", 40, 9)
+    keys(mut s, [.WordRight], true)
+    s.do(.Cut)
+    assert s.words() == " two three" && s.take_copy() == .Some("one")
+    s.do(.Go { step: .End, extend: false })
+    s.do(.Paste)
+    assert s.take_paste() && !s.take_paste()
+    s.paste(" kůň\r\nx")
+    assert s.words() == " two three kůň\nx" && s.caret == s.doc.len()
+    s.do(.All)
+    type_text(mut s, "ž")
+    assert s.words() == "ž" && s.revision() > 0
+    s.do(.Copy)
+    assert s.take_copy() is .None
+}
+
+test "erasing takes a whole letter, a word, or the selection" {
+    let s = at_width("ab e\u{301}😀 word", 40, 9)
+    keys(mut s, [.End], false)
+    s.do(.Erase(.WordLeft))
+    assert s.words() == "ab e\u{301}😀 "
+    s.do(.Erase(.Left))
+    s.do(.Erase(.Left))
+    s.do(.Erase(.Left))
+    assert s.words() == "ab "
+    keys(mut s, [.Start], false)
+    s.do(.Erase(.Left))
+    s.do(.Erase(.Right))
+    assert s.words() == "b "
+}
+
+test "undo takes back a word at a time and redo returns it" {
+    let s = at_width("", 40, 9)
+    type_text(mut s, "one two")
+    s.do(.Undo)
+    assert s.words() == "one "
+    s.do(.Undo)
+    assert s.words() == ""
+    s.do(.Undo)
+    s.do(.Redo)
+    s.do(.Redo)
+    assert s.words() == "one two" && s.caret == 7
+    s.do(.Undo)
+    type_text(mut s, "x")
+    s.do(.Redo)
+    assert s.words() == "one x"
+}
+
+test "unfinished input shows in place and is not part of the text" {
+    let s = at_width("ab", 40, 9)
+    keys(mut s, [.Right], false)
+    s.take(event(.Composing { text: "ˇ", caret: 2 }, ui.Mods {}))
+    assert rows(s) == ["aˇb"] && s.words() == "ab" && s.revision() == 0
+    s.take(event(.Composing { text: "", caret: 0 }, ui.Mods {}))
+    s.take(event(.Text { text: "č" }, ui.Mods {}))
+    assert rows(s) == ["ačb"] && s.caret == 3
+    s.take(event(.Composing { text: "に", caret: 3 }, ui.Mods {}))
+    s.take(event(.Blur, ui.Mods {}))
+    assert rows(s) == ["ačb"] && tidy(s)
+}
+
+test "the mouse selects letters, words and lines" {
+    let s = at_width("one two three\nfour five", 40, 9)
+    s.press(LEFT + 52.0, 10.0, 1, false)
+    s.drag(LEFT + 21.0, 30.0)
+    assert chosen(s) == "wo three\nfo"
+    s.drag(LEFT, 10.0)
+    assert chosen(s) == "one t"
+    s.press(LEFT + 55.0, 10.0, 2, false)
+    assert chosen(s) == "two"
+    s.drag(LEFT + 95.0, 10.0)
+    assert chosen(s) == "two three"
+    s.drag(LEFT + 5.0, 10.0)
+    assert chosen(s) == "one two"
+    s.press(LEFT + 5.0, 10.0, 3, false)
+    assert chosen(s) == "one two three\n"
+    s.press(LEFT + 4.0, 10.0, 1, false)
+    s.press(LEFT + 41.0, 30.0, 1, true)
+    assert chosen(s) == "one two three\nfour"
+}
+
+test "typing shows the caret, and the wheel leaves it where it is" {
+    let text = ""
+    for i in 0..100 { text.push("line $i\n") }
+    let s = at_width(text, 40, 10)
+    keys(mut s, [.End], false)
+    assert s.top == s.lowest()
+    s.scroll(0.0)
+    assert s.caret == s.doc.len() && s.top == 0.0
+    type_text(mut s, "x")
+    assert s.top == s.lowest()
+    keys(mut s, [.Start, .PageDown], false)
+    assert s.row_of(s.caret) == 9
+}
+
+test "a newer recognition keeps the place, the caret and the selection" {
+    let old = ""
+    for i in 0..60 { old.push("this is line $i\n") }
+    let s = at_width(old, 40, 10)
+    let at = (try old.find("line 30")).ok() ?? 0
+    s.put(at, false)
+    s.put(at + 7, true)
+    s.scroll(24.0 * LINE + 5.0)
+    let new = "A new first line\n${old.replace("line 3\n", "row three\n")}and more"
+    s.follow(new)
+    assert s.words() == new && tidy(s)
+    assert chosen(s) == "line 30"
+    assert s.top == 25.0 * LINE + 5.0
+    assert s.fades.any({ m => m.look == CHANGED && new[m.start..m.end].contains("row") })
+    assert s.fades.any({ m => m.look == FRESH && new[m.start..m.end].contains("more") })
+    s.scroll(s.lowest())
+    s.follow("$new and\neven\nmore")
+    assert s.top == s.lowest()
+    s.do(.Undo)
+    assert s.words() == new
+}
+
+test "styles cover the exact source" {
+    let text = "# Nadpis ž\n**tučně** a `kód`"
+    let found: Vec<str> = []
+    for m in styles(text) { found.push("${m.look}:${text[m.start..m.end]}") }
+    assert found.contains("$HEADING:Nadpis ž")
+    assert found.contains("$STRONG:tučně")
+    assert found.contains("$CODE:kód")
+    assert found.contains("$SYNTAX:# ")
+}
+
+test "keys that are not for text stay with the window" {
+    let ctrl = ui.Mods { cmd: true }
+    assert act(.Char { ch: 'p' }, ctrl) is .None
+    assert act(.Char { ch: 'c' }, ui.Mods { cmd: true, shift: true }) is .None
+    assert act(.Char { ch: 'c' }, ctrl) == .Some(.Copy)
+    assert act(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }) == .Some(.Redo)
+    assert act(.Tab, ui.Mods {}) is .None && act(.Escape, ui.Mods {}) is .None
+}
+
+test "the caret rests while typing and stops blinking after a while" {
+    let s = at_width("", 40, 9)
+    s.take(event(.Focus, ui.Mods {}))
+    type_text(mut s, "a")
+    update(mut s, .Blink)
+    assert s.lit
+    update(mut s, .Blink)
+    assert !s.lit
+    for _i in 0..30 { if s.blinks() { update(mut s, .Blink) } }
+    assert s.lit && !s.blinks()
+}
+
+test "typing into 200,000 characters is quick" {
+    let text = ""
+    for _i in 0..2_500 { text.push("Tohle je **běžná** věta, která má osmdesát znaků a kousek navíc, aby se zalomila. ") }
+    let s = at_width(text, 70, 30)
+    keys(mut s, [.WordRight], false)
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        type_text(mut s, "dvacet písmen textu.")
+        let each = (std.sys.Clock.now() - start) / 20
+        dbg(each / 1000)
+        assert each < 16_000_000
+    }
+    assert tidy(s)
+}

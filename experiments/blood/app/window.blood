@@ -11,6 +11,8 @@ pub enum Ask {
     Continue(str)
     Copy { text: str, said: str }
     Retry { id: str, file: str }
+    /// Gives a field the keyboard.
+    Focus(ui.Id)
 }
 
 pub enum Msg {
@@ -83,6 +85,7 @@ pub fn State.hear(mut s: State, move n: mluva.desk.News) {
             if s.settings.unsaved == 0 { s.settings.config = move c }
             s.refresh()
         }
+        .Targets(rows) => if s.workspace.merging is .Some(_) { s.workspace.targets = move rows }
         .Details(d) => s.history.show(move d)
         .Retry { id, file } => s.asks.push(.Retry { id, file })
         .OwnWords(w) => s.settings.words = move w
@@ -193,12 +196,7 @@ priv fn dock(mut v: ui.View<Msg>, s: State) {
 priv fn commands(mut v: ui.View<Msg>, s: State) {
     let l = s.look
     let found = matching(s)
-    let veil = v.style(ui.Style { bg: .Some(l.c.canvas.with_alpha(0.55)), overlay: true, fade_enter: true, ..ui.Style.plain() })
-    v.col("commands", ui.Box { style: veil, h: .Fill, align: .Center, pad: ui.Insets { left: 16.0, top: 56.0, right: 16.0, bottom: 16.0 } }) { mut v =>
-        v.on_click(.Commands(false))
-        let sheet = v.style(ui.Style { bg: .Some(l.c.surface.with_alpha(0.97)), border: .Some(l.wash(0.16)), border_w: 1.0, radius: 4.0, shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.2, ..ui.Style.plain() })
-        v.col("sheet", ui.Box { style: sheet, max_w: 560.0, gap: 6.0, pad: ui.Insets.all(10.0) }) { mut v =>
-            v.describe_dialog()
+    mluva.look.sheet(mut v, l, "commands", .Commands(false)) { mut v =>
             mluva.look.field(mut v, l, "query", "Search commands", s.command_query, .Fill, { move t => .CommandQuery(move t) })
             for n in 0..found.len() {
                 let c = command(s, found[n])
@@ -211,8 +209,7 @@ priv fn commands(mut v: ui.View<Msg>, s: State) {
                 }
             }
             if found.len() == 0 { mluva.look.text(mut v, l, "none", "No matching command", .Quiet) }
-        }
-        command_keys(mut v)
+            command_keys(mut v)
     }
 }
 
@@ -257,6 +254,7 @@ pub fn draw(mut v: ui.View<Msg>, s: State) {
             }
         }
         if s.commands_open { commands(mut v, s) }
+        if s.page is .Workspace { v.scope("workspace-sheet", .Workspace) { mut v => mluva.workspace.sheets(mut v, l, s.workspace) } }
     }
 }
 

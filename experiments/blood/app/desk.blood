@@ -46,6 +46,8 @@ pub enum Ask {
     SaveText { id: str, text: str }
     Rename { id: str, title: str }
     Delete(str)
+    /// The conversations that `id` may be added to.
+    Targets { id: str, query: str }
     Merge { into: str, from: str }
     /// Writes the conversation's Markdown file and gives its path back for the clipboard.
     NotePath(str)
@@ -77,6 +79,7 @@ pub enum News {
     /// Something the person should read.
     Said(str)
     CopyThis { text: str, said: str }
+    Targets(Vec<Row>)
     Details(Details)
     /// The kept sound of a recording, for the recorder to recognise again.
     Retry { id: str, file: str }
@@ -293,6 +296,17 @@ needs { std.sys.Fs, words.LocalTime } fails { store.Error } {
     }
 }
 
+priv fn Desk.rows(mut d: Desk, entries: [store.Entry], twelve_hours: bool) -> Vec<Row> needs { std.sys.Fs, words.LocalTime } fails { store.Error } {
+    let rows: Vec<Row> = []
+    for e in entries {
+        rows.push(Row {
+            id: e.identifier.clone(), title: title_of(e, d.history.working_text(e)?), when: words.list_moment(e.created_at, twelve_hours)
+            about: "${e.delivery_outcome}${if e.retained_audio_path is .Some(_) { " · recovery audio" } else { "" }}"
+        })
+    }
+    rows
+}
+
 priv fn Desk.answer(mut d: Desk, ask: Ask, config: std.sync.Mutex<store.Config>, news: std.sync.Channel<News>)
 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, words.LocalTime } fails { store.Error } {
     match ask {
@@ -300,16 +314,9 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
         .Recent { query, limit } => {
             let clock = config.with { mut c => c.time_format.clone() }
             let found = d.history.search(query, limit + 1, .None)?
-            let rows: Vec<Row> = []
-            for i in 0..std.num.min(found.len(), limit.to_u64()) {
-                let e = found[i]
-                rows.push(Row {
-                    id: e.identifier.clone(), title: title_of(e, d.history.working_text(e)?)
-                    when: words.list_moment(e.created_at, clock == "12h")
-                    about: "${e.delivery_outcome}${if e.retained_audio_path is .Some(_) { " · recovery audio" } else { "" }}"
-                })
-            }
-            let _ = news.send(.Rows { rows, more: found.len() > limit.to_u64() })
+            let more = found.len() > limit.to_u64()
+            if more { found.truncate(limit.to_u64()) }
+            let _ = news.send(.Rows { rows: d.rows(found, clock == "12h")?, more })
         }
         .Open(id) => { let _ = news.send(.Opened(d.conversation(id)?)) }
         .SaveText { id, text } => {
@@ -324,6 +331,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
             d.history.delete(id)?
             let _ = news.send(.Changed)
         }
+        .Targets { id, query } => { let _ = news.send(.Targets(d.rows(d.history.search(query, 80, .Some(id.clone()))?, config.with { mut c => c.time_format == "12h" })?)) }
         .Merge { into, from } => {
             let _ = d.history.merge(into, from)?
             let _ = news.send(.Opened(d.conversation(into)?))

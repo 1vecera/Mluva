@@ -179,6 +179,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                         .Retry { id, file } => { let _ = shared.orders.send(.Retry { id, file }) }
                         .Continue(id) => { let _ = shared.orders.send(.Continue(id)) }
                         .Copy { text, said } => a.window.say(if mluva.platform.copy(text) { said } else { "Could not copy text to the desktop clipboard." })
+                        .Focus(id) => a.window.focus = .Some(id)
                         .Library(q) => { let _ = shared.desk.send(move q) }
                     }
                 }

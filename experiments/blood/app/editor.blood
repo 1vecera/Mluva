@@ -1,7 +1,7 @@
 /// The text editor: Markdown source with its styles shown in place. Text and undo live in a `ui.doc.Document`;
-/// `rows.blood`-like wrapping is done here in whole character cells, because the font is monospaced. A wide
-/// it wraps in whole character cells, because the font is monospaced. A wide character takes two cells,
+/// wrapping counts whole character cells, because the font is monospaced. A wide character takes two cells,
 /// as in a terminal, so wrapping and clicks need no text measuring.
+namespace mluva.editor
 
 priv const SIZE: f32 = 14.6
 const LINE: f32 = 20.0
@@ -10,8 +10,6 @@ const LEFT: f32 = 2.0
 const RIGHT: f32 = 16.0
 const ABOVE: f32 = 4.0
 const BELOW: f32 = 12.0
-/// The present app shows a document with more styled stretches than this as plain text.
-priv const MAX_SPANS: u64 = 2_048
 priv const HISTORY: ui.doc.HistoryLimit = ui.doc.HistoryLimit { edits: 4_096, bytes: 16_777_216 }
 /// The caret stops blinking after this many half-seconds without input.
 priv const MAX_BEATS: u64 = 20
@@ -66,7 +64,11 @@ pub struct State {
     pending: str = ""
     pending_caret: u64 = 0
     shown: str = ""
+    /// The editor has the keyboard within its window, and the window has it on the desktop.
     focused: bool = false
+    awake: bool = true
+    /// The caret's place that the input method was last told.
+    told: Option<ui.Rect> = .None
     lit: bool = true
     still: bool = false
     beats: u64 = 0
@@ -95,7 +97,7 @@ pub fn State.of(text: str) -> State {
 
 /// Shows another text from its start, with an empty history, in the same place of the window.
 pub fn State.open(mut s: State, text: str) {
-    s = State { place: s.place, cell: s.cell, focused: s.focused, fade_round: s.fade_round, doc: ui.doc.Document.new(text.clone(), HISTORY) }
+    s = State { place: s.place, cell: s.cell, focused: s.focused, awake: s.awake, told: s.told, fade_round: s.fade_round, doc: ui.doc.Document.new(text.clone(), HISTORY) }
     s.rows = wrap(text, 0, s.columns())
     s.restyle()
 }
@@ -111,29 +113,40 @@ pub fn State.take_copy(mut s: State) -> Option<str> { std.mem.replace(mut s.copi
 /// Whether paste was pressed since the last call. Answer with `State.paste`.
 pub fn State.take_paste(mut s: State) -> bool { std.mem.replace(mut s.paste_wanted, false) }
 
-/// Whether the caret needs `Msg.Blink` every half second.
-pub fn State.blinks(s: State) -> bool { s.focused && s.beats < MAX_BEATS }
+/// Whether typing goes here now.
+fn State.live(s: State) -> bool { s.focused && s.awake }
 
-/// Where the caret is in the window while the editor has the keyboard, for an input method's own window.
-pub fn State.caret_area(s: State) -> Option<ui.Rect> {
-    if !s.focused { return .None }
+/// Whether the caret needs `Msg.Blink` every half second.
+pub fn State.blinks(s: State) -> bool { s.live() && s.beats < MAX_BEATS }
+
+/// Where the caret is in the window while typing goes here; an input method opens its own window there.
+priv fn State.caret_area(s: State) -> Option<ui.Rect> {
+    if !s.live() { return .None }
     let at = s.caret + s.pending_caret
     let row = s.row_of(at)
     .Some(ui.Rect { x: s.place.x + LEFT + s.column(row, at).to_f32() * s.cell, y: s.place.y + s.row_y(row), w: 1.5, h: LINE })
 }
 
-/// Where the last frame of window `win` put the node `id`.
-pub fn find<Win: std.Eq, M>(mut r: ui.app.Runner<Win, M>, win: Win, id: ui.Id) -> Option<ui.Rect> {
-    let slot = r.find_slot(win)?
-    let .Some(w) = r.take_slot(slot) else { return .None }
+/// Call this after every turn of the window loop. It tells the editor, drawn as node `id` in window `win`, its place and
+/// whether the window is in front, and tells the input method where the caret is.
+pub fn tend<Win: std.Eq, M>(mut r: ui.app.Runner<Win, M>, win: Win, id: ui.Id, mut s: State) needs { ui.WindowHost } {
+    let .Some(slot) = r.find_slot(win) else { return }
+    let .Some(w) = r.take_slot(slot) else { return }
     let place = w.session.scene.rect_of(id)
     r.restore_slot(slot, move w)
-    place
+    let awake = if r.window(win) is .Some(info) { info.focused } else { false }
+    let stale = awake != s.awake
+    s.awake = awake
+    if place is .Some(at) && s.fit(at, s.cell) { stale = true }
+    if stale { r.invalidate(win) }
+    let area: Option<ui.Rect> = if place is .Some(_) { s.caret_area() } else { .None }
+    if area == s.told { return }
+    s.told = area
+    let cursor = if area is .Some(at) { ui.ImeCursor.at(at, 0, 0) } else { ui.ImeCursor.inactive() }
+    let _ = r.with_window(win) { mut host => let _ = host.set_ime_cursor(cursor) }
 }
 
-/// Tells the editor where it is in the window. True when it has to be drawn again.
-pub fn State.resize(mut s: State, place: ui.Rect) -> bool { s.fit(place, s.cell) }
-
+/// Takes the place and the cell width of the last frame. True when the picture is out of date.
 fn State.fit(mut s: State, place: ui.Rect, cell: f32) -> bool {
     if (place == s.place && cell == s.cell) || place.w <= 0.0 || cell <= 0.0 { return false }
     let columns = s.columns()
@@ -311,7 +324,7 @@ fn State.thumb(s: State) -> Option<(f32, f32)> {
 @derive(Copy, Eq)
 priv enum Class { Blank, Word, Mark }
 
-priv fn code_at(text: str, at: u64) -> u32 { std.text.decode_char(text, at).ch }
+priv fn code_at(text: str, at: u64) -> u32 { std.text.decode_char(text, at).c }
 
 priv fn plain_class(text: str, at: u64) -> Class {
     let code = code_at(text, at)
@@ -358,7 +371,7 @@ fn word_around(text: str, at: u64) -> (u64, u64) {
 fn line_around(text: str, at: u64) -> (u64, u64) {
     let start = at
     while start > 0 && !ends_line(text, start) { start -= 1 }
-    (start, (try text.find_from("\n", at)).ok().map({ found => found + 1 }) ?? text.len())
+    (start, (try text.find_from("\n", at)).ok().map({ move found => found + 1 }) ?? text.len())
 }
 
 // ---- Editing ----
@@ -380,15 +393,19 @@ fn State.restyle(mut s: State) {
     s.marks = styles(s.source())
 }
 
+/// Where each code point of `text` starts, and at last its length; `words` counts in code points.
+priv fn characters(text: str) -> Vec<u64> {
+    let starts = Vec.with_capacity<u64>(text.len() + 1)
+    for at in 0..text.len() { if text.byte(at) & 0xc0 != 0x80 { starts.push(at) } }
+    starts.push(text.len())
+    starts
+}
+
 /// The Markdown styles of `text`, in bytes.
 fn styles(text: str) -> Vec<Mark> {
     let spans = words.markdown_spans(text)
-    if spans.is_empty() || spans.len() > MAX_SPANS { return [] }
-    let bytes: Vec<u64> = []
-    if !std.text.is_ascii(text) {
-        for at in 0..text.len() { if text.is_char_boundary(at) { bytes.push(at) } }
-        bytes.push(text.len())
-    }
+    if spans.is_empty() { return [] }
+    let bytes = characters(text)
     let marks: Vec<Mark> = []
     for span in spans {
         let look = match span.style {
@@ -400,7 +417,7 @@ fn styles(text: str) -> Vec<Mark> {
             .List => 0
         }
         if look == 0 || span.start >= span.end { continue }
-        marks.push(if bytes.is_empty() { Mark { start: span.start, end: span.end, look } } else { Mark { start: bytes[span.start], end: bytes[span.end], look } })
+        marks.push(Mark { start: bytes[span.start], end: bytes[span.end], look })
     }
     marks
 }
@@ -476,11 +493,13 @@ pub fn State.follow(mut s: State, text: str) {
     if s.doc.text() == text { return }
     let at_end = s.top > 0.0 && s.top >= s.lowest() - 24.0
     let seen = s.first_seen()
-    let changes = words.changes(s.doc.text(), text)
+    let old = characters(s.doc.text())
+    let new = characters(text)
+    let changes = words.text_changes(s.doc.text(), text)
     let before = s.doc.rev()
     for back in 0..changes.len() {
         let c = changes[changes.len() - 1 - back]
-        s.move_with(c.old_start, c.old_end, text[c.new_start..c.new_end], mut seen)
+        s.move_with(old[c.old_start], old[c.old_end], text[new[c.new_start]..new[c.new_end]], mut seen)
     }
     // A change next to a combining mark takes the whole letter with it; then the texts can still differ.
     if s.doc.text() != text { s.move_with(0, s.doc.len(), text, mut seen) }
@@ -488,7 +507,7 @@ pub fn State.follow(mut s: State, text: str) {
     s.undos.push(s.doc.rev() - before)
     s.fades.clear()
     s.fade_round += 1
-    for c in changes { if c.new_start < c.new_end { s.fades.push(Mark { start: c.new_start, end: c.new_end, look: if c.old_start == c.old_end { FRESH } else { CHANGED } }) } }
+    for c in changes { if c.new_start < c.new_end { s.fades.push(Mark { start: new[c.new_start], end: new[c.new_end], look: if c.old_start == c.old_end { FRESH } else { CHANGED } }) } }
     s.hold = .Nothing
     s.upstream = false
     s.goal = .None
@@ -499,9 +518,16 @@ pub fn State.follow(mut s: State, text: str) {
 
 priv fn State.move_with(mut s: State, start: u64, end: u64, text: str, mut seen: (u64, f32)) {
     let .Some(delta) = s.apply(.Replace { selection: ui.doc.Selection { anchor: start, caret: end }, text: text.clone() }) else { return }
-    s.anchor = ui.doc.snap(s.doc.text(), ui.doc.map_offset_biased(s.anchor, delta, .Before), .Before)
-    s.caret = ui.doc.snap(s.doc.text(), ui.doc.map_offset_biased(s.caret, delta, .Before), .Before)
-    seen.0 = ui.doc.map_offset_biased(seen.0, delta, .Before)
+    s.anchor = moved(s.anchor, delta, s.doc.text())
+    s.caret = moved(s.caret, delta, s.doc.text())
+    seen.0 = moved(seen.0, delta, s.doc.text())
+}
+
+/// Where the place `at` is after an edit. Inside replaced text it keeps its share of the way through.
+priv fn moved(at: u64, d: ui.doc.EditDelta, text: str) -> u64 {
+    if at <= d.at { return at }
+    let to = if at < d.at + d.deleted_len { d.at + (at - d.at) * d.inserted_len / d.deleted_len } else { at - d.deleted_len + d.inserted_len }
+    ui.doc.snap(text, to, .Before)
 }
 
 // ---- Keyboard ----
@@ -776,25 +802,31 @@ priv fn fade(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, cell: f32, first
     v.stack_at(name, s.fade_round, ui.Box { h: .Fill, style: st }) { mut v => paint_rows(mut v, l, s, cell, first, end, looks, kind) }
 }
 
+/// The box around `from..to` in `row`.
+priv fn State.stretch(s: State, cell: f32, row: u64, from: u64, to: u64) -> ui.Rect {
+    let left = s.column(row, from)
+    ui.Rect { x: LEFT + left.to_f32() * cell, y: s.row_y(row), w: (s.column(row, to) - left).to_f32() * cell, h: LINE }
+}
+
 /// The selection, the caret, the line under unfinished input and the scroll bar.
 priv fn paint_marks(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, cell: f32, first: u64, end: u64) {
-    let paint = { mut v: ui.View<Msg>, row: u64, from: u64, to: u64, down: f32, tall: f32, more: f32, ink: ui.Color =>
-        let x = LEFT + s.column(row, from).to_f32() * cell
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: s.row_y(row) + down, w: LEFT + s.column(row, to).to_f32() * cell - x + more, h: tall }, fill: ink })
-    }
     for row in first..end {
         let start = s.rows[row]
         let stop = s.row_stop(row)
         if s.pending.is_empty() && s.anchor != s.caret && s.from() <= stop && s.to() > start {
             // A selected line end shows as half a cell.
             let more: f32 = if s.to() > stop && row + 1 < s.rows.len() && !s.wrapped(row + 1) { cell / 2.0 } else { 0.0 }
-            paint(mut v, row, std.num.max(s.from(), start), std.num.min(s.to(), stop), 0.0, LINE, more, l.c.action.with_alpha(if s.focused { 0.3 } else { 0.16 }))
+            let at = s.stretch(cell, row, std.num.max(s.from(), start), std.num.min(s.to(), stop))
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { w: at.w + more, ..at }, fill: l.c.action.with_alpha(if s.live() { 0.3 } else { 0.16 }) })
         }
         let from = std.num.max(s.caret, start)
         let to = std.num.min(s.caret + s.pending.len(), stop)
-        if from < to { paint(mut v, row, from, to, LINE - 2.0, 1.0, 0.0, l.c.ink) }
+        if from < to {
+            let at = s.stretch(cell, row, from, to)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { y: at.y + LINE - 2.0, h: 1.0, ..at }, fill: l.c.ink })
+        }
     }
-    if s.focused && s.lit {
+    if s.live() && s.lit {
         let at = s.caret + s.pending_caret
         let row = s.row_of(at)
         let x = std.num.min(LEFT + s.column(row, at).to_f32() * cell, s.place.w - RIGHT + 2.0)
