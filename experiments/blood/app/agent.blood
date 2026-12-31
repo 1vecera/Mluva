@@ -24,6 +24,8 @@ pub struct Attempt {
     /// The conversation in the history; empty in Incognito.
     pub history: str = ""
     pub taken: bool = false
+    /// The words that lead the agent to what was drawn on the screen.
+    pub extra: str = ""
     started: u64 = 0
     finished: u64 = 0
     submitted: u64 = 0
@@ -195,12 +197,13 @@ pub fn State.released(mut s: State) { if s.attempt.phase is .Recording { s.enter
 priv fn too_long(t: agents.Target, text: str) -> bool { text.len() > MAX_MESSAGE || text.char_count() > (t.route().max_characters() ?? MAX_MESSAGE) }
 
 /// The recognised words, saved as `history`. They go out after the countdown unless something speaks against it.
-pub fn State.recognized(mut s: State, text: str, history: str) {
+pub fn State.recognized(mut s: State, text: str, history: str, extra: str = "") {
     if !(s.attempt.phase is .Recording | .Finalizing) { return }
     s.attempt.text = text.clone()
     s.attempt.history = history.clone()
+    s.attempt.extra = extra.clone()
     s.attempt.finished = s.now
-    let why: Option<Reason> = if s.attempt.disarmed is .Some(r) { .Some(r) } else if text.trim().is_empty() { .Some(.Empty) } else if too_long(s.attempt.target, text) { .Some(.TooLong) } else { .None }
+    let why: Option<Reason> = if s.attempt.disarmed is .Some(r) { .Some(r) } else if text.trim().is_empty() { .Some(.Empty) } else if too_long(s.attempt.target, annotate.delivered_text(text, extra)) { .Some(.TooLong) } else { .None }
     s.enter(if why is .Some(r) { .Draft(r) } else { .Grace { deadline: s.now + CANCEL_NS } })
 }
 
@@ -229,7 +232,7 @@ priv fn State.submit(mut s: State) {
     s.attempt.phase = .Submitting
     s.attempt.submitted = s.now
     let a = s.attempt
-    s.asks.push(.Job(.Send { id: a.id.clone(), target: a.target.clone(), text: a.text.clone(), history: a.history.clone() }))
+    s.asks.push(.Job(.Send { id: a.id.clone(), target: a.target.clone(), text: annotate.delivered_text(a.text, a.extra), history: a.history.clone() }))
 }
 
 /// A second press ends the countdown. The message goes to the same session, once.
@@ -383,9 +386,10 @@ pub fn State.status(s: State) -> str {
 pub fn State.send_draft(mut s: State, text: str) -> Option<str> {
     if !(s.attempt.phase is .Draft(_)) { return .None }
     let history = s.attempt.history.clone()
+    let extra = s.attempt.extra.clone()
     if s.begin() is .Some(why) { return .Some(why) }
     s.released()
-    s.recognized(text, history)
+    s.recognized(text, history, extra)
     .None
 }
 

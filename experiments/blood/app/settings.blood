@@ -328,7 +328,7 @@ priv fn speech_page(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
     speech_choices(mut v, l, s)
     if !s.config.is_cloud_provider() {
         mluva.look.setting(mut v, l, "seconds", "Seconds per audio chunk", "Shorter chunks update sooner but make more requests. Batch providers recognize again at Stop.") { mut v =>
-            stepper(mut v, l, "chunk", "Seconds per audio chunk", s.config.transcription_chunk_seconds, 2, 30, { n => .Set(.PreviewSeconds(n)) })
+            stepper(mut v, l, "chunk", "Seconds per audio chunk", s.config.transcription_chunk_seconds, 3, 30, { n => .Set(.PreviewSeconds(n)) })
         }
     }
     language(mut v, l, s)
@@ -491,7 +491,7 @@ pub fn recorder(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
         mluva.look.choice(mut v, l, "places", "Position", ["Left", "Centre", "Right"], at(POSITIONS, c.widget_position), { i => .Set(.Position(i)) })
     }
     mluva.look.setting(mut v, l, "lines", "Visible transcript lines", "") { mut v => stepper(mut v, l, "count", "Visible transcript lines", c.widget_lines, 1, 10, { n => .Set(.Lines(n)) }) }
-    mluva.look.setting(mut v, l, "opacity", "Recorder background opacity", "Less shows more desktop; more gives more contrast.") { mut v => stepper(mut v, l, "percent", "Recorder background opacity", c.widget_opacity, 0, 100, { n => .Set(.Opacity(n)) }) }
+    mluva.look.setting(mut v, l, "opacity", "Recorder background opacity", "Less shows more desktop; more gives more contrast.") { mut v => stepper(mut v, l, "percent", "Recorder background opacity", c.widget_opacity, 10, 100, { n => .Set(.Opacity(n)) }) }
 }
 
 priv fn workspace(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {

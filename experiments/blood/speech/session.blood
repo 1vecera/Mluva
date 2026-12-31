@@ -21,7 +21,11 @@ pub shareable extern service Socket {
     pub fn http_close(handle: u64) = "mluva_http_close";
 }
 
+/// A computer without a network should not hold up the next dictation for long.
+priv const CONNECT_TIMEOUT_MS: i32 = 6_000
 priv const SESSION_TIMEOUT_MS: i32 = 10_000
+/// How soon a wish to give up is noticed.
+priv const GLANCE_MS: i32 = 200
 priv const SEND_TIMEOUT_MS: i32 = 5_000
 priv const TIMED_OUT: i64 = -1
 /// What the service answers when it accepts a WebSocket.
@@ -43,20 +47,22 @@ pub linear struct Session {
 /// Connects to ElevenLabs and waits until it says the session has started.
 pub fn open(url: str, key: str) -> Session needs { Socket } fails { Error } {
     if key.is_empty() { fail Error { message: missing_key("elevenlabs") } }
-    connect("ElevenLabs", Door { address: url.clone(), headers: ["xi-api-key: $key"], wire: .Scribe })?
+    let never = std.sync.Atomic.new(false)
+    connect("ElevenLabs", Door { address: url.clone(), headers: ["xi-api-key: $key"], wire: .Scribe }, never)?
 }
 
 /// Connects, sends the key as a header and waits until sound may flow.
-priv fn connect(name: str, move door: Door) -> Session needs { Socket } fails { Error } {
+priv fn connect(name: str, move door: Door, stop: std.sync.Atomic<bool>) -> Session needs { Socket } fails { Error } {
     check_url(name, door.address)?
     for line in door.headers { if !header_text(line) { fail Error { message: not_connected(door.wire, name, if door.wire is .Microsoft { .. } { 401 } else { 0 }) } } }
     door.headers.push("User-Agent: ${user_agent()}")
-    let handle = Socket.open(std.bytes.of_str(door.address), std.bytes.of_str(std.text.join(door.headers, "\n")), SESSION_TIMEOUT_MS)
+    let handle = Socket.open(std.bytes.of_str(door.address), std.bytes.of_str(std.text.join(door.headers, "\n")), CONNECT_TIMEOUT_MS)
     errdefer Socket.close(handle)
     let status = Socket.status(handle)
     if status != SWITCHED { fail Error { message: not_connected(door.wire, name, status) } }
     if waits_for_ready(door.wire) {
-        let length = Socket.receive(handle, SESSION_TIMEOUT_MS)
+        let length = TIMED_OUT
+        for _ in 0..SESSION_TIMEOUT_MS / GLANCE_MS { if length == TIMED_OUT && !stop.load(.Relaxed) { length = Socket.receive(handle, GLANCE_MS) } }
         if length < 0 { fail Error { message: not_ready(name) } }
         let message = received(handle, length)
         if door.wire is .Scribe { session_id(message)? } else { check_ready(name, heed(door.wire, message))? }

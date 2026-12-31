@@ -6,6 +6,10 @@ namespace mluva.keys
 @derive(Eq)
 pub struct Wanted { pub record: str, pub agent: str = "", pub keep: str = "" }
 
+/// Ends a recording, and opens the latest conversation. The installed Mluva has CTRL+ALT+ESCAPE and SHIFT+F9.
+priv const CANCEL: str = "CTRL+ALT+SHIFT+ESCAPE"
+priv const LATEST: str = "SHIFT+F8"
+
 /// Holding the key this long means that letting go ends the recording; a shorter press leaves it running.
 priv const HELD_NS: u64 = 600_000_000
 /// Reloading Hyprland's settings drops the bindings, so they are looked after this often.
@@ -15,7 +19,9 @@ priv const CARE_NS: u64 = 5_000_000_000
 pub fn ends(since: u64, now: u64) -> bool { since > 0 && now >= since + HELD_NS }
 
 priv fn binds(w: Wanted) -> Vec<desktop.Bind> {
-    let list = [desktop.Bind { key: w.record.clone(), about: "start or stop, or hold to speak", press: "press", release: "release" }].to_vec()
+    let list = [desktop.Bind { key: w.record.clone(), about: "start or stop, or hold to speak", press: "press", release: "release" },
+        desktop.Bind { key: CANCEL.replace("+", " + "), about: "cancel the recording", press: "cancel" },
+        desktop.Bind { key: LATEST.replace("+", " + "), about: "open the latest conversation", press: "latest" }].to_vec()
     if !w.agent.is_empty() {
         list.push(desktop.Bind { key: w.agent.clone(), about: "choose an agent and dictate to it", press: "agent" })
         list.push(desktop.Bind { key: w.keep.clone(), about: "keep the agent message as a draft", press: "keep" })
@@ -53,7 +59,8 @@ priv fn pass_on(wanted: std.sync.Channel<Wanted>, keys: desktop.Shortcuts) needs
     while (try wanted.recv()) is .Ok(w) {
         let list: Vec<desktop.Shortcut> = []
         if (try desktop.recording_shortcut(w.record)) is .Ok(s) { list.push(s.clone()) }
-        list.push(desktop.cancel_shortcut())
+        list.push(desktop.Shortcut { key: CANCEL.clone(), ..desktop.cancel_shortcut() })
+        list.push(desktop.Shortcut { name: "latest", description: "Open the latest Mluva conversation", key: LATEST.clone(), changeable: true })
         if !w.agent.is_empty() {
             list.push(desktop.Shortcut { name: "agent", description: "Choose an agent and dictate to it", key: w.agent.clone(), changeable: true })
             list.push(desktop.Shortcut { name: "keep", description: "Keep the agent message as a draft", key: w.keep.clone(), changeable: true })
@@ -64,7 +71,7 @@ priv fn pass_on(wanted: std.sync.Channel<Wanted>, keys: desktop.Shortcuts) needs
 }
 
 /// Keeps the keys until `wanted` closes.
-pub fn run(session: desktop.Session, wanted: std.sync.Channel<Wanted>, program: str, a: mluva.engine.Shared, news: std.sync.Channel<mluva.desk.News>, bell: std.os.Fd) needs { std.os.Libc, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+pub fn run(session: desktop.Session, wanted: std.sync.Channel<Wanted>, program: str, a: mluva.engine.Shared, news: std.sync.Channel<mluva.desk.News>, bell: std.os.Fd) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     if session.on_hyprland() { hold(session, wanted, program, news, bell); return }
     let .Ok(made) = (try desktop.Shortcuts.new(session)) else { return }
     let keys = move made
@@ -87,4 +94,26 @@ pub fn run(session: desktop.Session, wanted: std.sync.Channel<Wanted>, program: 
         std.tasks.Task.join_ok(move asks)
     }
     desktop.Shortcuts.release(move keys)
+}
+
+/// Starts a small process of its own that gives the keys back even when the app is killed. It waits for the end of
+/// its input, which comes when the app lets go of it or dies; a shell in between keeps it from dying with the app.
+pub fn guard(session: desktop.Session, program: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    if !session.on_hyprland() { return .None }
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", "\"$$0\" guard <&0 >/dev/null 2>&1 &", program.clone()]
+    (try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })).ok()
+}
+
+/// What that process does: `mluva-blood guard`.
+pub fn stand_guard(session: desktop.Session) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let heard = std.bytes.Bytes.new()
+    while (try std.sys.Stdio.read_in(mut heard)) is .Ok(n) {
+        if n == 0 { break }
+        heard.clear()
+    }
+    session.unbind()
+    let runtime = mluva.platform.runtime_dir()
+    if (try annotate.desktop(runtime, std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? "")) is .Ok(there) { let _ = annotate.unbind_all(there.socket) }
+    annotate.remove_stale_frames(runtime, "")
 }

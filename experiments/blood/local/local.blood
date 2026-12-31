@@ -75,15 +75,21 @@ pub linear struct Recogniser { priv o: Options, priv loaded: Option<Loaded>, pri
 /// Loads nothing yet.
 pub fn Recogniser.new(move o: Options) -> Recogniser { Recogniser { o, loaded: .None, used_at: 0 } }
 
+/// Fails with what is missing: this computer, the model, its program or the language.
+pub fn Recogniser.check(r: Recogniser, language: str) needs { std.sys.Fs } fails { speech.Error } {
+    if !available() { fail failure(NOT_HERE) }
+    let m = model(r.o.model)?
+    if r.o.model == QWEN { qwen_preflight(r.o, m, language)? } else { worker_preflight(r.o, m, language)? }
+}
+
 /// Recognises a finished recording: 16 kHz, 16-bit mono samples. Another thread sets `stop` to end it
 /// and sees in `loading` that the model is being loaded. A failure unloads the model.
 pub fn Recogniser.transcribe(mut r: Recogniser, pcm: [u8], language: str, stop: std.sync.Atomic<bool>, loading: std.sync.Atomic<bool>) -> speech.Heard
     needs { speech.Socket, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } fails { speech.Error } {
-    if !available() { fail failure(NOT_HERE) }
+    // A refusal here leaves a loaded model alone.
+    r.check(language)?
     let m = model(r.o.model)?
     let qwen = r.o.model == QWEN
-    // A refusal here leaves a loaded model alone.
-    if qwen { qwen_preflight(r.o, m, language)? } else { worker_preflight(r.o, m, language)? }
     if stop.load(.Acquire) {
         r.unload()
         fail failure(CANCELLED)

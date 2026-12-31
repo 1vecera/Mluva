@@ -52,6 +52,8 @@ pub struct Take {
     pub conversation: str = ""
     /// Something was drawn on the screen; its `Sketch` carries `session`.
     pub sketched: bool = false
+    /// What went wrong while it was recorded, as a full sentence.
+    pub note: str = ""
     /// Set when this answers `Order.Retry`.
     pub retry: str = ""
 }
@@ -111,6 +113,8 @@ pub const PHONE_ENDS: u64 = 3
 pub const FROM_PHONE: str = "mluva-web:"
 
 priv const CHUNK_NS: u64 = 40_000_000
+priv const BYTES_A_SECOND: u64 = 32_000
+priv const NO_FILE: str = "Its sound could not be written to a file."
 priv const FIRST_SOUND_NS: u64 = 3_000_000_000
 priv const FINISH_NS: u64 = 15_000_000_000
 /// How often an idle model is looked at.
@@ -158,6 +162,109 @@ priv fn ending(orders: std.sync.Channel<Order>, preparing: bool) -> Option<Endin
     }
 }
 
+/// One recording as the microphone gave it.
+priv struct Sound {
+    pcm: Vec<u8> = []
+    file: str = ""
+    ending: Ending = .Finished
+    target: Option<desktop.Target> = .None
+    application: str = ""
+    /// What went wrong on the way without ending the dictation.
+    note: str = ""
+}
+
+/// What the live service made of it.
+priv struct Live {
+    words: Option<str> = .None
+    /// Why it gave no words: `realtime-startup-failed` or `realtime-stream-failed`.
+    fallback: Option<str> = .None
+    took_ns: u64 = 0
+}
+
+/// Listens until the person stops, on a thread of its own, so that no word waits for a service. `pieces` gets the
+/// sound as it comes and is closed at the end; `dropped` tells that nobody wants the words any more.
+priv fn capture(a: Shared, config: store.Config, for_field: bool, bell: std.os.Fd, pieces: std.sync.Channel<Vec<u8>>, dropped: std.sync.Atomic<bool>) -> Sound
+needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { speech.Error } {
+    defer pieces.close()
+    let out = Sound {}
+    let mic = microphone(config)?
+    if for_field {
+        out.target = a.fields.remember()
+        out.application = if out.target is .Some(t) { t.application() } else { a.fields.application() }
+    }
+    let name = "${std.time.format_rfc3339(std.sys.Clock.wall()).replace(":", "")}.wav"
+    let file: Option<mluva.wav.Writer> = if config.incognito_mode { .None } else { (try mluva.wav.Writer.open(a.recordings, name)).ok() }
+    if file is .Some(open) { out.file = open.path.clone() } else if !config.incognito_mode { out.note = NO_FILE.clone() }
+    let opened = std.sys.Clock.now()
+    let started: u64 = 0
+    let chunk = std.bytes.Bytes.new()
+    let trouble = ""
+    loop {
+        chunk.clear()
+        let _ = try mic.read_stdout_within(mut chunk, CHUNK_NS)
+        if chunk.is_empty() {
+            if !((try mic.try_wait()) is .Ok(.None)) {
+                if started == 0 { trouble = mluva.platform.recorder_ended(); break }
+                // What was said until then is still worth its words.
+                out.note = "The microphone stopped before you did."
+                break
+            }
+            if started == 0 && std.sys.Clock.now() - opened > FIRST_SOUND_NS { trouble = "The microphone did not start in time."; break }
+        } else {
+            if started == 0 {
+                started = std.sys.Clock.now()
+                show(a, bell) { mut s =>
+                    s.phase = .Recording
+                    s.started_ns = started
+                }
+                let ink = a.drawing.with { mut d => d.clone() }
+                if ink.enabled && !config.incognito_mode { let _ = a.camera.send(.Begin { began_ns: started, modifier: ink.modifier }) }
+            }
+            out.pcm.push_bytes(chunk.view_of())
+            let _ = pieces.send(chunk.view_of().to_vec())
+            file = match move file {
+                .Some(w) => {
+                    let open = move w
+                    if (try open.add(chunk.view_of())) is .Ok(_) { .Some(move open) } else {
+                        std.os.unlink_quiet(mluva.wav.Writer.finish(move open))
+                        out.file = ""
+                        out.note = NO_FILE.clone()
+                        .None
+                    }
+                }
+                .None => .None
+            }
+        }
+        let loud = level(chunk.view_of())
+        show(a, bell) { mut s => s.level = loud }
+        if ending(a.orders, started == 0) is .Some(e) {
+            out.ending = e
+            break
+        }
+    }
+    if move file is .Some(open) { let _ = mluva.wav.Writer.finish(move open) }
+    std.sys.IoChild.abort(move mic)
+    let wanted = trouble.is_empty() && out.ending is .Finished
+    if !wanted { dropped.store(true, .Relaxed) }
+    show(a, bell) { mut s => s.phase = if wanted { .Processing } else { .Idle } }
+    if !trouble.is_empty() {
+        std.os.unlink_quiet(out.file)
+        fail failed(trouble)
+    }
+    out
+}
+
+/// Shows the words so far, and tells the drawing which word is being said.
+priv fn tell(a: Shared, bell: std.os.Fd, text: str, mut said: u64) needs { std.os.Libc, std.sys.Clock } {
+    let count = mluva.ink.count(text)
+    if count != said {
+        said = count
+        let now = std.sys.Clock.now()
+        a.paper.with { mut p => if p.on { p.drawing.heard(count, p.time(now)) } }
+    }
+    show(a, bell) { mut s => s.preview = text.clone() }
+}
+
 priv fn hear(mut session: speech.Session, mut words: speech.Transcript, wait_ms: u64) needs { speech.Socket } fails { speech.Error } {
     let wait = wait_ms
     while session.poll(wait) is .Some(e) {
@@ -167,118 +274,66 @@ priv fn hear(mut session: speech.Session, mut words: speech.Transcript, wait_ms:
     }
 }
 
-/// Everything said in one recording, with what the live service made of it.
-priv struct Sound {
-    pcm: Vec<u8> = []
-    file: str = ""
-    live: Option<str> = .None
-    /// Why the live service gave no words: `realtime-startup-failed` or `realtime-stream-failed`.
-    fallback: Option<str> = .None
-    recognition_ns: u64 = 0
-    ending: Ending = .Finished
-    target: Option<desktop.Target> = .None
-    application: str = ""
+/// Sends the sound to the live service as it comes. When the service fails, the recording goes on without it.
+priv fn follow(a: Shared, setup: speech.Setup, bell: std.os.Fd, pieces: std.sync.Channel<Vec<u8>>, dropped: std.sync.Atomic<bool>) -> Live
+needs { std.os.Libc, std.sys.Clock, speech.Socket } {
+    let out = Live {}
+    let .Ok(opened) = (try speech.listen_until(setup, dropped)) else { out.fallback = .Some("realtime-startup-failed"); return out }
+    let session = move opened
+    defer speech.Session.close(move session)
+    let words = speech.Transcript.new()
+    let said: u64 = 0
+    let flowing: Result<(), speech.Error> = try {
+        let more = true
+        while more {
+            match pieces.recv_timeout(CHUNK_NS) {
+                .Ok(piece) => session.send(piece.view_of(), false)?
+                .Err(.Closed) => more = false
+                .Err(_) => ()
+            }
+            hear(mut session, mut words, 0)?
+            tell(a, bell, words.text(), mut said)
+        }
+        if !dropped.load(.Relaxed) {
+            let from = std.sys.Clock.now()
+            session.send([], true)?
+            while !session.settled() {
+                if std.sys.Clock.now() > from + FINISH_NS { fail failed("The transcription did not finish in time.") }
+                hear(mut session, mut words, 100)?
+                tell(a, bell, words.text(), mut said)
+            }
+            out.took_ns = std.sys.Clock.now() - from
+            out.words = .Some(words.text())
+        }
+    }
+    if flowing is .Err(_) { out.fallback = .Some("realtime-stream-failed") }
+    out
 }
 
-/// Records until the person stops. The live service gets the sound as it comes; when it fails, the recording goes on.
-priv fn record(a: Shared, setup: speech.Setup, config: store.Config, for_field: bool, bell: std.os.Fd, mut out: Sound)
-needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, speech.Socket } fails { speech.Error } {
-    let words = speech.Transcript.new()
-    // The microphone starts first: what is said while the connection opens waits in its pipe.
-    let mic = microphone(config)?
-    if for_field {
-        out.target = a.fields.remember()
-        out.application = if out.target is .Some(t) { t.application() } else { a.fields.application() }
-    }
-    let result: Result<(), speech.Error> = try {
-        let live = setup.live() && !config.prefers_batch()
-        let session: Option<speech.Session> = if live { (try speech.listen(setup)).ok() } else { .None }
-        defer { if move session is .Some(open) { speech.Session.close(move open) } }
-        if live && session is .None { out.fallback = .Some("realtime-startup-failed") }
-        let name = "${std.time.format_rfc3339(std.sys.Clock.wall()).replace(":", "")}.wav"
-        let file: Option<mluva.wav.Writer> = if config.incognito_mode { .None } else { (try mluva.wav.Writer.open(a.recordings, name)).ok() }
-        defer { if move file is .Some(open) { let _ = mluva.wav.Writer.finish(move open) } }
-        if file is .Some(open) { out.file = open.path.clone() }
-        let opened = std.sys.Clock.now()
-        let started: u64 = 0
-        let said: u64 = 0
-        let chunk = std.bytes.Bytes.new()
-        loop {
-            chunk.clear()
-            let _ = try mic.read_stdout_within(mut chunk, CHUNK_NS)
-            if chunk.is_empty() {
-                if !((try mic.try_wait()) is .Ok(.None)) { fail failed("PipeWire microphone capture failed.") }
-                if started == 0 && std.sys.Clock.now() - opened > FIRST_SOUND_NS { fail failed("The microphone did not start in time.") }
-            } else {
-                if started == 0 {
-                    started = std.sys.Clock.now()
-                    show(a, bell) { mut s =>
-                        s.phase = .Recording
-                        s.started_ns = started
-                    }
-                    let ink = a.drawing.with { mut d => d.clone() }
-                    if ink.enabled && !config.incognito_mode { let _ = a.camera.send(.Begin { began_ns: started, modifier: ink.modifier }) }
-                }
-                out.pcm.push_bytes(chunk.view_of())
-                file = match move file {
-                    .Some(w) => {
-                        let open = move w
-                        let _ = try open.add(chunk.view_of())
-                        .Some(move open)
-                    }
-                    .None => .None
-                }
-            }
-            session = match move session {
-                .Some(s) => {
-                    let open = move s
-                    let heard: Result<(), speech.Error> = try {
-                        if !chunk.is_empty() { open.send(chunk.view_of(), false)? }
-                        hear(mut open, mut words, 0)?
-                    }
-                    if heard is .Ok(_) { .Some(move open) } else {
-                        out.fallback = .Some("realtime-stream-failed")
-                        speech.Session.close(move open)
-                        .None
-                    }
-                }
-                .None => .None
-            }
-            let count = mluva.ink.count(words.text())
-            if count != said {
-                said = count
-                let now = std.sys.Clock.now()
-                a.paper.with { mut p => if p.on { p.drawing.heard(count, p.time(now)) } }
-            }
-            let loud = level(chunk.view_of())
-            show(a, bell) { mut s =>
-                s.level = loud
-                s.preview = words.text()
-            }
-            if ending(a.orders, started == 0) is .Some(e) {
-                out.ending = e
-                break
-            }
+/// Recognises every few seconds of speech on its own, only to show something while the person speaks.
+priv fn glimpse(a: Shared, mut brain: Brain, setup: speech.Setup, config: store.Config, bell: std.os.Fd, pieces: std.sync.Channel<Vec<u8>>, dropped: std.sync.Atomic<bool>)
+needs { std.os.Libc, speech.Socket, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let size = config.transcription_chunk_seconds.to_u64() * BYTES_A_SECOND
+    let next: Vec<u8> = []
+    let text = ""
+    let said: u64 = 0
+    while !dropped.load(.Relaxed) {
+        match pieces.recv_timeout(CHUNK_NS) {
+            .Ok(piece) => next.push_bytes(piece.view_of())
+            .Err(.Closed) => return
+            .Err(_) => ()
         }
-        if out.ending is .Finished && session.take() is .Some(taken) {
-            let open = move taken
-            defer speech.Session.close(move open)
-            show(a, bell) { mut s => s.phase = .Processing }
-            let from = std.sys.Clock.now()
-            let last: Result<(), speech.Error> = try {
-                open.send([], true)?
-                while !open.settled() {
-                    if std.sys.Clock.now() > from + FINISH_NS { fail failed("The transcription did not finish in time.") }
-                    hear(mut open, mut words, 100)?
-                    show(a, bell) { mut s => s.preview = words.text() }
-                }
-            }
-            out.recognition_ns = std.sys.Clock.now() - from
-            if last is .Ok(_) { out.live = .Some(words.text()) } else { out.fallback = .Some("realtime-stream-failed") }
+        if next.len() < size { continue }
+        let part = std.mem.replace(mut next, [])
+        brain.fit(a.home, config)
+        let heard: Result<speech.Heard, speech.Error> = try {
+            if setup.provider == "local" { brain.model.transcribe(part, setup.language, dropped, a.loading)? } else { speech.transcribe_until(setup, part, dropped)? }
+        }
+        if heard is .Ok(h) && !h.text.is_empty() {
+            text = if text.is_empty() { h.text.clone() } else { "$text ${h.text}" }
+            tell(a, bell, text, mut said)
         }
     }
-    std.sys.IoChild.abort(move mic)
-    result?
 }
 
 /// The history database's name for how a recording was recognised.
@@ -299,8 +354,8 @@ priv fn milliseconds(ns: u64) -> i64 { (ns / 1_000_000).to_i64() }
 /// Recognises a whole recording: here with a model on this computer, or at a service.
 priv fn recognise(a: Shared, mut brain: Brain, setup: speech.Setup, config: store.Config, pcm: [u8]) -> speech.Heard
 needs { speech.Socket, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Random } fails { speech.Error } {
-    if setup.provider != "local" { return speech.transcribe(setup, pcm)? }
     a.cut.store(false, .Relaxed)
+    if setup.provider != "local" { return speech.transcribe_until(setup, pcm, a.cut)? }
     brain.fit(a.home, config)
     brain.model.transcribe(pcm, setup.language, a.cut, a.loading)?
 }
@@ -318,7 +373,7 @@ priv fn Brain.fit(mut b: Brain, home: mluva.models.Home, c: store.Config) needs 
 
 /// One dictation, from the key to the desk. Returns whether the app should quit.
 priv fn dictate(a: Shared, mut brain: Brain, bell: std.os.Fd, goal: Goal, conversation: str) -> bool
-needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, speech.Socket } fails { speech.Error } {
+needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, speech.Socket } fails { speech.Error } {
     let other = a.talking.load(.Relaxed)
     if other == PHONE {
         // Either device may end the phone's recording.
@@ -338,43 +393,62 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, st
     }
     let config = a.config.with { mut c => c.clone() }
     let setup = a.keys.with { mut k => mluva.setup.speech_setup(config, k) }
-    let sound = Sound {}
-    let recorded: Result<(), speech.Error> = try { record(a, setup, config, goal is .Field, bell, mut sound)? }
-    let session = (try std.Uuid.v4()).ok().map({ move u => u.text() }) ?? ""
-    let good = recorded is .Ok(_) && sound.ending is .Finished && sound.pcm.len() > 0
-    let sketched = mluva.ink.end(a.paper, a.camera, if good { session } else { "" })
-    if recorded is .Err(e) {
-        std.os.unlink_quiet(sound.file)
+    brain.fit(a.home, config)
+    // Nobody should speak for nothing: what the service needs is checked before the microphone opens.
+    let ready: Result<(), speech.Error> = try { if setup.provider == "local" { brain.model.check(setup.language)? } else { setup.check()? } }
+    if ready is .Err(e) {
         let _ = a.desk.send(.Dropped)
         fail e.clone()
     }
-    if !(sound.ending is .Finished) || sound.pcm.len() == 0 {
+    let pieces = std.sync.Channel.unbounded<Vec<u8>>()
+    let dropped = std.sync.Atomic.new(false)
+    let live = Live {}
+    let recorded: Result<Sound, speech.Error> = scope {
+        let ears = fork { try capture(a, config, goal is .Field, bell, pieces, dropped) }
+        if setup.live() && !config.prefers_batch() { live = follow(a, setup, bell, pieces, dropped) } else if setup.provider is "local" | "litellm" { glimpse(a, mut brain, setup, config, bell, pieces, dropped) }
+        // Whoever stopped following early leaves the rest here.
+        while (try pieces.recv()) is .Ok(_) {}
+        std.tasks.Task.join_ok(move ears)
+    }
+    std.sync.Channel.release(move pieces)
+    a.forget_presses()
+    let session = (try std.Uuid.v4()).ok().map({ move u => u.text() }) ?? ""
+    let good = if recorded is .Ok(r) { r.ending is .Finished && r.pcm.len() > 0 } else { false }
+    let sketched = mluva.ink.end(a.paper, a.camera, if good { session } else { "" })
+    let sound = match move recorded {
+        .Ok(r) => r
+        .Err(e) => {
+            let _ = a.desk.send(.Dropped)
+            fail e
+        }
+    }
+    if !good {
         std.os.unlink_quiet(sound.file)
         let _ = a.desk.send(.Dropped)
         return sound.ending is .Quit
     }
-    let live = sound.live is .Some(_)
     let from = std.sys.Clock.now()
-    let heard: Result<speech.Heard, speech.Error> = if sound.live is .Some(text) {
+    let heard: Result<speech.Heard, speech.Error> = if live.words is .Some(text) {
         .Ok(speech.Heard { text: text.clone(), language: setup.language.clone() })
     } else {
-        show(a, bell) { mut s => s.phase = .Processing }
         try { recognise(a, mut brain, setup, config, sound.pcm)? }
     }
+    let was_live = live.words is .Some(_)
     let _ = a.desk.send(.Finished(Take {
         session
         sketched
         config: config.clone()
         heard
         file: sound.file.clone()
-        route: route_name(setup.provider, setup.model, live)
-        fallback: if live { .None } else { sound.fallback.clone() }
-        recognition_ms: if live { milliseconds(sound.recognition_ns) } else { milliseconds(std.sys.Clock.now() - from) }
+        route: route_name(setup.provider, setup.model, was_live)
+        fallback: if was_live { .None } else { live.fallback.clone() }
+        recognition_ms: if was_live { milliseconds(live.took_ns) } else { milliseconds(std.sys.Clock.now() - from) }
         spoken_ms: (sound.pcm.len() / 32).to_i64()
         goal
         target: if sound.target is .Some(t) { .Some(t.clone()) } else { .None }
         application: sound.application.clone()
         conversation: conversation.clone()
+        note: sound.note.clone()
     }))
     false
 }
@@ -426,20 +500,54 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, st
     }))
 }
 
+/// Leaves a failure on the screen for a while. A new recording, or anything else to do, ends that at once.
+priv fn after_failure(orders: std.sync.Channel<Order>) -> Option<Order> needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + FAILED_NS
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { return .None }
+        match orders.recv_timeout(until - now) {
+            .Ok(.Release) => ()
+            .Ok(.Cancel) => return .None
+            .Ok(o) => return .Some(o.clone())
+            .Err(.Closed) => return .Some(.Quit)
+            .Err(_) => return .None
+        }
+    }
+}
+
+/// Drops key presses that came between the end of a recording and the moment the window showed it.
+priv fn Shared.forget_presses(a: Shared) {
+    let others: Vec<Order> = []
+    while a.orders.try_recv() is .Ok(o) { if !(o is .Release | .Toggle(_) | .Continue(_)) { others.push(o.clone()) } }
+    for o in others { let _ = a.orders.send(o.clone()) }
+}
+
+/// Passes an order to the worker. The recording key means nothing while words are being recognised: remembered,
+/// it would open the microphone later, when nobody expects it.
+pub fn Shared.order(a: Shared, move o: Order) {
+    if o is .Cancel | .Quit { a.cut.store(true, .Relaxed) }
+    let recognising = a.shown.with { mut s => s.phase is .Processing }
+    if recognising && (o is .Release | .Toggle(_) | .Continue(_)) { return }
+    let _ = a.orders.send(move o)
+}
+
 /// Runs until `Quit` or until the orders end.
-pub fn run(a: Shared, bell: std.os.Fd) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, speech.Socket } {
+pub fn run(a: Shared, bell: std.os.Fd) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, speech.Socket } {
     let quit = false
     let first = a.config.with { mut c => c.clone() }
     let brain = Brain { model: local.Recogniser.new(mluva.models.options(a.home, first)), name: brain_name(first) }
+    // An order that came while a failure was shown.
+    let next: Option<Order> = .None
     while !quit {
-        let order: Order = match a.orders.recv_timeout(IDLE_NS) {
+        let order: Order = if next.take() is .Some(o) { o } else { match a.orders.recv_timeout(IDLE_NS) {
             .Ok(o) => o.clone()
             .Err(.Closed) => .Quit
             .Err(_) => {
                 brain.model.rest()
                 continue
             }
-        }
+        } }
         let done: Result<bool, speech.Error> = try {
             match order {
                 .Quit => true
@@ -466,7 +574,7 @@ pub fn run(a: Shared, bell: std.os.Fd) needs { std.os.Libc, std.sys.Fs, std.sys.
                     s.phase = .Failed
                     s.preview = why.clone()
                 }
-                std.sys.Clock.sleep(std.time.nanos(FAILED_NS))
+                next = after_failure(a.orders)
                 show(a, bell) { mut s => s.phase = .Idle }
             }
         }

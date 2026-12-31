@@ -77,10 +77,14 @@ pub struct State {
 
 pub fn State.say(mut s: State, words: str) {
     s.notice = words.clone()
-    s.notice_until = s.now_ns + 4_000_000_000
+    // Long enough to read it: a sentence takes about four seconds.
+    s.notice_until = s.now_ns + std.num.max(4_000_000_000, words.char_count() * 60_000_000)
 }
 
 priv fn State.refresh(mut s: State) { s.asks.push(.Library(.Recent { query: s.search.clone(), limit: s.limit })) }
+
+/// Opens the newest conversation, whatever the sidebar's search shows.
+pub fn State.open_latest(mut s: State) { s.asks.push(.Library(.OpenLatest)) }
 
 /// Asks for everything the first picture needs.
 pub fn State.start(mut s: State) { s.refresh() }
@@ -97,7 +101,9 @@ pub fn State.hear(mut s: State, move n: mluva.desk.News) {
             s.workspace.show(move c)
             s.page = .Workspace
         }
-        .Heard { id, text } => s.agent.recognized(text, id)
+        .Heard { id, text, extra } => s.agent.recognized(text, id, extra)
+        // Nothing can be saved into a conversation that is gone.
+        .Gone(id) => if s.workspace.open.id == id { s.workspace.show(mluva.desk.Conversation {}) }
         .Dropped => s.agent.abandon(.Interrupted)
         .Changed => { s.refresh(); s.settings.account.look() }
         .Configured(c) => {
@@ -226,7 +232,7 @@ priv fn dock(mut v: ui.View<Msg>, s: State) {
     let l = s.look
     v.row("dock", ui.Box { h: .Fixed(46.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 4.0) }) { mut v =>
         let doing = match s.live.phase { .Idle => "Ready to dictate", .Preparing => "Preparing microphone…", .Recording => "Recording", .Processing => "Transcribing…", .Failed => s.live.preview }
-        mluva.look.clipped(mut v, l, "status", if s.notice.len() > 0 { s.notice } else { doing }, .Small)
+        mluva.look.two_lines(mut v, l, "status", if s.notice.len() > 0 { s.notice } else { doing }, .Small)
         v.describe_live_polite()
         match s.live.phase {
             .Recording => mluva.look.icon_text_button(mut v, l, "stop", mluva.icon.STOP, "Stop", .Danger, .Record)
@@ -360,8 +366,11 @@ pub fn update(mut s: State, move m: Msg) {
             other => mluva.history.update(mut s.history, move other, mut s.asks)
         }
         .Meeting(m) => mluva.meeting.update(mut s.meeting, move m)
-        .Escape => if !s.meeting.cancel() && s.live.phase is .Recording { s.asks.push(.Agent(.Drop)) }
+        .Escape => if !s.meeting.cancel() && s.live.phase is .Preparing | .Recording | .Processing { s.asks.push(.Agent(.Drop)) }
         .Agent(m) => mluva.agent.update(mut s.agent, move m, s.workspace.editor.words())
-        .Settings(m) => mluva.settings.update(mut s.settings, move m, s.now_ns, mut s.asks)
+        .Settings(m) => {
+            if m is .Set(.Sidebar(on)) { s.sidebar = on }
+            mluva.settings.update(mut s.settings, move m, s.now_ns, mut s.asks)
+        }
     }
 }

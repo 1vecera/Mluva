@@ -36,10 +36,21 @@ priv fn Setup.open_key(s: Setup) -> str fails { Error } {
 /// Whether the service can give words while the person still speaks.
 pub fn Setup.live(s: Setup) -> bool { s.provider is "elevenlabs" | "microsoft" | "xai" | "mistral" }
 
+/// Fails when the key that the service needs is missing.
+pub fn Setup.check(s: Setup) fails { Error } {
+    if s.open_key()?.is_empty() && s.provider != "litellm" { fail Error { message: missing_key(s.provider) } }
+}
+
 /// Opens a live session. Ask `live` first.
 pub fn listen(s: Setup) -> Session needs { Socket } fails { Error } {
+    let never = std.sync.Atomic.new(false)
+    listen_until(s, never)?
+}
+
+/// `listen`, given up early with a failure once another thread sets `stop`.
+pub fn listen_until(s: Setup, stop: std.sync.Atomic<bool>) -> Session needs { Socket } fails { Error } {
     let id = fresh_id()
-    connect(service_name(s.provider), door(s, s.open_key()?, id)?)?
+    connect(service_name(s.provider), door(s, s.open_key()?, id)?, stop)?
 }
 
 /// Recognises a finished recording: 16 kHz, 16-bit mono samples. It may take as long as the service needs.
