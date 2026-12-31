@@ -12,47 +12,51 @@ pub fn user_agent() -> str {
     }
 }
 
-/// The command that prints the key kept in the desktop keyring for `provider`, or `.None` where
-/// the system has no key store. On a Mac it is the login keychain, with the names that the Mac app uses.
-priv fn keyring_lookup(provider: str) -> Option<std.sys.Command> {
+/// The name under which this app keeps keys, and the installed Mluva's, which is only read.
+priv const OWN: str = "mluva-blood"
+priv const INSTALLED: str = "mluva"
+
+/// The command that prints the key kept in the desktop keyring for `provider` by this app, or with `own` false by the
+/// installed one. `.None` where the system has no key store. On a Mac it is the login keychain.
+priv fn keyring_lookup(provider: str, own: bool) -> Option<std.sys.Command> {
     match std.os.target() {
         .Linux => {
             let lookup = std.sys.command("secret-tool")
-            lookup.args = ["lookup", "application", "mluva", "provider", provider.clone()]
+            lookup.args = ["lookup", "application", if own { OWN.clone() } else { INSTALLED.clone() }, "provider", provider.clone()]
             .Some(lookup)
         }
         .MacOs => {
             let lookup = std.sys.command("security")
-            lookup.args = ["find-generic-password", "-s", mac_service(provider), "-a", "api-key", "-w"]
+            lookup.args = ["find-generic-password", "-s", mac_service(provider, own), "-a", "api-key", "-w"]
             .Some(lookup)
         }
         _ => .None
     }
 }
 
-priv fn mac_service(provider: str) -> str { "com.mluva.Mac.$provider" }
+priv fn mac_service(provider: str, own: bool) -> str { "${if own { "cz.mluva.Blood" } else { "com.mluva.Mac" }}.$provider" }
 
 /// What `keyring_store`'s command reads. `security` takes a line of its own language, with the key in hexadecimal so that
 /// no character in it needs care. It cuts lines after 4096 characters, so a longer one is not given to it.
 priv fn keyring_input(provider: str, key: str) -> Option<str> {
     if !(std.os.target() is .MacOs) { return .Some(key.clone()) }
-    let line = "add-generic-password -U -s ${mac_service(provider)} -a api-key -l \"Mluva $provider API key\" -X ${std.enc.hex_str(std.bytes.of_str(key))}\n"
+    let line = "add-generic-password -U -s ${mac_service(provider, true)} -a api-key -l \"Mluva Blood $provider API key\" -X ${std.enc.hex_str(std.bytes.of_str(key))}\n"
     if line.len() < 4096 { .Some(line) } else { .None }
 }
 
 /// The command that keeps its input in the desktop keyring, where `keyring_lookup` finds it again.
 priv fn keyring_store(provider: str) -> Option<std.sys.Command> {
     let label = match provider {
-        "elevenlabs" => "Mluva ElevenLabs API key"
-        "microsoft" => "Mluva Microsoft Azure Speech key"
-        "xai" => "Mluva xAI API key"
-        "mistral" => "Mluva Mistral API key"
+        "elevenlabs" => "Mluva Blood ElevenLabs API key"
+        "microsoft" => "Mluva Blood Microsoft Azure Speech key"
+        "xai" => "Mluva Blood xAI API key"
+        "mistral" => "Mluva Blood Mistral API key"
         _ => return .None
     }
     match std.os.target() {
         .Linux => {
             let store = std.sys.command("secret-tool")
-            store.args = ["store", "--label=$label", "application", "mluva", "provider", provider.clone()]
+            store.args = ["store", "--label=$label", "application", OWN.clone(), "provider", provider.clone()]
             .Some(store)
         }
         .MacOs => {

@@ -22,7 +22,7 @@ test "a key reaches the keyring unchanged and only as input" {
         assert saved("cat > '$file'", "synthetic-Ž-key") == "saved"
         let command = keyring_store("mistral") ?? std.sys.command("")
         if std.os.target() is .MacOs {
-            assert std.sys.Fs.read_text(file)? == "add-generic-password -U -s com.mluva.Mac.xai -a api-key -l \"Mluva xai API key\" -X 73796e7468657469632dc5bd2d6b6579\n"
+            assert std.sys.Fs.read_text(file)? == "add-generic-password -U -s cz.mluva.Blood.xai -a api-key -l \"Mluva Blood xai API key\" -X 73796e7468657469632dc5bd2d6b6579\n"
             let long = ""
             for _ in 0..2100 { long.push("x") }
             assert keyring_input("xai", long) is .None
@@ -30,7 +30,7 @@ test "a key reaches the keyring unchanged and only as input" {
             return
         }
         assert std.sys.Fs.read_text(file)? == "synthetic-Ž-key"
-        assert command.args == ["store", "--label=Mluva Mistral API key", "application", "mluva", "provider", "mistral"]
+        assert command.args == ["store", "--label=Mluva Blood Mistral API key", "application", "mluva-blood", "provider", "mistral"]
         assert keyring_store("litellm") is .None
     }
 }
