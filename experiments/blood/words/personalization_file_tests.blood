@@ -1,0 +1,210 @@
+/// The personalisation file: what is accepted, what is written and what is never overwritten.
+namespace words
+
+priv fn from_name(value: std.json.Value, name: str) -> Option<str> { member(value, name).as_str() }
+
+/// `value` without the settings of retired features, which the reference fills in with defaults.
+priv fn without_legacy(value: std.json.Value) -> std.json.Value {
+    let .Object { keys, .. } = value else { return value.clone() }
+    let kept: Vec<Field> = []
+    for key in keys.view_of() { if !LEGACY_FIELDS.any({ name => name == key }) { kept.push(field(key, member(value, key))) } }
+    object(move kept)
+}
+
+/// `value` with every known identifier replaced by its name in the fixture.
+priv fn aliased(value: std.json.Value, known: [(str, str)]) -> str {
+    let result = sorted(value).encode()
+    for (label, identifier) in known { result = result.replace(identifier, label) }
+    result
+}
+
+priv fn expected(value: std.json.Value) -> str { sorted(without_legacy(value)).encode() }
+
+test "existing files load, and damaged ones are left alone" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("words-load")?
+        defer { std.r#test.TempDir.close_quiet(move folder) }
+        let path = folder.join("personalization.json")?
+        let items = cases("personalization-load-cases.json")?
+        let portable = member(items[items.find_index({ item => text(item, "label") == "portable" }) ?? 0], "state")
+        for item in items {
+            let source = text(item, "json")
+            let original = std.json.Value.parse(source) catch { std.json.Bad { .. } => .Null }
+            // A wrong value in a retired setting no longer matters, so those files load now.
+            let state = member(item, "state")
+            let accepted = flag(item, "accepted")
+            if original is .Object { keys, .. } && keys.len() > 0 && keys.view_of().all({ key => key == "schemaVersion" || LEGACY_FIELDS.any({ name => name == key }) }) { accepted = true }
+            if !accepted && LEGACY_FIELDS.any({ name => text(item, "label").starts_with(name) }) {
+                accepted = true
+                state = portable.clone()
+            }
+            std.sys.write_text(path, source)?
+            let store = PersonalizationStore.open(path)
+            assert store.persistence_error.is_none() == accepted
+            let known: Vec<(str, str)> = []
+            for name in ["dictionary", "snippets"] {
+                let rows = elements(member(state, name))
+                for at in 0..rows.len() {
+                    if text(rows[at], "id") != "<generated>" { continue }
+                    let made = member(store.state.document(), name).at(at)?
+                    let _ = std.Uuid.parse(text(made, "id"))?
+                    known.push(("<generated>", text(made, "id")))
+                }
+            }
+            assert aliased(without_legacy(store.state.document()), known) == expected(state)
+            if accepted {
+                for name in LEGACY_FIELDS { assert member(store.state.document(), name).encode() == sorted(member(original, name)).encode() }
+            }
+            assert std.sys.Fs.read_text(path)? == source
+        }
+    }
+}
+
+/// Runs one step of a fixture's history and returns what it gave back.
+priv fn run_step(mut store: PersonalizationStore, step: std.json.Value, known: [(str, str)]) -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { Error, std.os.Errno } {
+    let application = from_name(step, "application")
+    let identifier = text(step, "id")
+    for (label, actual) in known { if identifier == label { identifier = actual.clone() } }
+    match text(step, "op") {
+        "dictionary" => {
+            let behavior: CaseBehavior = if text(step, "case") == "matchSpoken" { .MatchSpoken } else { .Fixed }
+            dictionary_value(store.save_dictionary_replacement(text(step, "spoken"), text(step, "written"), application, behavior)?)
+        }
+        "snippet" => snippet_value(store.save_snippet(text(step, "trigger"), text(step, "expansion"), from_name(step, "typed"), application)?)
+        "delete-dictionary" => {
+            store.delete_dictionary_replacement(identifier)?
+            .Null
+        }
+        "delete-snippet" => {
+            store.delete_snippet(identifier)?
+            .Null
+        }
+        "dismiss" => {
+            store.dismiss_vocabulary_suggestion(identifier)?
+            .Null
+        }
+        "reload" => {
+            store = PersonalizationStore.open(store.path)
+            .Null
+        }
+        _ => queried(store, application)?
+    }
+}
+
+priv fn queried(store: PersonalizationStore, application: Option<str>) -> std.json.Value fails { Error } {
+    let variables = Map.new<str, str>()
+    for (name, value) in [("DATE", "1. 10. 2026"), ("time", "17:42"), ("weekday", "Thursday"), ("date_time", "literal $$1 \\ path")] {
+        variables.insert(name.clone(), value.clone())
+    }
+    let said = "POST GRASS snippet review snippet new name"
+    object([
+        field("dictionary", list_of(store.scoped_dictionary(application)?, { rule => dictionary_value(rule) }))
+        field("snippets", list_of(store.scoped_snippets(application)?, { snippet => snippet_value(snippet) }))
+        field("context", list_of(store.scoped_recognition_context(application)?, { phrase => text_value(phrase) }))
+        field("text", text_value(store.process_transcript(said, application, variables)?))
+        field("typed", optional_value(store.expand_typed_trigger(";review", application, variables)?))
+    ].to_vec())
+}
+
+test "edits, scopes, deletions and dismissals follow the released history" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("words-store")?
+        defer { std.r#test.TempDir.close_quiet(move folder) }
+        for trace in cases("personalization-store-cases.json")? {
+            if text(trace, "name") == "styles-and-modes" { continue }
+            let home = folder.join(text(trace, "name"))?
+            let path = "$home/personalization.json"
+            std.sys.Fs.make_dir_all(home)?
+            let initial = member(trace, "initial")
+            if !initial.is_null() { std.sys.write_text(path, initial.as_str() ?? initial.encode())? }
+            let store = PersonalizationStore.open(path)
+            let known: Vec<(str, str)> = []
+            for step in elements(member(trace, "steps")) {
+                let operation = member(step, "operation")
+                if text(operation, "op") == "style" { continue }
+                let outcome: Option<std.json.Value> = try run_step(mut store, operation, known)
+                assert outcome.is_some() == flag(step, "accepted")
+                let result: std.json.Value = if outcome is .Some(value) { value.clone() } else { .Null }
+                if from_name(operation, "capture") is .Some(label) { known.push(("<$label>", text(result, "id"))) }
+                let wanted = member(step, "result")
+                if wanted is .Object { keys, .. } {
+                    for key in keys.view_of() {
+                        if key is "selected_style" | "mode" | "global_style" | "has_selection" { continue }
+                        assert aliased(member(result, key), known) == sorted(member(wanted, key)).encode()
+                    }
+                } else {
+                    assert result.is_null()
+                }
+                assert aliased(without_legacy(store.state.document()), known) == expected(member(step, "state"))
+                let saved = from_name(step, "file")
+                assert std.sys.Fs.exists(path)? == saved.is_some()
+                if saved is .Some(file) && store.persistence_error is .None {
+                    assert aliased(without_legacy(std.json.Value.parse(std.sys.Fs.read_text(path)?)?), known) == expected(std.json.Value.parse(file)?)
+                    assert std.sys.Fs.stat(path)?.mode % 0o1000 == 0o600
+                    assert std.sys.Fs.stat(home)?.mode % 0o1000 == 0o700
+                }
+            }
+        }
+    }
+}
+
+test "the file reads like the one the Rust code writes" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("words-format")?
+        defer { std.r#test.TempDir.close_quiet(move folder) }
+        let path = folder.join("personalization.json")?
+        std.sys.write_text(path, "{\"applicationModes\": {}, \"styles\": [1.50, {\"b\": 1, \"a\": \"ž\"}]}")?
+        let store = PersonalizationStore.open(path)
+        store.dismiss_vocabulary_suggestion("\u{1f}řeč\u{1f}Řeč")?
+        assert std.sys.Fs.read_text(path)? == "{\n  \"applicationModes\": {},\n  \"dictionary\": [],\n  \"dismissedVocabularySuggestionIDs\": [\n    \"\\u001fřeč\\u001fŘeč\"\n  ],\n  \"schemaVersion\": 1,\n  \"snippets\": [],\n  \"styles\": [\n    1.50,\n    {\n      \"a\": \"ž\",\n      \"b\": 1\n    }\n  ]\n}\n"
+    }
+}
+
+test "a failed save keeps the previous words and leaves nothing behind" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("words-failed")?
+        defer { std.r#test.TempDir.close_quiet(move folder) }
+        let path = folder.join("personalization.json")?
+        let store = PersonalizationStore.open(path)
+        let _ = store.save_dictionary_replacement("phrase", "Original", .None, .Fixed)?
+        std.sys.Fs.rename(path, folder.join("preserved.json")?)?
+        std.sys.Fs.make_dir_all(path)?
+        let refused: Option<DictionaryReplacement> = try store.save_dictionary_replacement("phrase", "Replacement", .None, .Fixed)
+        assert refused.is_none()
+        assert store.state.dictionary[0].written == "Original"
+        assert std.sys.Fs.list(folder.path())?.len() == 2
+    }
+}
+
+test "refusals are full sentences" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("words-refused")?
+        defer { std.r#test.TempDir.close_quiet(move folder) }
+        let store = PersonalizationStore.open(folder.join("p.json")?)
+        for (trigger, expansion, typed, want) in [
+            (" ", "x", "", "Spoken trigger cannot be blank"),
+            ("a", std.text.repeat("x", 20_001), "", "Snippet expansion supports at most 20,000 characters"),
+            ("a", "x", "a b", "Typed triggers cannot contain whitespace"),
+            (std.text.repeat("ž", 201), "x", "", "Spoken trigger supports at most 200 characters"),
+        ] {
+            let message = ""
+            let _ = store.save_snippet(trigger, expansion, .Some(typed.clone()), .None) catch {
+                Error { message: reason } => { message = reason.clone(); continue_with() }
+                std.os.Errno { .. } => continue_with()
+            }
+            assert message == want
+        }
+    }
+}
+
+priv fn continue_with() -> Snippet { Snippet { identifier: "", trigger: "", expansion: "" } }
+
+test "snippet variables tell the local time" {
+    provide { LocalTime } {
+        let values = snippet_variables()
+        assert values.len() == 4
+        assert (values.get_cloned("time") ?? "").len() == 5
+        assert (values.get_cloned("datetime") ?? "") == "${values.get_cloned("date") ?? ""} ${values.get_cloned("time") ?? ""}"
+        assert !(values.get_cloned("weekday") ?? "").is_empty()
+    }
+}

@@ -1,0 +1,165 @@
+/// A Markdown document as blocks of styled text, ready for a native view to draw.
+namespace words
+
+/// At most this many diagrams are drawn, each of at most `MAX_DIAGRAM_CHARACTERS`.
+pub const MAX_DIAGRAMS: u64 = 3
+pub const MAX_DIAGRAM_CHARACTERS: u64 = 12_000
+
+@derive(Eq, Show)
+pub enum BlockKind {
+    Paragraph
+    Heading { level: u64 }
+    Quote
+    /// One list item. `indent` counts the characters before its marker, which is `-` or `2.`.
+    ListItem { indent: u64, marker: str }
+    /// A fenced code block; its runs hold the code as written.
+    Code { language: str }
+    /// A fenced diagram; its runs hold the Mermaid source.
+    Mermaid
+}
+
+/// A stretch of text in one style. `link` is the address it leads to, empty for plain text.
+@derive(Eq, Show)
+pub struct InlineRun {
+    pub text: str
+    pub strong: bool = false
+    pub em: bool = false
+    pub code: bool = false
+    pub link: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Block { pub kind: BlockKind, pub runs: Vec<InlineRun> }
+
+/// How one character looks. `link` numbers the links of a line from 1.
+@derive(Copy, Eq)
+priv struct Look { hidden: bool = false, strong: bool = false, em: bool = false, code: bool = false, link: u64 = 0 }
+
+/// The blocks of `source` in order. Lines of one paragraph or quote stay together, separated by
+/// line feeds; empty lines only separate blocks.
+pub fn markdown_blocks(source: str) -> Vec<Block> {
+    let characters = scalars(source)
+    let looks = Vec.filled<Look>(characters.len(), Look {})
+    for span in spans_of(characters) { for at in span.start..span.end { apply(mut looks[at], span.style) } }
+    let blocks: Vec<Block> = []
+    let diagrams: u64 = 0
+    let joins = false
+    let at: u64 = 0
+    while at < characters.len() {
+        let line = line_at(characters, at)
+        let content = characters.view_of()[line.start..line.content_end]
+        if fence_in(content) is .Some(fence) {
+            let (block, next) = code_block(characters, line, fence, diagrams < MAX_DIAGRAMS)
+            if block.kind == .Mermaid { diagrams += 1 }
+            blocks.push(move block)
+            at = next
+            joins = false
+            continue
+        }
+        at = line.next
+        if trimmed(content).is_empty() {
+            joins = false
+            continue
+        }
+        let (kind, text) = line_kind(content)
+        let runs = runs_of(content[text..content.len], looks.view_of()[line.start + text..line.content_end])
+        let continues = kind is .Paragraph | .Quote
+        if joins && continues && blocks[blocks.len() - 1].kind == kind {
+            let last = blocks.len() - 1
+            push_run(mut blocks[last].runs, InlineRun { text: "\n" })
+            for run in runs { push_run(mut blocks[last].runs, run.clone()) }
+        } else {
+            blocks.push(Block { kind, runs })
+        }
+        joins = continues
+    }
+    blocks
+}
+
+priv fn apply(mut look: Look, style: MarkdownStyle) {
+    match style {
+        .Syntax => { look.hidden = true }
+        .Strong => { look.strong = true }
+        .Em => { look.em = true }
+        .Code => { look.code = true }
+        .Heading { .. } | .Quote | .List => {}
+    }
+}
+
+/// What a line outside a code block is, and where its text starts.
+priv fn line_kind(content: [u32]) -> (BlockKind, u64) {
+    match block_prefix(content) {
+        .Some((text, .Heading { level })) => (.Heading { level }, text)
+        .Some((text, .Quote)) => (.Quote, text)
+        _ => {
+            let .Some(marker) = list_marker(content) else { return (.Paragraph, 0) }
+            (.ListItem { indent: marker.start, marker: text_of(content[marker.start..marker.end]) }, after_blanks(content, marker.end))
+        }
+    }
+}
+
+/// The code block that `opening` starts, and where the line after it begins.
+priv fn code_block(characters: [u32], first: Line, opening: Fence, may_draw: bool) -> (Block, u64) {
+    let end = first.next
+    let next = first.next
+    let closed = false
+    while next < characters.len && !closed {
+        let line = line_at(characters, next)
+        let content = characters[line.start..line.content_end]
+        closed = closes(opening, fence_in(content), content)
+        end = if closed { line.start } else { line.next }
+        next = line.next
+    }
+    let body = characters[first.next..end]
+    let language = text_of(trimmed(characters[first.start + opening.rest..first.content_end]))
+    let draws = may_draw && closed && !body.is_empty() && body.len <= MAX_DIAGRAM_CHARACTERS && fold(language) == "mermaid"
+    let runs = [InlineRun { text: text_of(body), code: true }].to_vec()
+    (Block { kind: if draws { .Mermaid } else { .Code { language } }, runs }, next)
+}
+
+/// Where the `[label](address)` at `at` ends, with the places of its two brackets in between.
+priv fn link_at(content: [u32], looks: [Look], at: u64) -> Option<(u64, u64)> {
+    if content[at] != '[' || looks[at].code || (at > 0 && content[at - 1] == '\\' && looks[at - 1].hidden) { return .None }
+    let label = at + 1
+    while label < content.len && !(content[label] is '[' | ']') { label += 1 }
+    if label == at + 1 || label + 1 >= content.len || content[label] != ']' || content[label + 1] != '(' { return .None }
+    let end = label + 2
+    while end < content.len && content[end] != ')' && !whitespace(content[end]) { end += 1 }
+    if end == label + 2 || end == content.len || content[end] != ')' { return .None }
+    .Some((label, end))
+}
+
+/// The visible text of one line, cut where its style changes.
+priv fn runs_of(content: [u32], line_looks: [Look]) -> Vec<InlineRun> {
+    let looks = line_looks.to_vec()
+    let links: Vec<str> = []
+    for at in 0..content.len {
+        let .Some((label, end)) = link_at(content, looks, at) else { continue }
+        links.push(text_of(content[label + 2..end]))
+        for inside in at..end + 1 {
+            if inside == at || inside >= label { looks[inside].hidden = true }
+            looks[inside].link = links.len()
+        }
+    }
+    let runs: Vec<InlineRun> = []
+    for at in 0..content.len {
+        let look = looks[at]
+        if look.hidden { continue }
+        let link = if look.link > 0 { links[look.link - 1].clone() } else { "" }
+        push_run(mut runs, InlineRun { text: text_of([content[at]]), strong: look.strong, em: look.em, code: look.code, link })
+    }
+    runs
+}
+
+/// Adds a run, joining it to the last one when they look the same.
+priv fn push_run(mut runs: Vec<InlineRun>, move run: InlineRun) {
+    let last = runs.len()
+    if last > 0 {
+        let previous = runs[last - 1]
+        if previous.strong == run.strong && previous.em == run.em && previous.code == run.code && previous.link == run.link {
+            runs[last - 1].text.push(run.text)
+            return
+        }
+    }
+    runs.push(run)
+}

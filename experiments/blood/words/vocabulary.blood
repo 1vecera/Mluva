@@ -1,0 +1,116 @@
+/// Suggests own words from the corrections a person made. A suggestion is only ever offered for
+/// review, never learned by itself.
+namespace words
+
+pub const MAX_CORRECTION_CHARACTERS: u64 = 80
+pub const MAX_CORRECTION_WORDS: u64 = 4
+/// How many of the newest history entries are worth looking at.
+pub const MAX_SUGGESTION_HISTORY_ENTRIES: u64 = 1_000
+
+/// A delivered text and, when it was corrected, the text it was corrected from.
+pub struct CorrectedText {
+    pub source: Option<str>
+    pub delivered: str
+    pub application: Option<str>
+}
+
+/// A few words that were heard one way and corrected to another.
+@derive(Eq, Show)
+pub struct Correction { pub spoken: str, pub written: str }
+
+@derive(Eq, Show)
+pub struct VocabularySuggestion {
+    pub identifier: str
+    pub spoken: str
+    pub written: str
+    pub application: Option<str>
+    pub occurrences: u64
+}
+
+@derive(Copy)
+priv struct Word { start: u64, end: u64 }
+
+priv fn quote_mark(code: u32) -> bool {
+    code == '"' || code == '“' || code == '”' || code == '‘' || code == '’'
+}
+
+/// The words of a text without the quotes, brackets and punctuation around them.
+priv fn words_in(characters: [u32]) -> Vec<Word> {
+    let words: Vec<Word> = []
+    let at: u64 = 0
+    while at < characters.len {
+        let start = at
+        while at < characters.len && !whitespace(characters[at]) { at += 1 }
+        let end = at
+        at += 1
+        while start < end && (quote_mark(characters[start]) || characters[start] is '(' | '[' | '{') { start += 1 }
+        while end > start && (quote_mark(characters[end - 1]) || closing_mark(characters[end - 1]) || characters[end - 1] is ')' | ']' | '}') { end -= 1 }
+        if start < end { words.push(Word { start, end }) }
+    }
+    words
+}
+
+priv fn same_word(old: [u32], a: Word, new: [u32], b: Word) -> bool { old[a.start..a.end] == new[b.start..b.end] }
+
+/// The one short phrase in which `corrected` differs from `source`, when there is one.
+pub fn focused_correction(source: str, corrected: str) -> Option<Correction> {
+    let old = scalars(source)
+    let new = scalars(corrected)
+    let before = words_in(old)
+    let after = words_in(new)
+    let shorter = std.num.min(before.len(), after.len())
+    let prefix: u64 = 0
+    while prefix < shorter && same_word(old, before[prefix], new, after[prefix]) { prefix += 1 }
+    let suffix: u64 = 0
+    while suffix < shorter - prefix && same_word(old, before[before.len() - 1 - suffix], new, after[after.len() - 1 - suffix]) { suffix += 1 }
+    let removed = before.len() - prefix - suffix
+    let added = after.len() - prefix - suffix
+    if removed == 0 || added == 0 || std.num.max(removed, added) > MAX_CORRECTION_WORDS { return .None }
+    if prefix + suffix == 0 && std.num.max(before.len(), after.len()) > 3 { return .None }
+    let spoken = old.view_of()[before[prefix].start..before[prefix + removed - 1].end]
+    let written = new.view_of()[after[prefix].start..after[prefix + added - 1].end]
+    if spoken == written || std.num.max(spoken.len, written.len) > MAX_CORRECTION_CHARACTERS { return .None }
+    .Some(Correction { spoken: text_of(spoken), written: text_of(written) })
+}
+
+/// Whether an own word already answers the suggestion where it would apply. A suggestion for
+/// every application is judged by the first own word with its phrase.
+priv fn covered(suggestion: VocabularySuggestion, dictionary: [DictionaryReplacement]) -> bool {
+    let key = without_accents(suggestion.spoken)
+    for rule in dictionary {
+        if without_accents(rule.spoken) != key { continue }
+        if rule.application is .None || rule.application == suggestion.application { return true }
+        if suggestion.application is .None { return false }
+    }
+    false
+}
+
+/// Own words worth offering, the most frequent correction first.
+pub fn suggestions(entries: [CorrectedText], dictionary: [DictionaryReplacement], dismissed: [str]) -> Vec<VocabularySuggestion> {
+    let found = Map.new<str, VocabularySuggestion>()
+    for entry in entries {
+        let .Some(source) = entry.source else { continue }
+        let .Some(correction) = focused_correction(source, entry.delivered) else { continue }
+        let scope = entry.application.clone() ?? ""
+        let identifier = "$scope\u{1f}${without_accents(correction.spoken)}\u{1f}${composed(correction.written)}"
+        if dismissed.any({ known => known == identifier }) { continue }
+        let seen: u64 = if found.get_view(identifier) is .Some(earlier) { earlier.occurrences } else { 0 }
+        found.insert(identifier.clone(), VocabularySuggestion {
+            identifier, spoken: correction.spoken.clone(), written: correction.written.clone(),
+            application: entry.application.clone(), occurrences: seen + 1
+        })
+    }
+    let visible = found.values()
+    visible.retain({ suggestion => !covered(suggestion, dictionary) })
+    visible.sort_by({ (a: VocabularySuggestion, b: VocabularySuggestion) -> Ordering => suggestion_order(a, b) })
+    visible
+}
+
+priv fn suggestion_order(a: VocabularySuggestion, b: VocabularySuggestion) -> Ordering {
+    let steps = [
+        b.occurrences.cmp(a.occurrences), fold(a.spoken).cmp(fold(b.spoken)),
+        fold(a.written).cmp(fold(b.written)), a.identifier.cmp(b.identifier),
+    ]
+    for step in steps { if step != .Equal { return step } }
+    .Equal
+}

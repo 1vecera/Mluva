@@ -1,0 +1,14 @@
+/// Everything Mluva does with text: casing, spoken commands, own words and snippets, word diffs,
+/// Markdown and the text of an exported note. Only the personalisation file touches the disk.
+Package {
+    name: "words"
+    caps: [.Fs, .Random]
+    test_caps: [.Env]
+    ffi: Ffi {
+        symbols: ["mluva_words_now"]
+        common: Link {
+            c_sources: ["now.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+    }
+}

@@ -1,0 +1,101 @@
+/// The Markdown text of an exported note: the dictation with its pictures and recordings.
+namespace words
+
+/// A picture taken for the note. Times are RFC 3339 text.
+pub struct NoteScreenshot {
+    pub identifier: str
+    pub created_at: str
+    /// Seconds from the start of its recording, when it was taken during one.
+    pub captured_after_seconds: Option<f64> = .None
+    pub recording: Option<str> = .None
+    pub saved_at: Option<str> = .None
+    pub closed_at: Option<str> = .None
+    pub capture_narration: Option<str> = .None
+    pub save_narration: Option<str> = .None
+}
+
+/// A set of marked pictures. `keyframes` are file names in its folder.
+pub struct NoteAnnotation {
+    pub identifier: str
+    pub created_at: str
+    pub summary: Option<str> = .None
+    pub keyframes: Vec<str> = []
+}
+
+/// A recording added to the note later.
+pub struct NoteRecording { pub identifier: str, pub raw_text: str }
+
+/// Everything a note's file shows, its continued recordings' pictures included.
+pub struct Note {
+    pub identifier: str
+    pub title: Option<str> = .None
+    pub text: str
+    pub raw_text: str
+    pub recordings: Vec<NoteRecording> = []
+    pub screenshots: Vec<NoteScreenshot> = []
+    pub annotations: Vec<NoteAnnotation> = []
+    pub replies: Vec<str> = []
+}
+
+/// The note as a Markdown document that lives beside the picture folders.
+pub fn note_markdown(note: Note) -> str {
+    let title = (note.title.clone() ?? "Dictation").replace("\n", " ").replace("\r", " ")
+    let out = "# $title\n\nNote: `${note.identifier}`\n\n## Dictation\n\n${note.text}\n"
+    push_screenshots(mut out, note.screenshots)
+    push_annotations(mut out, note.annotations)
+    out.push("\n## Original recognition\n\n${note.raw_text}\n")
+    for recording in note.recordings { out.push("\n### Recording `${recording.identifier}`\n\n${recording.raw_text}\n") }
+    for reply in note.replies { out.push("\n## Saved reply\n\n$reply\n") }
+    out
+}
+
+priv fn push_screenshots(mut out: str, screenshots: [NoteScreenshot]) {
+    if screenshots.is_empty() { return }
+    let images = screenshots.to_vec()
+    images.sort_by_key({ image => "${image.created_at}\0${image.identifier}" })
+    out.push("\n## Screenshots and narration\n\nTimes use UTC and elapsed time from the identified recording's start. Speech excerpts are the live preview visible at that moment, not word-level alignment. An image added after recording has no recording offset.\n")
+    for at in 0..images.len() { push_screenshot(mut out, at + 1, images[at]) }
+}
+
+priv fn push_screenshot(mut out: str, number: u64, image: NoteScreenshot) {
+    out.push("\n### Screenshot $number\n\n> Screenshot $number taken ${event_time(image, image.created_at)}.\n")
+    if image.recording is .Some(recording) { out.push("\nRecording: `$recording`\n") }
+    let saved = if image.saved_at is .Some(time) { event_time(image, time) } else { "No editor save observed; the captured image is retained." }
+    let closed = if image.closed_at is .Some(time) { event_time(image, time) } else { "Not observed." }
+    out.push("\nSaved in editor: $saved\n\nEditor closed: $closed\n")
+    push_excerpt(mut out, "Speech visible at capture", image.capture_narration)
+    push_excerpt(mut out, "Speech visible at save", image.save_narration)
+    out.push("\n![Screenshot $number](../screenshots/${image.identifier}.png)\n")
+}
+
+priv fn push_excerpt(mut out: str, label: str, excerpt: Option<str>) {
+    let .Some(text) = excerpt else { return }
+    if trim(text).is_empty() { return }
+    out.push("\n$label:\n\n")
+    for line in text.lines() { out.push("> $line\n") }
+}
+
+priv fn push_annotations(mut out: str, annotations: [NoteAnnotation]) {
+    if annotations.is_empty() { return }
+    let bundles = annotations.to_vec()
+    bundles.sort_by_key({ bundle => "${bundle.created_at}\0${bundle.identifier}" })
+    out.push("\n## Screen annotations\n\nKeyframes chosen from marks drawn while speaking, with the speech heard while each was on screen. Times are elapsed from that recording's start.\n")
+    for at in 0..bundles.len() {
+        let bundle = bundles[at]
+        out.push("\n### Annotation ${at + 1}\n\n")
+        if bundle.summary is .Some(summary) { out.push("${std.text.trim_end(summary)}\n") }
+        for frame in 0..bundle.keyframes.len() {
+            out.push("\n![Keyframe ${frame + 1}](../annotations/${bundle.identifier}/${bundle.keyframes[frame]})\n")
+        }
+    }
+}
+
+/// When something happened to a picture: the elapsed recording time where it is known, and the clock time.
+priv fn event_time(image: NoteScreenshot, time: str) -> str {
+    let elapsed: Option<f64> = .None
+    if image.captured_after_seconds is .Some(offset)
+        && (try std.time.parse_rfc3339(image.created_at)) is .Ok(captured) && (try std.time.parse_rfc3339(time)) is .Ok(event) {
+        elapsed = .Some(offset + ((event.ns - captured.ns) / 1_000_000).to_f64() / 1000.0)
+    }
+    if elapsed is .Some(seconds) { "at +${std.text.fmt_f64_fixed_ties_even(seconds, 2)} s ($time)" } else { "at $time" }
+}

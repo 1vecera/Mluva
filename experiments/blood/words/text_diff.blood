@@ -1,0 +1,127 @@
+/// Which words changed between two versions of a text, keeping unchanged words in between.
+namespace words
+
+/// A changed stretch in the old and the new text, counted in characters.
+@derive(Copy, Eq, Show)
+pub struct TextChange {
+    pub old_start: u64
+    pub old_end: u64
+    pub new_start: u64
+    pub new_end: u64
+}
+
+/// Two texts beyond this many differing words are compared as one change.
+priv const MAX_DIFF_TOKENS: u64 = 2_000
+
+@derive(Copy, Eq)
+priv enum Kind { Space, Word, Mark }
+
+priv fn kind_of(code: u32) -> Kind {
+    if whitespace(code) { .Space } else if word_character(code) { .Word } else { .Mark }
+}
+
+/// Where each run of one kind of character starts, and at last `end` itself.
+priv fn run_starts(characters: [u32], start: u64, end: u64) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    for at in start..end {
+        if at == start || kind_of(characters[at]) != kind_of(characters[at - 1]) { starts.push(at) }
+    }
+    starts.push(end)
+    starts
+}
+
+/// A number for each run between `starts`, the same for runs with the same text.
+priv fn run_names(characters: [u32], starts: [u64], mut names: Map<str, u64>) -> Vec<u64> {
+    let result: Vec<u64> = []
+    for at in 1..starts.len {
+        let next = names.len()
+        result.push(names.ensure(text_of(characters[starts[at - 1]..starts[at]]), next))
+    }
+    result
+}
+
+@derive(Copy)
+priv struct Match { old: u64, new: u64, length: u64 }
+
+/// Two ranges of runs still to be compared.
+@derive(Copy)
+priv struct Region { old_start: u64, old_end: u64, new_start: u64, new_end: u64 }
+
+/// The longest stretch of runs that both ranges share, the earliest among equals.
+priv fn longest(before: [u64], positions: Map<u64, Vec<u64>>, zone: Region) -> Match {
+    let best = Match { old: zone.old_start, new: zone.new_start, length: 0 }
+    let previous = Map.new<u64, u64>()
+    for index in zone.old_start..zone.old_end {
+        let next = Map.new<u64, u64>()
+        if positions.get_view(before[index]) is .Some(candidates) {
+            for position in candidates {
+                if position < zone.new_start { continue }
+                if position >= zone.new_end { break }
+                let length = if position == 0 { 1 } else { (previous.lookup(position - 1) ?? 0) + 1 }
+                next.insert(position, length)
+                if length > best.length { best = Match { old: index + 1 - length, new: position + 1 - length, length } }
+            }
+        }
+        previous = move next
+    }
+    best
+}
+
+/// The shared stretches in order, closed by an empty one at the end of both texts.
+priv fn matching_stretches(before: [u64], after: [u64]) -> Vec<Match> {
+    let positions = Map.new<u64, Vec<u64>>()
+    for at in 0..after.len { positions.push_entry(after[at], at) }
+    let pending = [Region { old_start: 0, old_end: before.len, new_start: 0, new_end: after.len }].to_vec()
+    let matches: Vec<Match> = []
+    while pending.len() > 0 {
+        let zone = pending[pending.len() - 1]
+        pending.truncate(pending.len() - 1)
+        let found = longest(before, positions, zone)
+        if found.length == 0 { continue }
+        pending.push(Region { old_end: found.old, new_end: found.new, ..zone })
+        pending.push(Region { old_start: found.old + found.length, new_start: found.new + found.length, ..zone })
+        matches.push(found)
+    }
+    matches.sort_by({ (a: Match, b: Match) -> Ordering => a.old.cmp(b.old) })
+    matches.push(Match { old: before.len, new: after.len, length: 0 })
+    matches
+}
+
+/// The changed stretches from `previous` to `current`, in order.
+pub fn text_changes(previous: str, current: str) -> Vec<TextChange> {
+    if previous == current { return [] }
+    let old = scalars(previous)
+    let new = scalars(current)
+    let (prefix, suffix) = common_ends(old, new)
+    let whole = TextChange { old_start: prefix, old_end: old.len() - suffix, new_start: prefix, new_end: new.len() - suffix }
+    let old_starts = run_starts(old, prefix, whole.old_end)
+    let new_starts = run_starts(new, prefix, whole.new_end)
+    if old_starts.len() + new_starts.len() - 2 > MAX_DIFF_TOKENS { return [whole].to_vec() }
+    let names = Map.new<str, u64>()
+    let before = run_names(old, old_starts, mut names)
+    let after = run_names(new, new_starts, mut names)
+    let changes: Vec<TextChange> = []
+    let a: u64 = 0
+    let b: u64 = 0
+    for found in matching_stretches(before, after) {
+        if a < found.old || b < found.new {
+            changes.push(TextChange {
+                old_start: old_starts[a], old_end: old_starts[found.old],
+                new_start: new_starts[b], new_end: new_starts[found.new]
+            })
+        }
+        a = found.old + found.length
+        b = found.new + found.length
+    }
+    changes
+}
+
+/// How many characters two texts share at the start, and how many of the rest at the end.
+priv fn common_ends(old: [u32], new: [u32]) -> (u64, u64) {
+    let shorter = std.num.min(old.len, new.len)
+    let prefix: u64 = 0
+    while prefix < shorter && old[prefix] == new[prefix] { prefix += 1 }
+    let suffix: u64 = 0
+    while suffix < shorter - prefix && old[old.len - 1 - suffix] == new[new.len - 1 - suffix] { suffix += 1 }
+    (prefix, suffix)
+}

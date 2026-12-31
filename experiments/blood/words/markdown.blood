@@ -1,0 +1,285 @@
+/// Restrained Markdown: which characters are syntax and which are styled. The source itself never
+/// changes, and positions count characters. `document.blood` builds the blocks to draw from this.
+namespace words
+
+/// Lines longer than this without a break wrap inside words.
+pub const MAX_WORD_WRAP_RUN: u64 = 1_024
+
+@derive(Copy, Eq, Show)
+pub enum MarkdownStyle {
+    /// Markup, hidden while reading.
+    Syntax
+    Heading { level: u64 }
+    Quote
+    List
+    Code
+    Strong
+    Em
+}
+
+@derive(Copy, Eq, Show)
+pub struct MarkdownSpan {
+    pub start: u64
+    pub end: u64
+    pub style: MarkdownStyle
+}
+
+/// Whether a view must break lines inside words, because some stretch has no place to break.
+pub fn needs_character_wrapping(source: str) -> bool {
+    let run: u64 = 0
+    let paragraph: u64 = 0
+    let joined = false
+    for character in source.chars() {
+        let code: u32 = character
+        if code is '\n' | '\r' || code == 0x2028 || code == 0x2029 {
+            run = 0
+            paragraph = 0
+            joined = false
+            continue
+        }
+        paragraph += 1
+        joined = joined || code == 0x2060 || code == 0xfeff
+        run = if code is ' ' | '\t' { 0 } else { run + 1 }
+        if run > MAX_WORD_WRAP_RUN || (joined && paragraph > MAX_WORD_WRAP_RUN) { return true }
+    }
+    false
+}
+
+/// How many times `code` repeats from `at`.
+priv fn run_length(content: [u32], at: u64, code: u32) -> u64 {
+    let end = at
+    while end < content.len && content[end] == code { end += 1 }
+    end - at
+}
+
+priv fn blank(code: u32) -> bool { code is ' ' | '\t' }
+
+priv fn after_blanks(content: [u32], from: u64) -> u64 {
+    let at = from
+    while at < content.len && blank(content[at]) { at += 1 }
+    at
+}
+
+@derive(Copy)
+priv struct Range { start: u64, end: u64 }
+
+/// An emphasis marker still waiting for its partner.
+@derive(Copy)
+priv struct Opener { stack: u64, at: Range }
+
+/// Runs of backticks by length, the next one last.
+priv fn backtick_runs(source: [u32]) -> Map<u64, Vec<Range>> {
+    let found: Vec<Range> = []
+    let at: u64 = 0
+    while at < source.len {
+        let length = run_length(source, at, '`')
+        if length > 0 { found.push(Range { start: at, end: at + length }) }
+        at += std.num.max(length, 1)
+    }
+    found.reverse()
+    let runs = Map.new<u64, Vec<Range>>()
+    for run in found { runs.push_entry(run.end - run.start, run) }
+    runs
+}
+
+/// The next run of `length` backticks after `at`; it and all before it are used up.
+priv fn closing_backticks(mut runs: Map<u64, Vec<Range>>, length: u64, at: u64) -> Option<Range> {
+    let index = runs.index_of_opt(length) ?? return .None
+    while (try runs.pop_at(index)) is .Ok(run) { if run.start > at { return .Some(run) } }
+    .None
+}
+
+priv fn push_pair(mut spans: Vec<MarkdownSpan>, offset: u64, open: Range, close: Range, styles: [MarkdownStyle]) {
+    spans.push(MarkdownSpan { start: offset + open.start, end: offset + open.end, style: .Syntax })
+    for style in styles { spans.push(MarkdownSpan { start: offset + open.end, end: offset + close.start, style }) }
+    spans.push(MarkdownSpan { start: offset + close.start, end: offset + close.end, style: .Syntax })
+}
+
+priv fn escapable(code: u32) -> bool {
+    match code {
+        '\\' | '`' | '*' | '_' | '{' | '}' | '[' | ']' | '(' | ')' | '#' | '+' | '.' | '!' | '>' | '~' | '-' => true
+        _ => false
+    }
+}
+
+/// Finds escapes, code and emphasis in one line that starts at `offset` in the document.
+priv fn inline_spans(source: [u32], offset: u64, mut spans: Vec<MarkdownSpan>) {
+    let runs = backtick_runs(source)
+    let openers: Vec<Opener> = []
+    // For each marker (`*` or `_`, one to three long) the openers waiting, innermost last.
+    let waiting: Vec<Vec<Range>> = [[], [], [], [], [], []]
+    let at: u64 = 0
+    while at < source.len {
+        let code = source[at]
+        if code == '\\' && at + 1 < source.len && escapable(source[at + 1]) {
+            spans.push(MarkdownSpan { start: offset + at, end: offset + at + 1, style: .Syntax })
+            at += 2
+            continue
+        }
+        if !(code is '`' | '*' | '_') {
+            at += 1
+            continue
+        }
+        let length = run_length(source, at, code)
+        let marker = Range { start: at, end: at + length }
+        at = marker.end
+        if code == '`' {
+            if closing_backticks(mut runs, length, marker.start) is .Some(close) {
+                push_pair(mut spans, offset, marker, close, [.Code])
+                at = close.end
+            }
+            continue
+        }
+        if length > 3 { continue }
+        let before: u32 = if marker.start > 0 { source[marker.start - 1] } else { ' ' }
+        let after: u32 = if marker.end < source.len { source[marker.end] } else { ' ' }
+        let opens = !whitespace(after) && (length > 1 || !word_character(before))
+        let closes = !whitespace(before) && (length > 1 || !word_character(after))
+        let stack = length - 1 + (if code == '*' { 0 } else { 3 })
+        if closes && waiting[stack].len() > 0 {
+            let opener = waiting[stack][waiting[stack].len() - 1]
+            // Markers opened inside this pair never closed; they are plain text.
+            while openers.len() > 0 {
+                let removed = openers[openers.len() - 1]
+                openers.truncate(openers.len() - 1)
+                waiting[removed.stack].truncate(waiting[removed.stack].len() - 1)
+                if removed.at.start == opener.start { break }
+            }
+            match length {
+                3 => push_pair(mut spans, offset, opener, marker, [.Strong, .Em])
+                2 => push_pair(mut spans, offset, opener, marker, [.Strong])
+                _ => push_pair(mut spans, offset, opener, marker, [.Em])
+            }
+        } else if opens {
+            openers.push(Opener { stack, at: marker })
+            waiting[stack].push(marker)
+        }
+    }
+}
+
+/// A line that opens or closes a code block: its marker, the marker's length and what follows.
+@derive(Copy)
+priv struct Fence { code: u32, length: u64, rest: u64 }
+
+priv fn fence_in(content: [u32]) -> Option<Fence> {
+    let indent = run_length(content, 0, ' ')
+    if indent > 3 || indent == content.len || !(content[indent] is '`' | '~') { return .None }
+    let length = run_length(content, indent, content[indent])
+    if length < 3 { return .None }
+    .Some(Fence { code: content[indent], length, rest: indent + length })
+}
+
+priv fn closes(opening: Fence, line: Option<Fence>, content: [u32]) -> bool {
+    let .Some(fence) = line else { return false }
+    fence.code == opening.code && fence.length >= opening.length && trimmed(content[fence.rest..content.len]).is_empty()
+}
+
+/// The style a line gets from its first characters, and how many of them are markup.
+priv fn block_prefix(content: [u32]) -> Option<(u64, MarkdownStyle)> {
+    let indent = run_length(content, 0, ' ')
+    if indent <= 3 && indent < content.len {
+        let level = run_length(content, indent, '#')
+        let text = after_blanks(content, indent + level)
+        if level >= 1 && level <= 6 && text > indent + level && text < content.len && !whitespace(content[text]) {
+            return .Some((text, .Heading { level }))
+        }
+        if content[indent] == '>' {
+            let quoted = indent + 1
+            return .Some((if quoted < content.len && blank(content[quoted]) { quoted + 1 } else { quoted }, .Quote))
+        }
+    }
+    if list_marker(content) is .Some(_) { .Some((0, .List)) } else { .None }
+}
+
+/// Where the marker of a list item stands, such as `-` or `12.`.
+priv fn list_marker(content: [u32]) -> Option<Range> {
+    let start = after_blanks(content, 0)
+    let end = start
+    if end < content.len && content[end] is '-' | '+' | '*' {
+        end += 1
+    } else {
+        while end < content.len && decimal(content[end]) { end += 1 }
+        if end == start || end == content.len || !(content[end] is '.' | ')') { return .None }
+        end += 1
+    }
+    let text = after_blanks(content, end)
+    if text > end && text < content.len && !whitespace(content[text]) { .Some(Range { start, end }) } else { .None }
+}
+
+priv fn line_separator(code: u32) -> bool {
+    (code >= 10 && code <= 13) || (code >= 28 && code <= 30) || code == 0x85 || code == 0x2028 || code == 0x2029
+}
+
+/// One line: its content without the line end, and where the next line starts.
+@derive(Copy)
+priv struct Line { start: u64, content_end: u64, next: u64 }
+
+priv fn line_at(source: [u32], start: u64) -> Line {
+    let next = start
+    while next < source.len && !line_separator(source[next]) { next += 1 }
+    if next + 1 < source.len && source[next] == '\r' && source[next + 1] == '\n' { next += 1 }
+    if next < source.len { next += 1 }
+    let end = next
+    while end > start && (source[end - 1] is '\n' | '\r' || source[end - 1] == 0x2028 || source[end - 1] == 0x2029) { end -= 1 }
+    Line { start, content_end: end, next }
+}
+
+/// Everything in `source` that is markup or styled, line by line.
+pub fn markdown_spans(source: str) -> Vec<MarkdownSpan> { spans_of(scalars(source)) }
+
+priv fn spans_of(characters: [u32]) -> Vec<MarkdownSpan> {
+    let spans: Vec<MarkdownSpan> = []
+    let open: Option<Fence> = .None
+    let at: u64 = 0
+    while at < characters.len {
+        let line = line_at(characters, at)
+        at = line.next
+        let content = characters[line.start..line.content_end]
+        let fence = fence_in(content)
+        if open is .Some(opening) {
+            let closed = closes(opening, fence, content)
+            spans.push(MarkdownSpan { start: line.start, end: line.content_end, style: if closed { .Syntax } else { .Code } })
+            if closed { open = .None }
+        } else if fence is .Some(_) {
+            open = fence
+            spans.push(MarkdownSpan { start: line.start, end: line.next, style: .Syntax })
+        } else {
+            let text: u64 = 0
+            if block_prefix(content) is .Some(found) {
+                text = found.0
+                if text > 0 { spans.push(MarkdownSpan { start: line.start, end: line.start + text, style: .Syntax }) }
+                spans.push(MarkdownSpan { start: line.start + text, end: line.content_end, style: found.1 })
+            }
+            inline_spans(content[text..content.len], line.start + text, mut spans)
+        }
+    }
+    spans
+}
+
+/// The text to read, without markup, and its styles at their new positions.
+pub struct VisibleMarkdown { pub text: str, pub styles: Vec<MarkdownSpan> }
+
+pub fn visible_markdown(source: str, spans: [MarkdownSpan]) -> VisibleMarkdown {
+    let characters = scalars(source)
+    let hidden = Vec.filled<bool>(characters.len(), false)
+    for span in spans {
+        if span.style == .Syntax { for at in span.start..std.num.max(span.start, std.num.min(span.end, characters.len())) { hidden[at] = true } }
+    }
+    let text = ""
+    let count: u64 = 0
+    let offsets: Vec<u64> = [0]
+    for at in 0..characters.len() {
+        if !hidden[at] {
+            push_scalar(mut text, characters[at])
+            count += 1
+        }
+        offsets.push(count)
+    }
+    let styles: Vec<MarkdownSpan> = []
+    for span in spans {
+        if span.style == .Syntax || span.end >= offsets.len() || span.start > span.end { continue }
+        if offsets[span.start] == offsets[span.end] { continue }
+        styles.push(MarkdownSpan { start: offsets[span.start], end: offsets[span.end], style: span.style })
+    }
+    VisibleMarkdown { text, styles }
+}

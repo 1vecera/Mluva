@@ -1,0 +1,25 @@
+/// The values a snippet can ask for by name.
+namespace words
+
+pub shareable extern service LocalTime {
+    /// The local time in a `strftime` format and the user's locale; returns its length.
+    priv fn now(format: std.ffi.CStr, mut out: [u8]) -> i64 = "mluva_words_now";
+}
+
+priv fn local_time(format: std.ffi.CStr) -> str needs { LocalTime } {
+    let buffer = Vec.filled<u8>(512, 0)
+    let length = LocalTime.now(format, mut buffer.view_of_mut())
+    std.text.from_utf8_lossy(buffer.view_of()[0..length.to_u64()])
+}
+
+/// `date`, `time`, `datetime` and `weekday` for now, in the user's own language.
+pub fn snippet_variables() -> Map<str, str> needs { LocalTime } {
+    let date = local_time(c"%x")
+    let time = local_time(c"%H:%M")
+    let values = Map.new<str, str>()
+    values.insert("datetime", "$date $time")
+    values.insert("date", date)
+    values.insert("time", time)
+    values.insert("weekday", local_time(c"%A"))
+    values
+}

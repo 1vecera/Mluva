@@ -1,0 +1,166 @@
+/// Casing, spoken structure, own words, corrections and diffs, against the released behaviour.
+namespace words
+
+/// Whether `text` has a letter whose other case is newer than the fixtures' Unicode 16. Blood's own
+/// tables know the pair, so these few cases rightly come out differently.
+priv fn newer_letter(text: str) -> bool { text.contains("\u{a7cf}") || text.contains("\u{a7d3}") || text.contains("\u{ab6c}") }
+
+test "casing keeps expansions and the final sigma" {
+    provide { std.sys.Host } {
+        let tally = Tally { name: "casing" }
+        for item in cases("case-conversion-cases.json")? {
+            let source = text(item, "source")
+            if newer_letter(source) { continue }
+            check(mut tally, source, upper(source), text(item, "upper"))
+            check(mut tally, source, lower(source), text(item, "lower"))
+        }
+        assert tally.failed == 0
+    }
+}
+
+test "character properties match the tables the Rust code ships" {
+    provide { std.sys.Host } {
+        let root = "."
+        let path = "rust/mluva-core/resources/case-properties.json"
+        for _ in 0..8 { if std.sys.Fs.exists("$root/$path")? { break } else { root.push("/..") } }
+        let document = std.json.Value.parse(std.sys.Fs.read_text("$root/$path")?)?
+        let wrong: u64 = 0
+        for (name, has) in [("alphabetic", 0u64), ("uppercase", 1), ("lowercase", 2), ("cased", 3), ("case_ignorable", 4), ("decimal", 5)] {
+            // Characters newer than the table's Unicode version are not looked at.
+            for range in elements(member(document, name)) {
+                let first = range.at(0)?.as_u64() ?? 0
+                let last = range.at(1)?.as_u64() ?? 0
+                for wide in first..last + 1 {
+                    let code = wide.to_u32()
+                    let found = match has {
+                        0 => alphabetic(code)
+                        1 => uppercase(code)
+                        2 => lowercase(code)
+                        3 => cased(code)
+                        4 => ignorable(code)
+                        _ => decimal(code) && decimal_value(code) == .Some(((wide - first) % 10).to_u32())
+                    }
+                    if !found { wrong += 1 }
+                }
+            }
+        }
+        for group in texts(member(document, "ignore_case_groups")) {
+            let letters = scalars(group)
+            if !letters.all({ code => letter_class(code) == letter_class(letters[0]) }) { wrong += 1 }
+        }
+        for name in ["title_mapping"] {
+            let mapping = member(document, name)
+            if mapping is .Object { keys, .. } {
+                for key in keys.view_of() {
+                    let code = std.num.parse_u64(key)?.to_u32()
+                    if title(text_of([code])) != text(mapping, key) { wrong += 1 }
+                }
+            }
+        }
+        assert wrong == 0
+        assert !alphabetic('_') && !alphabetic('5') && !uppercase('a') && !lowercase('A') && !decimal('a') && !cased('1')
+        assert title("saved_dictation o'neil") == "Saved_Dictation O'Neil"
+        assert fold("Straße ŘEŠENÍ") == "strasse řešení"
+    }
+}
+
+test "spoken structure" {
+    provide { std.sys.Host } {
+        let tally = Tally { name: "structure" }
+        for item in cases("transcript-cases.json")? {
+            check(mut tally, text(item, "raw"), normalize_spoken_structure(text(item, "raw")), text(item, "expected"))
+        }
+        assert tally.failed == 0
+        assert word_count("  dvě\u{a0}slova \n") == 2
+    }
+}
+
+test "own words and snippets in a transcript" {
+    provide { std.sys.Host } {
+        let tally = Tally { name: "personalised" }
+        for item in cases("personalization-text-cases.json")? {
+            if newer_letter(text(item, "source")) { continue }
+            let got = personalize_transcript(text(item, "source"), raw_dictionary(member(item, "dictionary")),
+                raw_snippets(member(item, "snippets")), raw_variables(member(item, "variables")))
+            check(mut tally, text(item, "source"), got, text(item, "expected"))
+        }
+        assert tally.failed == 0
+    }
+}
+
+test "a focused correction" {
+    provide { std.sys.Host } {
+        let tally = Tally { name: "correction" }
+        for item in cases("vocabulary-correction-cases.json")? {
+            let want = texts(member(item, "expected"))
+            let got = if focused_correction(text(item, "source"), text(item, "corrected")) is .Some(found) { "${found.spoken}|${found.written}" } else { "" }
+            check(mut tally, text(item, "source"), got, std.text.join(want, "|"))
+        }
+        assert tally.failed == 0
+    }
+}
+
+test "vocabulary suggestions" {
+    provide { std.sys.Host } {
+        for item in cases("vocabulary-suggestion-cases.json")? {
+            let entries = elements(member(item, "entries")).map({ entry => CorrectedText {
+                source: member(entry, "correction_source_text").as_str(), delivered: text(entry, "delivered_text"),
+                application: member(entry, "application_identifier").as_str()
+            } })
+            let want = elements(member(item, "expected")).map({ entry => VocabularySuggestion {
+                identifier: text(entry, "identifier"), spoken: text(entry, "spoken"), written: text(entry, "written"),
+                application: member(entry, "application_identifier").as_str(), occurrences: number(entry, "occurrences")
+            } })
+            assert suggestions(entries, raw_dictionary(member(item, "dictionary")), texts(member(item, "dismissed"))) == want
+        }
+    }
+}
+
+test "word changes between two texts" {
+    provide { std.sys.Host } {
+        let tally = Tally { name: "diff" }
+        for item in cases("text-diff-cases.json")? {
+            let want = elements(member(item, "expected")).map({ change => TextChange {
+                old_start: number(change, "old_start"), old_end: number(change, "old_end"),
+                new_start: number(change, "new_start"), new_end: number(change, "new_end")
+            } })
+            check(mut tally, text(item, "previous"), std.text.show(text_changes(text(item, "previous"), text(item, "current"))), std.text.show(want))
+        }
+        assert tally.failed == 0
+    }
+}
+
+test "live revisions rebuild the new text and keep stable words" {
+    let pairs = [
+        ("Hello 😀.", "Hello 😎."), ("🦊", "🐊"), ("A😀", "B😀"),
+        ("Ahoj, jak se máš? 👩‍💻", "Ahoj, mám se dobře. 👨‍💻"),
+        ("Tuesday. Keep this middle sentence. Thanks.", "Wednesday. Keep this middle sentence. Cheers."),
+        ("", "<b>Exact source & Markdown.</b>"), ("Goodbye.", ""), ("same", "same"),
+        (std.text.repeat("old ", 400), std.text.repeat("new ", 400)),
+    ]
+    for (before, after) in pairs {
+        let rebuilt = ""
+        let kept: u64 = 0
+        for revision in changes(before, after) {
+            rebuilt.push(before[kept..revision.old_start])
+            rebuilt.push(after[revision.new_start..revision.new_end])
+            kept = revision.old_end
+        }
+        rebuilt.push(before[kept..before.len()])
+        assert rebuilt == after
+    }
+    assert changes(pairs[4].0, pairs[4].1).len() == 2
+    assert changes(pairs[8].0, pairs[8].1).len() == 1
+}
+
+priv fn pace(characters: f64) -> [PaceSample; 2] {
+    [PaceSample { milliseconds: 0.0, characters: 0.0 }, PaceSample { milliseconds: 1000.0, characters }]
+}
+
+test "faster speech scrolls further ahead, within its limit" {
+    let fast = forecast(pace(60.0), 60.0, 0.7, 1.0, 2.0)
+    assert std.f64.abs(fast - 0.7) < 0.000001
+    assert fast > forecast(pace(8.0), 60.0, 0.7, 1.0, 2.0)
+    assert forecast(pace(60.0), 10.0, 0.7, 1.0, 2.0) == 2.0
+    assert std.f64.abs(forecast([], 12.0, 0.5, 1.0, 2.0) - 0.5) < 0.000001
+}
