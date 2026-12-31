@@ -202,7 +202,7 @@ priv fn heard(provider: str, language: str, payload: std.json.Value) -> Option<H
         "xai" | "mistral" => .Some(Heard { text: trim(text).to_owned(), language: heard_language(language, text_field(payload, "language")) })
         _ => {
             let .Some(spoken) = text_field(payload, "language_code") else { return .None }
-            .Some(Heard { text: trim(text).to_owned(), language: spoken, id: text_field(payload, "transcription_id") })
+            .Some(Heard { text: trim(text).to_owned(), language: spoken, id: text_field(payload, "transcription_id"), words: scribe_words(payload) })
         }
     }
 }
@@ -231,5 +231,47 @@ priv fn microsoft_heard(language: str, payload: std.json.Value) -> Option<Heard>
             if phrases.at_view(i) is .Some(phrase) { locale = text_field(phrase, "locale") }
         }
     }
-    .Some(Heard { text, language: heard_language(language, locale) })
+    .Some(Heard { text, language: heard_language(language, locale), words: microsoft_words(payload) })
 }
+
+/// The times of Scribe's words, without its spaces and sounds.
+priv fn scribe_words(payload: std.json.Value) -> Vec<TimedWord> {
+    let out: Vec<TimedWord> = []
+    let .Some(all) = payload.get_view("words") else { return out }
+    for i in 0..all.len() {
+        let .Some(w) = all.at_view(i) else { continue }
+        if text_field(w, "type") != .Some("word") { continue }
+        let .Some(text) = text_field(w, "text") else { continue }
+        let .Some(start) = number_field(w, "start") else { continue }
+        if trim(text).is_empty() { continue }
+        let from = milliseconds_of(start * 1000.0)
+        out.push(TimedWord { text: trim(text).to_owned(), from_ms: from, to_ms: std.num.max(from, milliseconds_of((number_field(w, "end") ?? start) * 1000.0)) })
+    }
+    out
+}
+
+/// The times of Microsoft's words. One it cannot place makes all of them useless, because the text would have a gap.
+priv fn microsoft_words(payload: std.json.Value) -> Vec<TimedWord> {
+    let out: Vec<TimedWord> = []
+    let .Some(phrases) = payload.get_view("phrases") else { return out }
+    for i in 0..phrases.len() {
+        let .Some(phrase) = phrases.at_view(i) else { return [] }
+        let .Some(all) = phrase.get_view("words") else { return [] }
+        for k in 0..all.len() {
+            let .Some(w) = all.at_view(k) else { return [] }
+            let .Some(text) = text_field(w, "text") else { return [] }
+            let .Some(start) = number_field(w, "offsetMilliseconds") else { return [] }
+            let .Some(length) = number_field(w, "durationMilliseconds") else { return [] }
+            if trim(text).is_empty() || start < 0.0 || length < 0.0 { return [] }
+            out.push(TimedWord { text: trim(text).to_owned(), from_ms: milliseconds_of(start), to_ms: milliseconds_of(start + length) })
+        }
+    }
+    out
+}
+
+priv fn number_field(v: std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(n) { n.as_f64() } else { .None }
+}
+
+/// Rounded, and never before the recording began or beyond a day of it.
+priv fn milliseconds_of(value: f64) -> u64 { std.f64.clamp(value + 0.5, 0.0, 86_400_000.0).to_u64() }

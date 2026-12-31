@@ -24,7 +24,13 @@ pub struct Heard {
     pub text: str = ""
     pub language: str = ""
     pub id: Option<str> = .None
+    /// When each word was said, for the services that tell; empty for the others.
+    pub words: Vec<TimedWord> = []
 }
+
+/// One word with its place in the recording, in milliseconds.
+@derive(Eq, Show)
+pub struct TimedWord { pub text: str, pub from_ms: u64, pub to_ms: u64 }
 
 priv fn Setup.open_key(s: Setup) -> str fails { Error } {
     match s.key {

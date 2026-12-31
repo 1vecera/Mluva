@@ -318,13 +318,15 @@ priv fn sketch(name: str, sketches: std.sync.Channel<mluva.ink.Sketch>) -> Optio
 
 /// Writes the illustrated note of a recording and returns the words that lead an agent to it. The next recording
 /// that is kept owns it.
-priv fn Desk.illustrate(mut d: Desk, s: mluva.ink.Sketch, said: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { annotate.Error } {
+priv fn Desk.illustrate(mut d: Desk, s: mluva.ink.Sketch, heard: speech.Heard) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { annotate.Error } {
     let folder = std.path.join(d.paths.data, "annotations")
     let font = std.sys.Fs.read(mluva.platform.beside("JetBrainsMono-Bold.ttf")) catch { _ => fail annotate.Error { message: "The font for screen annotations is missing." } }
     let used = d.history.drawings() catch { _ => fail annotate.Error { message: "Could not save the screen annotation." } }
     let id = annotate.reserve_bundle(folder, used)?
     errdefer { let _ = try annotate.delete_bundle(folder, id) }
-    let words = annotate.transcript(said, [], s.capture.preview, s.capture.duration_ms)
+    let times: Vec<annotate.Word> = []
+    for w in heard.words { times.push(annotate.Word { t0: w.from_ms, t1: w.to_ms, text: w.text.clone() }) }
+    let words = annotate.transcript(heard.text, times, s.capture.preview, s.capture.duration_ms)
     let bundle = annotate.write_bundle(annotate.bundle_folder(folder, id)?, s.capture, words, font)?
     d.drawn = id
     d.keyframes = bundle.keyframes
@@ -354,7 +356,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
             let _ = news.send(.Changed)
             return
         }
-        .Ok(h) => speech.Heard { text: h.text.clone(), language: h.language.clone(), id: h.id.clone() }
+        .Ok(h) => speech.Heard { text: h.text.clone(), language: h.language.clone(), id: h.id.clone(), words: h.words.clone() }
     }
     d.drawn = ""
     // Words for an agent, or only for Mluva, touch neither the clipboard nor another window.
@@ -372,7 +374,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
     if t.fallback is .Some(why) { more = "$more ${fallback_words(why, model_name(t.config))}" }
     let drawn = ""
     if t.sketched && sketch(t.session, sketches) is .Some(s) {
-        match try d.illustrate(s, heard.text) {
+        match try d.illustrate(s, heard) {
             .Ok(summary) => drawn = summary.clone()
             .Err(e) => more = "$more ${e.message} The dictation was delivered without screen annotation."
         }

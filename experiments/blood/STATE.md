@@ -34,7 +34,7 @@ That is 24,500 lines of Blood with 6,400 lines of tests, against 62,500 lines of
 
 ## Check it
 
-- `tools/blood test PACKAGE` for each folder above; the app's own package is called `mluva`. 265 tests.
+- `tools/blood test PACKAGE` for each folder above; the app's own package is called `mluva`. 266 tests.
 - `tests/private.sh OUT SCRIPT` runs the app on an invisible Sway with its own buses. The scripts are `scene.sh` (dictation), `window.sh` (clicks, keys and pictures), `local.sh`, `ink.sh`, `meeting.sh`, `agent.sh`, `agents.sh` (the same from the command line), `account.sh`, `phone.sh`, `quiet.sh` (Incognito leaves nothing), `trouble.sh` (what must not lose words when something breaks) and `server.sh` (a speech server of your own).
 - On this Lenovo the window stands after 0.25 seconds, takes 150 MB (45 MB of its own) and under 1 % of a core at rest. The program is 13 MB.
 

@@ -365,3 +365,13 @@ test "TLS needs a trusted certificate with the right name" {
         assert heard == (if trusted { "Encrypted." } else { "ElevenLabs transcription could not reach the service." })
     }
 }
+
+test "the times of the words come along" {
+    let scribe = heard("elevenlabs", "auto", std.json.Value.parse(r#"{"text":"Move this.","language_code":"eng","words":[{"type":"word","text":"Move","start":0.5,"end":0.72},{"type":"spacing","text":" ","start":0.72,"end":0.8},{"type":"word","text":"this.","start":0.8},{"type":"audio_event","text":"(laughs)","start":2,"end":3},{"type":"word","text":"late"}]}"#)?)
+    assert scribe is .Some(h) && h.words == [TimedWord { text: "Move", from_ms: 500, to_ms: 720 }, TimedWord { text: "this.", from_ms: 800, to_ms: 800 }]
+    let whole = r#"{"combinedPhrases":[{"text":"Move this."}],"phrases":[{"words":[{"text":"Move","offsetMilliseconds":500,"durationMilliseconds":220},{"text":"this.","offsetMilliseconds":800,"durationMilliseconds":90}]}]}"#
+    assert heard("microsoft", "auto", std.json.Value.parse(whole)?) is .Some(m) && m.words == [TimedWord { text: "Move", from_ms: 500, to_ms: 720 }, TimedWord { text: "this.", from_ms: 800, to_ms: 890 }]
+    // A word without a place would leave a gap in the text.
+    let gap = whole.replace(",\"durationMilliseconds\":90", "")
+    assert heard("microsoft", "auto", std.json.Value.parse(gap)?) is .Some(n) && n.words.is_empty()
+}
