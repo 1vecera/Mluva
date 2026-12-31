@@ -36,7 +36,7 @@ That is 24,500 lines of Blood with 6,400 lines of tests, against 62,500 lines of
 
 - `tools/blood test PACKAGE` for each folder above; the app's own package is called `mluva`. 266 tests.
 - `tests/private.sh OUT SCRIPT` runs the app on an invisible Sway with its own buses. The scripts are `scene.sh` (dictation), `window.sh` (clicks, keys and pictures), `local.sh`, `ink.sh`, `meeting.sh`, `agent.sh`, `agents.sh` (the same from the command line), `wheel.sh` (its keys), `account.sh`, `phone.sh`, `quiet.sh` (Incognito leaves nothing), `trouble.sh` (what must not lose words when something breaks) and `server.sh` (a speech server of your own).
-- On this Lenovo the window stands after 0.25 seconds, takes 150 MB (45 MB of its own) and under 1 % of a core at rest. The program is 13 MB.
+- On a ThinkPad the window stands after 0.25 seconds, takes 150 MB (45 MB of its own) and under 1 % of a core at rest. The program is 13 MB.
 
 Tried only on the invisible desktop, with stand-ins for the microphone and the services: the keys, the drawing keys and meetings. The real ElevenLabs service and the real Qwen model on the graphics card were both used.
 
@@ -57,7 +57,7 @@ Tried only on the invisible desktop, with stand-ins for the microphone and the s
 
 ## On a Mac
 
-`tools/setup && ./build.sh` on Apple silicon builds the same program, and `install/mac-app.sh` packs `build/Mluva Blood.app`. Sound goes through Core Audio, keys and paste through the system's own calls, the network through the system's TLS and saved keys through the login keychain. All tests that are not about Linux pass on Claw Mini. The program has not been opened there, so the microphone, the global keys, the paste and the windows still wait for their first try.
+`tools/setup && ./build.sh` on Apple silicon builds the same program, and `install/mac-app.sh` packs `build/Mluva Blood.app`. Sound goes through Core Audio, keys and paste through the system's own calls, the network through the system's TLS and saved keys through the login keychain. All tests that are not about Linux pass there. The program has not been opened on one, so the microphone, the global keys, the paste and the windows still wait for their first try.
 
 A Mac has no exact text field, drawing, meetings, local models, spoken replies or phone page, no installer, and forgets the account sign-in when it ends.
 

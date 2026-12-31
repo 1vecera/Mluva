@@ -47,7 +47,7 @@ Outside the count: the AWS account service and web workspace (`hosted/`), the Sw
 
 ## Portable by rule
 
-Daniel, 31 December 2026: as much as possible in Blood, with Blood's libraries and its own `ui`, no GTK, so that the same Mluva also runs on macOS. For every row this means:
+As much as possible in Blood, with Blood's libraries and its own `ui`, no GTK, so that the same Mluva also runs on macOS. For every row this means:
 
 - Prefer a Blood package over a system tool, and a system tool over Rust code. Where the "Way round" column names a Linux tool, it is the Linux answer only.
 - What differs between systems lives in `app/platform.blood`. Each package has its own `platform.blood` for the same purpose.
