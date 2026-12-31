@@ -1,4 +1,4 @@
-/// Mluva's speech client: streams 16 kHz, 16-bit mono PCM to ElevenLabs Scribe realtime, or sends a
+/// Mluva's speech client: streams 16 kHz, 16-bit mono PCM to one of four live services, or sends a
 /// finished recording to one of five services, and returns text. The system's libcurl carries the
 /// encrypted WebSocket through `websocket.c` and the requests through `http.c`.
 Package {

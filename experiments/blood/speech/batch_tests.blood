@@ -14,12 +14,16 @@ priv fn fixture(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sy
     std.json.Value.parse(std.sys.Fs.read_text(checkout("rust/$name")?)?)?
 }
 
-/// A running `fake_services.py`.
+/// A running stand-in from `speech/tests`.
 priv linear struct Service { child: std.sys.IoChild, unread: std.bytes.Bytes, address: str }
 
 priv fn Service.start(answers: str, more: [str]) -> Service needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    start_program("fake_services.py", answers, more)?
+}
+
+priv fn start_program(program: str, script: str, more: [str]) -> Service needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.NotFound } {
     let command = std.sys.command("python3")
-    command.args = [checkout("experiments/blood/speech/tests/fake_services.py")?, answers.clone()]
+    command.args = [checkout("experiments/blood/speech/tests/$program")?, script.clone()]
     for word in more { command.args.push(word.clone()) }
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
         stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true
@@ -43,11 +47,11 @@ priv fn Service.line(mut s: Service) -> str fails { std.sys.IoError, std.Malform
 }
 
 /// The next request it received.
-priv fn Service.request(mut s: Service) -> std.json.Value fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
+pub fn Service.request(mut s: Service) -> std.json.Value fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
     std.json.Value.parse(s.line()?)?
 }
 
-priv fn Service.stop(move s: Service) needs { std.sys.Process } {
+pub fn Service.stop(move s: Service) needs { std.sys.Process } {
     let Service { child, .. } = move s
     std.sys.IoChild.abort(move child)
 }

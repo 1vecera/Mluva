@@ -12,7 +12,9 @@ Package {
         Dep { name: "motion" }
         Dep { name: "agents", caps: [.Clock, .Fs, .Net, .Process, .Random, .Stdio], allow_ffi: true }
         Dep { name: "desktop", caps: [.Clock, .Env, .Fs, .Process, .Random], allow_ffi: true }
+        Dep { name: "annotate", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio], allow_ffi: true }
         Dep { name: "local", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "meeting", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio], allow_ffi: true }
         Dep { name: "words", caps: [.Fs, .Random], allow_ffi: true }
         Dep { name: "store", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
         Dep { name: "speech", caps: [.Clock, .Db, .Env, .Fs, .Net, .Process, .Random, .Stdio, .Tty], allow_ffi: true }

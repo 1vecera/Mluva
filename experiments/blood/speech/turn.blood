@@ -1,0 +1,97 @@
+/// One stream of the services that finish a recording in one turn: Microsoft, xAI and Mistral.
+/// Only finished segments become text. A turn that ends without finishing the words it showed
+/// fails, so that the recording is recognised again instead of losing them.
+namespace speech
+
+/// A service's message, reduced to what the turn acts on.
+@derive(Eq, Show)
+priv enum Heeded {
+    /// The service accepted the stream and sound may flow.
+    Ready
+    /// Volatile text of the segment in progress; replaces what was shown before.
+    Interim { text: str }
+    /// Text to add to the volatile end, from a service that sends pieces instead of whole segments.
+    Append { text: str }
+    /// The service ended the turn with its complete text.
+    Complete { text: str }
+    /// The segment in progress came to nothing.
+    Discard
+    /// A finished segment. A later one with the same key replaces it; without a key it is its own.
+    Segment { key: Option<i64>, text: str }
+    /// The service ended the turn; its segments came before.
+    Done
+    Failed { message: str }
+}
+
+/// A recording this long without any text is a failed stream, not silence: services have answered
+/// a stream they could not serve with an empty, otherwise successful result. One second.
+priv const EXPECTS_TEXT_BYTES: u64 = 32_000
+
+@derive(Eq)
+priv struct Piece { key: Option<i64>, text: str }
+
+priv struct Turn {
+    /// The service's name in messages.
+    name: str
+    pieces: Vec<Piece> = []
+    volatile: str = ""
+    /// Bytes of sound sent.
+    sent: u64 = 0
+    /// The end of the sound was announced.
+    finishing: bool = false
+    /// The service ended the turn and its text is complete.
+    done: bool = false
+}
+
+/// What a message means for the caller; `.None` when nothing it shows changes.
+priv fn follow(mut t: Turn, heeded: Heeded) -> Option<Event> {
+    match heeded {
+        .Ready => .None
+        .Failed(message) => .Some(.Failed(message.clone()))
+        .Interim(text) => {
+            t.volatile = trim(text).to_owned()
+            .Some(.Partial(t.volatile.clone()))
+        }
+        .Append(text) => {
+            t.volatile.push(text)
+            .Some(.Partial(trim(t.volatile).to_owned()))
+        }
+        .Discard => {
+            t.volatile = ""
+            .Some(.Partial(""))
+        }
+        .Segment { key, text } => .Some(add_piece(mut t, key, trim(text).to_owned()))
+        .Complete(text) => {
+            let words = trim(text).to_owned()
+            if !words.is_empty() { t.volatile = "" }
+            if end_turn(mut t, !words.is_empty()) is .Some(problem) { return .Some(problem.clone()) }
+            .Some(.Committed(words))
+        }
+        .Done => end_turn(mut t, !t.pieces.is_empty())
+    }
+}
+
+/// Keeps a finished segment. The same one may arrive twice and counts once.
+priv fn add_piece(mut t: Turn, key: Option<i64>, text: str) -> Event {
+    t.volatile = ""
+    if text.is_empty() { return .Partial("") }
+    let known: Option<u64> = if key.is_some() { t.pieces.find_index({ p => p.key == key }) } else { .None }
+    let .Some(at) = known else {
+        t.pieces.push(Piece { key, text: text.clone() })
+        return .Committed(text.clone())
+    }
+    if t.pieces[at].text == text { return .Partial("") }
+    t.pieces[at].text = text.clone()
+    let whole = ""
+    for piece in t.pieces { append_segment(mut whole, piece.text) }
+    .Corrected(whole)
+}
+
+/// Ends the turn, or says why its text cannot be used.
+priv fn end_turn(mut t: Turn, has_text: bool) -> Option<Event> {
+    if !t.finishing { return .Some(.Failed("${t.name} ended the realtime stream before recording stopped.")) }
+    if !trim(t.volatile).is_empty() { return .Some(.Failed("${t.name} did not return final text for the last words.")) }
+    if !has_text && t.sent >= EXPECTS_TEXT_BYTES { return .Some(.Failed("${t.name} returned no realtime text for the recording.")) }
+    t.done = true
+    .None
+}

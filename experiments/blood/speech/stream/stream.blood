@@ -56,7 +56,7 @@ priv fn dictate(mut session: speech.Session) -> str needs { std.sys.Stdio, speec
     let deadline = std.perf.now_ns() + FINAL_NS
     while !session.settled() {
         if std.perf.now_ns() >= deadline {
-            fail speech.Error { message: "ElevenLabs did not return a committed realtime transcript in time." }
+            fail speech.Error { message: "The service did not return a final realtime transcript in time." }
         }
         show(mut session, mut transcript, deadline)?
     }
@@ -82,6 +82,7 @@ priv fn show(mut session: speech.Session, mut transcript: speech.Transcript, unt
     match event {
         .Partial(text) => std.sys.Stdio.write_out("partial: $text\n")?
         .Committed(text) => std.sys.Stdio.write_out("committed: $text\n")?
+        .Corrected(text) => std.sys.Stdio.write_out("corrected: $text\n")?
         .Failed(message) => fail speech.Error { message: message.clone() }
         .Closed => fail speech.Error { message: "The realtime connection is closed." }
     }

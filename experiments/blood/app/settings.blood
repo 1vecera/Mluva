@@ -69,11 +69,13 @@ pub enum Msg {
     Finish
     Agent(mluva.agent.Msg)
     Models(mluva.models.Act)
+    Ink(mluva.ink.Settings)
 }
 
 pub struct State {
     pub section: Section = .Speech
     /// What the page shows; the desk has saved it unless `unsaved` is set.
+    pub ink: mluva.ink.Settings = mluva.ink.Settings {}
     pub models: mluva.models.State = mluva.models.State {}
     /// The microphones that are plugged in, once somebody looked.
     pub devices: desktop.Devices = desktop.Devices { microphones: [], outputs: [] }
@@ -188,6 +190,10 @@ pub fn update(mut s: State, move m: Msg, now_ns: u64, mut asks: Vec<mluva.window
         }
         .Why => s.why = !s.why
         .Agent(m) => asks.push(.Tell(move m))
+        .Ink(next) => {
+            s.ink = next.clone()
+            asks.push(.Ink(next.clone()))
+        }
         .Models(act) => match act {
             .Install => {
                 s.models.busy = true
@@ -379,25 +385,52 @@ priv fn stepper(mut v: ui.View<Msg>, l: mluva.look.Look, key: str, label: str, v
     }
 }
 
-priv fn microphones(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
-    let wanted = s.config.microphone_target ?? ""
-    let names = ["System default"].to_vec()
-    let targets = [""].to_vec()
-    for d in s.devices.microphones {
-        names.push(d.name.clone())
-        targets.push(d.target.clone())
+/// The name of the chosen microphone or output.
+pub fn State.device_name(s: State, output: bool) -> str { desktop.device_name(s.known(output), s.chosen(output)) }
+
+priv fn State.chosen(s: State, output: bool) -> str {
+    let chosen = if output { s.config.system_audio_target.clone() } else { s.config.microphone_target.clone() }
+    chosen ?? ""
+}
+
+/// The devices to choose from, which begin with the system's own choice even before they are looked up.
+priv fn State.known(s: State, output: bool) -> Vec<desktop.Device> {
+    let found = if output { s.devices.outputs.clone() } else { s.devices.microphones.clone() }
+    if found.is_empty() { [desktop.Device { target: "", name: "Default (automatic)" }] } else { found }
+}
+
+priv fn devices(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, output: bool) {
+    let wanted = s.chosen(output)
+    let all = s.known(output)
+    if !all.any({ d => d.target == wanted }) { all.push(desktop.Device { target: wanted.clone(), name: desktop.device_name(all, wanted) }) }
+    let names = all.map({ d => d.name.clone() })
+    let targets = all.map({ d => d.target.clone() })
+    let key = if output { "outputs" } else { "microphones" }
+    mluva.look.text(mut v, l, "$key-name", if output { "Meeting system output" } else { "Microphone" }, .Strong)
+    if output { mluva.look.text(mut v, l, "$key-about", "Meeting captures all audio playing through the selected sink.", .Small) }
+    mluva.look.choice_list(mut v, l, key, names, [], at(targets, wanted), { i =>
+        let next: Option<str> = if targets[i].is_empty() { .None } else { .Some(targets[i].clone()) }
+        .Set(if output { .Output(next) } else { .Microphone(next) })
+    })
+}
+
+/// Drawing on the screen while dictating.
+priv fn drawing(mut v: ui.View<Msg>, l: mluva.look.Look, ink: mluva.ink.Settings) {
+    mluva.look.switch_row(mut v, l, "ink", "Annotate the screen while dictating", "Experimental. On Hyprland, hold the selected key and move to draw; click while holding it to place a pin. Off in Incognito.", ink.enabled, .Ink(mluva.ink.Settings { enabled: !ink.enabled, ..ink }))
+    if !ink.enabled { return }
+    mluva.look.setting(mut v, l, "ink-key", "Drawing key", "Hold this key to draw or place a pin") { mut v =>
+        mluva.look.choice(mut v, l, "keys", "Drawing key", mluva.ink.LABELS, .Some(ink.at()), { i =>
+            let next = ink.clone()
+            next.choose(i)
+            .Ink(next)
+        })
     }
-    if !targets.contains(wanted) {
-        names.push("$wanted (not connected)")
-        targets.push(wanted.clone())
-    }
-    mluva.look.text(mut v, l, "microphone", "Microphone", .Strong)
-    mluva.look.choice_list(mut v, l, "microphones", names, [], at(targets, wanted), { i => .Set(.Microphone(if i == 0 { .None } else { .Some(targets[i].clone()) })) })
 }
 
 priv fn recording(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
     let c = s.config
-    microphones(mut v, l, s)
+    devices(mut v, l, s, false)
+    devices(mut v, l, s, true)
     mluva.look.text(mut v, l, "about", "These choices apply to the next capture and remain unchanged while recording.", .Small)
     mluva.look.setting(mut v, l, "key", "Recording key", "Press once to start and again to stop. F1–F12 may already be used by applications or the desktop; F13–F24 are usually free but absent from most keyboards.") { mut v =>
         v.row("keys", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
@@ -532,6 +565,7 @@ pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, agent: mluva.agen
                 .Speech => speech_page(mut v, l, s)
                 .Recording => {
                     recording(mut v, l, s)
+                    drawing(mut v, l, s.ink)
                     mluva.look.divider(mut v, l, "agent-line")
                     v.scope("agent", .Agent) { mut v => mluva.agent.settings(mut v, l, agent, s.config.global_recording_key) }
                 }

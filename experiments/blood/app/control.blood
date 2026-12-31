@@ -29,6 +29,9 @@ pub fn parse(word: str) -> Option<Order> {
     }
 }
 
+/// Whether the running app understands a word. The drawing words come only from the keys of a recording.
+pub fn known(word: str) -> bool { parse(word).is_some() || (word is "ink" | "ink-up" | "pin") }
+
 pub fn path() -> str needs { std.sys.Env } { "${mluva.platform.runtime_dir()}/mluva-blood.sock" }
 
 /// Sends one command to the running app.
@@ -62,8 +65,14 @@ pub fn obey(a: mluva.engine.Shared, word: str, bell: std.os.Fd) -> bool needs { 
             let _ = a.orders.send(order(c))
             if c is .Quit { return false }
         }
-        .None => ()
+        .None => match word {
+            "ink" => mluva.ink.touch(a.paper, a.camera, .Down)
+            "ink-up" => mluva.ink.touch(a.paper, a.camera, .Up)
+            "pin" => mluva.ink.touch(a.paper, a.camera, .Pin)
+            _ => return true
+        }
     }
+    let _ = try std.os.write_all(bell, [1])
     true
 }
 

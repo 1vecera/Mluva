@@ -9,7 +9,6 @@ pub const REALTIME_MODEL: str = "scribe_v3_live"
 pub const COMMIT_INTERVAL_BYTES: u64 = 800_000
 
 priv const INVALID_EVENT: str = "ElevenLabs returned an invalid realtime transcription event."
-priv const NOT_READY: str = "ElevenLabs did not confirm that realtime transcription was ready."
 
 /// A failure in words a user can read. It never contains the key or the service's own message.
 @derive(Eq, Show)
@@ -19,6 +18,8 @@ pub struct Error { pub message: str }
 pub enum Event {
     Partial { text: str }
     Committed { text: str }
+    /// The service changed a finished segment: all finished text so far, corrected.
+    Corrected { text: str }
     Failed { message: str }
     Closed
 }
@@ -85,19 +86,6 @@ pub fn realtime_url(endpoint: str, language: str, model: str) -> str {
     url
 }
 
-/// Refuses an endpoint that is not a WebSocket address or that carries credentials.
-priv fn check_url(url: str) fails { Error } {
-    let start: u64 = if url.starts_with("wss://") { 6 } else if url.starts_with("ws://") { 5 } else { 0 }
-    let end = start
-    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
-    if start == 0 || end == start {
-        fail Error { message: "The ElevenLabs realtime endpoint must be a ws:// or wss:// URL." }
-    }
-    if url[start..end].contains("@") {
-        fail Error { message: "The ElevenLabs realtime endpoint cannot contain credentials." }
-    }
-}
-
 /// One message of audio for the service. `commit` asks it to finish the segment.
 priv fn audio_message(pcm: [u8], commit: bool) -> str {
     let audio = std.enc.base64_str(pcm, .Standard)
@@ -135,7 +123,7 @@ priv fn service_error(message: std.json.Value) -> Option<str> {
 priv fn session_id(message: [u8]) -> str fails { Error } {
     let event = parse_message(message)?
     if text_field(event, "message_type") != .Some("session_started") {
-        fail Error { message: service_error(event) ?? NOT_READY.clone() }
+        fail Error { message: service_error(event) ?? not_ready("ElevenLabs") }
     }
     let id = text_field(event, "session_id") ?? ""
     if id.is_empty() {
@@ -197,6 +185,10 @@ pub fn Transcript.apply(mut t: Transcript, event: Event) {
         .Committed(text) => {
             t.volatile = ""
             append_segment(mut t.committed, text)
+        }
+        .Corrected(text) => {
+            t.volatile = ""
+            t.committed = trim(text).to_owned()
         }
         .Failed(_) | .Closed => {}
     }

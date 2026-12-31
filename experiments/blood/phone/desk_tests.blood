@@ -1,0 +1,99 @@
+/// The rules for recordings, without a network.
+namespace phone
+
+priv const A: str = "050405bf-f712-4f08-9b65-a33cc58a4a4d"
+priv const B: str = "a854b08a-bc40-492f-a453-58369ecef8d6"
+
+/// The status and sentence of a refusal, or "" for an answer.
+priv fn refusal(answer: Result<Reply, Refused>) -> str {
+    match answer {
+        .Ok(_) => ""
+        .Err(r) => "${r.status} ${r.message}"
+    }
+}
+
+test "live pieces count once, in order, and Stop hands over exactly them" {
+    let d = Desk {}
+    assert d.start(A, "", false, 0)?.phase == "recording"
+    assert refusal(try d.hear(A, 1, [1, 2], 0)) == "409 An audio chunk is missing. Keep the phone recording."
+    assert d.hear(A, 0, [0, 64], 0)?.sequence == 1
+    assert d.hear(A, 0, [0, 64], 0)?.sequence == 1
+    assert d.status().level == 0.5
+    assert refusal(try d.stop(A, 2)) == "409 Some audio has not arrived. Keep the phone recording."
+    assert d.stop(A, 1)?.phase == "processing"
+    assert d.stop(A, 1)?.phase == "processing"
+    let work = d.take() ?? fail std.NotFound {}
+    assert work.recording.sound == [0, 64]
+    assert d.take() is .None
+    d.finish(A, Answer { text: "Hello.", copied: true })
+    assert d.reply(A) == .Some(Reply { identifier: A, phase: "completed", sequence: 1, text: "Hello.", copied: true, message: "Copied to the PC clipboard." })
+}
+
+test "a second phone waits until the first has finished" {
+    let d = Desk {}
+    d.start(A, "", false, 0)?
+    assert refusal(try d.start(B, "", false, 0)) == "409 Finish the current PC recording first."
+    assert d.start(A, "", false, 0)?.phase == "recording"
+    assert refusal(try d.hear(B, 0, [1, 2], 0)).starts_with("409 This desktop session is unavailable.")
+    d.stop(A, 0)?
+    assert refusal(try d.start(B, "", false, 0)) == "409 Finish the current PC recording first."
+    assert refusal(try d.upload(Recording { identifier: B, sound: [1], incognito: false }, "wav")).starts_with("503 ")
+    d.finish(A, Answer { text: "" })
+    assert d.start(B, "", false, 0)?.phase == "recording"
+    assert refusal(try Desk.start(mut Desk {}, B, "Open Mluva first.", false, 0)) == "409 Open Mluva first."
+}
+
+test "a phone that falls silent loses its recording after twenty seconds" {
+    let d = Desk {}
+    d.start(A, "", false, 0)?
+    d.hear(A, 0, [1, 2], 5 * SECOND)?
+    d.expire(25 * SECOND)
+    assert d.status().recording
+    d.expire(25 * SECOND + 1)
+    assert d.reply(A) == .Some(Reply { identifier: A, phase: "cancelled", sequence: 1, message: ENDED })
+    assert d.take() is .None && d.entries[0].sound.is_empty()
+}
+
+test "a cancelled recording is never recognised or completed" {
+    let d = Desk {}
+    d.start(A, "", false, 0)?
+    d.stop(A, 0)?
+    d.cancel(A)?
+    assert d.take() is .None
+    d.finish(A, Answer { text: "Late." })
+    assert (d.reply(A) ?? fail std.NotFound {}).phase == "cancelled"
+}
+
+test "two hours of live sound stop by themselves" {
+    let d = Desk {}
+    d.start(A, "", false, 0)?
+    d.entries[0].sound = Vec.filled(MAX_SOUND - 4, 0)
+    assert d.hear(A, 0, [0, 0], 0)?.phase == "recording"
+    assert d.hear(A, 1, [0, 0], 0)?.phase == "processing"
+    assert d.hear(A, 2, [0, 0], 0)?.sequence == 2
+}
+
+test "an upload is not recognised twice, but a failed one may be sent again" {
+    let d = Desk {}
+    assert d.uploaded(A)? is .None
+    d.upload(Recording { identifier: A, sound: [1], incognito: false }, "wav")?
+    assert (d.uploaded(A)? ?? fail std.NotFound {}).phase == "processing"
+    d.finish(A, Answer { text: "" })
+    assert d.uploaded(A)? is .None
+    d.upload(Recording { identifier: A, sound: [1], incognito: false }, "wav")?
+    d.finish(A, Answer { text: "Yes." })
+    assert (d.uploaded(A)? ?? fail std.NotFound {}).text == "Yes."
+    assert d.entries.len() == 1
+    d.start(B, "", false, 0)?
+    assert (try d.uploaded(B)) is .Err(Refused { status: 409, .. })
+}
+
+test "old answers are forgotten, active recordings are not" {
+    let d = Desk {}
+    d.start(A, "", false, 0)?
+    for i in 0..REMEMBERED {
+        d.upload(Recording { identifier: "$i", sound: [], incognito: false }, "wav")?
+        d.finish("$i", Answer { text: "x" })
+    }
+    assert d.entries.len() < REMEMBERED && d.status().recording
+}

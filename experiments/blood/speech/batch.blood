@@ -41,7 +41,7 @@ priv fn batch_address(given: str, own: str) -> str {
 
 /// Azure region names are lowercase letters and digits. The value becomes part of a host name, so
 /// anything else is refused rather than escaped.
-priv fn microsoft_endpoint(place: str) -> str fails { Error } {
+priv fn azure_region(place: str) -> str fails { Error } {
     if place.is_empty() {
         fail Error { message: "Enter your Azure Speech region in Settings → Providers, or set AZURE_SPEECH_REGION in Mluva's launch environment." }
     }
@@ -50,7 +50,11 @@ priv fn microsoft_endpoint(place: str) -> str fails { Error } {
         valid = valid && (std.text.is_ascii_lower(place.byte(i)) || std.text.is_ascii_digit(place.byte(i)))
     }
     if !valid { fail Error { message: "The Azure Speech region must be a name such as swedencentral." } }
-    "https://$place.api.cognitive.microsoft.com/speechtotext/transcriptions:transcribe?api-version=2025-10-15"
+    place.clone()
+}
+
+priv fn microsoft_endpoint(place: str) -> str fails { Error } {
+    "https://${azure_region(place)?}.api.cognitive.microsoft.com/speechtotext/transcriptions:transcribe?api-version=2025-10-15"
 }
 
 /// The address of the person's own server, without a slash at the end.
@@ -72,12 +76,22 @@ priv fn server_address(address: str) -> str fails { Error } {
 /// The line that carries the key of the person's own server; empty without a key.
 priv fn server_key(key: str) -> str { if key.is_empty() { "" } else { "Authorization: Bearer $key" } }
 
+/// The sentence for a cloud service without a key.
+priv fn missing_key(provider: str) -> str {
+    match provider {
+        "microsoft" => "A Microsoft Azure Speech key is required."
+        "xai" => "An xAI API key is required."
+        "mistral" => "A Mistral API key is required."
+        _ => "An ElevenLabs API key is required."
+    }
+}
+
 priv fn upload(s: Setup, key: str) -> Upload fails { Error } {
+    if key.is_empty() && s.provider != "litellm" { fail Error { message: missing_key(s.provider) } }
     let detect = s.language == "auto"
     let iso = iso_code(s.language)
     match s.provider {
         "microsoft" => {
-            if key.is_empty() { fail Error { message: "A Microsoft Azure Speech key is required." } }
             let own = if s.endpoint.is_empty() { microsoft_endpoint(s.azure_region)? } else { "" }
             let locales = if detect { "" } else { ",\"locales\":[${std.json.encode(iso)}]" }
             let style = "{\"transcribeStyle\":\"verbatim\",\"timestamps\":\"word\"}"
@@ -88,7 +102,6 @@ priv fn upload(s: Setup, key: str) -> Upload fails { Error } {
             }
         }
         "xai" => {
-            if key.is_empty() { fail Error { message: "An xAI API key is required." } }
             let fields: Vec<(str, str)> = [("model", XAI_MODEL.clone())]
             // xAI formats numbers and dates only when it knows the language.
             if !detect {
@@ -98,7 +111,6 @@ priv fn upload(s: Setup, key: str) -> Upload fails { Error } {
             cloud_upload("xAI", batch_address(s.endpoint, XAI_ENDPOINT), "Authorization: Bearer $key", fields)
         }
         "mistral" => {
-            if key.is_empty() { fail Error { message: "A Mistral API key is required." } }
             let fields: Vec<(str, str)> = [("model", MISTRAL_MODEL.clone())]
             if !detect { fields.push(("language", iso)) }
             Upload {
@@ -120,7 +132,6 @@ priv fn upload(s: Setup, key: str) -> Upload fails { Error } {
             }
         }
         _ => {
-            if key.is_empty() { fail Error { message: "An ElevenLabs API key is required." } }
             let fields: Vec<(str, str)> = [
                 ("model_id", s.model.clone()), ("timestamps_granularity", "word"), ("tag_audio_events", "false"), ("diarize", "false"),
             ]

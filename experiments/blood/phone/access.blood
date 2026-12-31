@@ -1,0 +1,120 @@
+/// Who may connect: only a request that Cloudflare Access signed for this page.
+namespace phone
+
+/// The system's check of an RS256 signature. It keeps nothing between calls, so any thread may ask.
+pub shareable extern service Signature {
+    fn rs256(n: [u8], e: [u8], data: [u8], signature: [u8]) -> i32 = "mluva_phone_rs256"
+}
+
+/// Fetches the public keys that sign-ins are checked with.
+pub shareable service Keys {
+    /// The text at `address`, or `.None`.
+    fn fetch(address: str) -> Option<str>
+}
+
+/// The system's `curl`: encrypted only, no redirects, ten seconds at most.
+pub layer Keys.Curl: Keys needs { std.sys.Process } {
+    fn fetch(address: str) -> Option<str> {
+        let command = std.sys.Command {
+            program: "curl"
+            args: ["-q", "--silent", "--fail", "--proto", "=https", "--max-time", "10", "--max-filesize", "262144", "--", address.clone()]
+            cwd: ""
+            stdout: .Capture
+            stderr: .Null
+            timeout_ns: 12_000_000_000
+        }
+        let .Ok(done) = try std.sys.Process.run_status(command) else { return .None }
+        if done.status is .Code { code: 0 } { .Some(done.stdout.clone()) } else { .None }
+    }
+}
+
+@derive(std.Json)
+struct Key { kid: str = "", kty: str = "", n: str = "", e: str = "" }
+
+@derive(std.Json)
+priv struct KeySet { keys: Vec<Key> }
+
+@derive(std.Json)
+priv struct Kind {
+    @std.Json(rename: "type")
+    kind: str = ""
+}
+
+/// The team's keys and what a sign-in must say.
+struct Door {
+    issuer: str
+    audience: str
+    keys: Vec<Key>
+    fetched: u64
+}
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// Letters, digits, dots and dashes, as in a host name; lower case, so that it equals what a browser sends.
+priv fn plain_host(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '.' || c == '-') { return false }
+    }
+    !text.is_empty()
+}
+
+/// Whether `text` is exactly what a browser sends as the origin of a page on an encrypted address.
+priv fn valid_origin(text: str) -> bool {
+    if !text.starts_with("https://") { return false }
+    let host = text[8..text.len()].clone()
+    let colon = std.text.find(host, ":") ?? return plain_host(host)
+    let port = host[colon + 1..host.len()].clone()
+    let number = std.num.parse_u64_radix(port, 10) ?? 0
+    plain_host(host[0..colon].clone()) && number > 0 && number < 65536 && number != 443 && "$number" == port
+}
+
+/// Only the configured team is ever asked for keys; nothing inside a sign-in chooses the address.
+priv fn open_door(team: str, audience: str) -> Door needs { Keys, std.sys.Clock } fails { Error } {
+    let issuer = if team.ends_with("/") { team[0..team.len() - 1].clone() } else { team.clone() }
+    let named = issuer.starts_with("https://") && issuer.ends_with(".cloudflareaccess.com")
+    if !named || !plain_host(issuer[8..issuer.len()].clone()) || audience.is_empty() {
+        fail Error { message: "Use the HTTPS Cloudflare Access team URL and application audience." }
+    }
+    let .Some(keys) = fetch_keys(issuer) else { fail Error { message: "Could not fetch Access signing keys." } }
+    Door { issuer, audience: audience.clone(), keys, fetched: std.sys.Clock.now() }
+}
+
+priv fn fetch_keys(issuer: str) -> Option<Vec<Key>> needs { Keys } {
+    let .Some(text) = Keys.fetch("$issuer/cdn-cgi/access/certs") else { return .None }
+    let .Ok(set) = try std.json.decode<KeySet>(text) else { return .None }
+    .Some(set.keys)
+}
+
+priv fn Door.find(d: Door, kid: str) -> Option<u64> { d.keys.find_index({ key => key.kid == kid && key.kty == "RSA" }) }
+
+/// Whether `token` is a current sign-in to this page: signature, team, application, lifetime and kind.
+/// Keys are renewed every hour, and at most once a minute for one that is not known yet.
+pub fn Door.accepts(mut d: Door, token: str) -> bool needs { Keys, Signature, std.sys.Clock } {
+    let .Ok(header) = try jwt.peek_raw_header_with(token) else { return false }
+    let .Some(kid) = header.kid else { return false }
+    if header.alg != "RS256" { return false }
+    let age = std.sys.Clock.now() - d.fetched
+    if age > 3600 * SECOND || d.find(kid) is .None && age > 60 * SECOND {
+        let .Some(keys) = fetch_keys(d.issuer) else { return false }
+        d.keys = keys
+        d.fetched = std.sys.Clock.now()
+    }
+    let .Some(at) = d.find(kid) else { return false }
+    let .Ok(n) = try std.enc.base64_decode_vec(std.bytes.of_str(d.keys[at].n), .UrlNoPad) else { return false }
+    let .Ok(e) = try std.enc.base64_decode_vec(std.bytes.of_str(d.keys[at].e), .UrlNoPad) else { return false }
+    let rules = jwt.Validation {
+        allowed_algorithms: jwt.AlgorithmSet.empty()
+        now: std.sys.Clock.wall().ns / 1_000_000_000
+        leeway: 5
+        require_iss: true
+        require_aud: true
+        issuer: .Some(d.issuer.clone())
+        audience: .Some(d.audience.clone())
+    }
+    let .Ok(checked) = try jwt.verify_with(token, ["RS256"], rules, jwt.MAX_EXTERNAL_SIG_BYTES) { _, data, signature =>
+        Signature.rs256(n, e, data, signature) == 1
+    } else { return false }
+    let kind = std.json.decode<Kind>(checked.payload_json) ?? Kind {}
+    kind.kind == "app"
+}

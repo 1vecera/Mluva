@@ -24,10 +24,10 @@ test "the realtime model follows the batch model" {
 }
 
 test "only plain WebSocket addresses are accepted" {
-    check_url("wss://api.elevenlabs.io/v1")?
-    check_url("ws://localhost:7?a=b@c")?
+    check_url("ElevenLabs", "wss://api.elevenlabs.io/v1")?
+    check_url("ElevenLabs", "ws://localhost:7?a=b@c")?
     for bad in ["https://example.com", "ws://", "wss:///path", "ws://user:password@example.com"] {
-        assert (try check_url(bad)).is_err()
+        assert (try check_url("ElevenLabs", bad)).is_err()
     }
 }
 
@@ -107,7 +107,7 @@ test "a worker can open a session and gets a plain failure" {
             }
             let result = worker.join()
             assert result.is_err()
-            if result is .Err(Error { message }) { assert message == UNREACHABLE }
+            if result is .Err(Error { message }) { assert message == "ElevenLabs realtime transcription could not reach the service." }
         }
     }
 }

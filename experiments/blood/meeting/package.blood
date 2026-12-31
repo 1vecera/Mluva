@@ -1,0 +1,15 @@
+/// Records the microphone and the computer's sound together, has the recording recognised with the speakers told
+/// apart, and keeps the result as notes. No window; the page in `app/meeting.blood` shows it.
+Package {
+    name: "meeting"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    test_caps: [.Scheduler]
+    // The C library's own calls for private files; no C code of ours.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "store", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "words", caps: [.Fs, .Random], allow_ffi: true }
+        // Its connection carries the upload; its own functions never ask for speakers.
+        Dep { name: "speech", caps: [.Clock, .Env, .Process, .Stdio], allow_ffi: true }
+    ]
+}

@@ -1,0 +1,43 @@
+/// xAI Grok Voice Transcribe 2.0 live: plain sound one way, growing text the other. Each finished
+/// segment arrives twice; its start time tells that it is the same one.
+namespace speech
+
+priv const XAI_REALTIME_ENDPOINT: str = "wss://api.x.ai/v1/stt"
+
+priv fn xai_realtime_url(endpoint: str, language: str) -> str {
+    let query = "model=$XAI_MODEL&encoding=pcm&sample_rate=16000&interim_results=true"
+    if language != "auto" {
+        query.push("&language=")
+        std.url.encode_form(mut query, iso_code(language))
+    }
+    with_query(endpoint, query)
+}
+
+priv fn xai_heed(message: [u8]) -> Option<Heeded> {
+    let invalid = Option.Some(Heeded.Failed("xAI returned an invalid realtime transcription event."))
+    let event = std.json.Value.parse_bytes(message) catch { std.json.Bad { .. } => return invalid }
+    match text_field(event, "type") ?? "" {
+        "transcript.created" => .Some(.Ready)
+        "transcript.partial" => {
+            let .Some(text) = text_field(event, "text") else { return invalid }
+            if is_set(event, "is_final") || is_set(event, "speech_final") {
+                .Some(.Segment { key: start_ms(event), text })
+            } else {
+                .Some(.Interim(text))
+            }
+        }
+        "transcript.done" => .Some(.Done)
+        "error" => .Some(.Failed("xAI realtime transcription reported an error."))
+        _ => .None
+    }
+}
+
+priv fn is_set(event: std.json.Value, key: str) -> bool {
+    if event.get_view(key) is .Some(value) { value.as_bool() == .Some(true) } else { false }
+}
+
+priv fn start_ms(event: std.json.Value) -> Option<i64> {
+    let .Some(value) = event.get_view("start") else { return .None }
+    let .Some(start) = value.as_f64() else { return .None }
+    if start.is_finite() { .Some((start * 1000.0 + 0.5).to_i64()) } else { .None }
+}

@@ -90,6 +90,29 @@ priv fn iso_code(code: str) -> str {
     code.clone()
 }
 
+/// The locale for services that take a language with its region, such as Azure Speech. A code without
+/// a listed one stays an ISO code, which the service may refuse.
+priv fn locale(code: str) -> str {
+    match code {
+        "eng" => "en-US"
+        "ces" => "cs-CZ"
+        "spa" => "es-ES"
+        "fra" => "fr-FR"
+        "deu" => "de-DE"
+        "ita" => "it-IT"
+        "por" => "pt-BR"
+        "nld" => "nl-NL"
+        "jpn" => "ja-JP"
+        "zho" => "zh-CN"
+        "kor" => "ko-KR"
+        "pol" => "pl-PL"
+        "rus" => "ru-RU"
+        "slk" => "sk-SK"
+        "ukr" => "uk-UA"
+        _ => iso_code(code)
+    }
+}
+
 /// The stored code for what a service calls a language, such as `cs-CZ` or `cs`.
 priv fn code_for_locale(locale: str) -> Option<str> {
     let end: u64 = 0

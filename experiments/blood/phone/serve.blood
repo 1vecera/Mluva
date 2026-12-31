@@ -1,0 +1,286 @@
+/// The page's addresses and the server behind them.
+namespace phone
+
+/// What the page needs from the app. `obstacle`, `incognito`, `recent`, `find` and `copy` are called from
+/// the thread that serves and should be quick; `recognise` has a thread of its own.
+pub shareable service Computer {
+    /// Why no live recording can start now, as a full sentence, or "".
+    fn obstacle() -> str
+    fn incognito() -> bool
+    /// The latest 30 finished recordings of this page from the history, newest first.
+    fn recent() -> Vec<Reply> fails { Error }
+    /// One finished recording from the history.
+    fn find(identifier: str) -> Option<Reply> fails { Error }
+    /// Puts `text` on this computer's clipboard.
+    fn copy(text: str) -> bool
+    /// Recognises, delivers and, unless it is incognito, saves one recording.
+    fn recognise(move recording: Recording) -> Answer
+}
+
+/// The result of one recording. An empty `text` means that it failed; an empty `message` gets the usual words.
+pub struct Answer { text: str, copied: bool = false, message: str = "" }
+
+pub struct Settings {
+    /// Always on this computer only; Cloudflare Tunnel connects here. 0 takes any free one.
+    pub port: u16 = 8797
+    /// The page's public address, such as `https://recorder.example`.
+    pub origin: str
+    /// The Cloudflare Access team URL and the audience of its application.
+    pub team: str
+    pub audience: str
+    /// The folder with the page's files, a copy of `web/`.
+    pub page: str
+    /// A folder of its own under `XDG_RUNTIME_DIR`, for sound that is being converted.
+    pub runtime: str
+}
+
+/// Below Cloudflare's limit of 100 MB.
+priv const MAX_UPLOAD: u64 = 90 * 1024 * 1024
+
+priv struct Asset { path: str, file: str, media_type: str }
+
+priv const SCRIPT: str = "text/javascript; charset=utf-8"
+priv const ASSETS: [Asset; 8] = [
+    Asset { path: "/", file: "index.html", media_type: "text/html; charset=utf-8" }
+    Asset { path: "/app.js", file: "app.js", media_type: SCRIPT }
+    Asset { path: "/live.js", file: "live.js", media_type: SCRIPT }
+    Asset { path: "/pcm-worklet.js", file: "pcm-worklet.js", media_type: SCRIPT }
+    Asset { path: "/sw.js", file: "sw.js", media_type: SCRIPT }
+    Asset { path: "/manifest.webmanifest", file: "manifest.webmanifest", media_type: "application/manifest+json" }
+    Asset { path: "/icons/mluva-192.png", file: "icons/mluva-192.png", media_type: "image/png" }
+    Asset { path: "/icons/mluva-512.png", file: "icons/mluva-512.png", media_type: "image/png" }
+]
+
+priv const RECORDINGS: u32 = 20
+priv const UPLOAD: u32 = 21
+priv const RESULT: u32 = 22
+priv const COPY: u32 = 23
+priv const START: u32 = 24
+priv const STATUS: u32 = 25
+priv const PIECE: u32 = 26
+priv const STOP: u32 = 27
+priv const CANCEL: u32 = 28
+
+@derive(std.Json)
+priv struct Said { message: str }
+
+@derive(std.Json, Copy)
+priv struct Copied { copied: bool }
+
+@derive(std.Json, Copy)
+priv struct End { sequence: u64 }
+
+priv fn said(status: u16, message: str) -> http.Response { http.Response.json(status, Said { message: message.clone() }) }
+
+/// A recording's name in its usual spelling.
+priv fn recording_id(text: str) -> str fails { Refused } {
+    let id = std.Uuid.parse(text) catch { _ => fail Refused { status: 400, message: "Invalid recording ID." } }
+    id.text()
+}
+
+/// A finished recording from the history; never while the app is incognito.
+priv fn completed(id: str) -> Option<Reply> needs { Computer } fails { Refused } {
+    if Computer.incognito() { return .None }
+    Computer.find(id) catch { Error { message } => fail Refused { status: 500, message } }
+}
+
+/// Every address of the page. The door is asked before anything else, unknown addresses included.
+priv layer Page(desk: std.sync.Shared<std.sync.Mutex<Desk>>, door: std.sync.Shared<std.sync.Mutex<Door>>, origin: str, files: Vec<Vec<u8>>): http.Exchange
+needs { Computer, Keys, Signature, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..ASSETS.len() { b.add(.Get, ASSETS[i].path, i.to_u32())? }
+        b.add(.Get, "/api/recordings", RECORDINGS)?
+        b.add(.Post, "/api/recordings/{id}", UPLOAD)?
+        b.add(.Get, "/api/recordings/{id}", RESULT)?
+        b.add(.Post, "/api/recordings/{id}/copy", COPY)?
+        b.add(.Post, "/api/live/{id}", START)?
+        b.add(.Get, "/api/live/{id}", STATUS)?
+        b.add(.Post, "/api/live/{id}/chunks/{sequence}", PIECE, http.RoutePolicy { max_body: .Some(MAX_PIECE) })?
+        b.add(.Post, "/api/live/{id}/stop", STOP)?
+        b.add(.Post, "/api/live/{id}/cancel", CANCEL)?
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let token = req.header("cf-access-jwt-assertion") ?? ""
+        if !std.sync.Shared.with_mutex(door, { mut d => d.accepts(token) }) {
+            return .Reply(said(401, "Open the Cloudflare-protected Mluva URL and sign in."))
+        }
+        if !(req.method() is .Get) && (req.header("origin") ?? "") != origin {
+            return .Reply(said(403, "This request did not come from the Mluva page."))
+        }
+        .Proceed
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(answer) { return .Reply(answer) }
+        let route = req.route_id()
+        if route < ASSETS.len().to_u32() {
+            let at = route.to_u64()
+            return .Reply(http.Response.bytes(200, files[at].clone()).with_content_type(ASSETS[at].media_type))
+        }
+        let answer = answer_for(desk, req, route) catch { Refused { status, message } => said(status, message) }
+        .Reply(answer)
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        for (name, value) in [
+            ("Cache-Control", "private, no-store")
+            ("X-Robots-Tag", "noindex, nofollow")
+            ("Referrer-Policy", "no-referrer")
+            ("X-Content-Type-Options", "nosniff")
+            ("Content-Security-Policy", "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'unsafe-inline'; media-src 'self' blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+            ("Permissions-Policy", "microphone=(self), camera=()")
+        ] {
+            head = http.ResponseHead.with_header(move head, name, value) ?? http.ResponseHead.new(500)
+        }
+    }
+}
+
+priv fn answer_for(desk: std.sync.Shared<std.sync.Mutex<Desk>>, req: http.Request, route: u32) -> http.Response needs { Computer, std.sys.Clock } fails { Refused } {
+    if route == RECORDINGS { return recordings()? }
+    let id = recording_id(req.param(0) ?? "")?
+    let now = std.sys.Clock.now()
+    match route {
+        UPLOAD => return upload(desk, id, req)?
+        COPY => return copy(desk, id)?
+        START | STATUS | RESULT => {
+            if completed(id)? is .Some(reply) { return http.Response.json(200, reply) }
+        }
+        _ => ()
+    }
+    let reply = match route {
+        START => {
+            let obstacle = Computer.obstacle()
+            let incognito = Computer.incognito()
+            std.sync.Shared.with_mutex(desk, { mut d => d.start(id, obstacle, incognito, now)? })
+        }
+        PIECE => {
+            let piece = req.body_bytes()
+            let sequence = std.num.parse_u64_radix(req.param(1) ?? "", 10) catch { _ => fail Refused { status: 400, message: "Expected 16 kHz mono PCM16 audio." } }
+            if piece.is_empty() || piece.len() > MAX_PIECE || piece.len() % 2 != 0 {
+                fail Refused { status: 400, message: "Expected 16 kHz mono PCM16 audio." }
+            }
+            std.sync.Shared.with_mutex(desk, { mut d => d.hear(id, sequence, piece, now)? })
+        }
+        STOP => {
+            let end = std.json.decode_bytes<End>(req.body_bytes()) catch { _ => fail Refused { status: 400, message: "Some audio has not arrived. Keep the phone recording." } }
+            std.sync.Shared.with_mutex(desk, { mut d => d.stop(id, end.sequence)? })
+        }
+        CANCEL => std.sync.Shared.with_mutex(desk, { mut d => d.cancel(id)? })
+        _ => {
+            let missing = if route == RESULT { Refused { status: 404, message: "Recording not found." } } else { conflict("This desktop session is unavailable. Keep the phone audio and retry its transfer.") }
+            std.sync.Shared.with_mutex(desk, { d => d.reply(id) }) ?? fail missing
+        }
+    }
+    http.Response.json(200, reply)
+}
+
+priv fn recordings() -> http.Response needs { Computer } fails { Refused } {
+    if Computer.incognito() { return http.Response.json(200, Vec.new<Reply>()) }
+    let latest = Computer.recent() catch { Error { message } => fail Refused { status: 500, message } }
+    http.Response.json(200, latest)
+}
+
+priv fn upload(desk: std.sync.Shared<std.sync.Mutex<Desk>>, id: str, req: http.Request) -> http.Response needs { Computer } fails { Refused } {
+    // Sending the same recording again never recognises, or pays for, it twice.
+    if std.sync.Shared.with_mutex(desk, { d => d.uploaded(id)? }) is .Some(reply) { return http.Response.json(200, reply) }
+    if completed(id)? is .Some(reply) { return http.Response.json(200, reply) }
+    let received = req.body_bytes()
+    if received.is_empty() { fail Refused { status: 400, message: "The recording is empty." } }
+    let format = format_of(req.header("content-type") ?? "") ?? fail Refused { status: 415, message: "Unsupported recording format." }
+    let recording = Recording { identifier: id.clone(), sound: received.to_vec(), incognito: Computer.incognito() }
+    let reply = std.sync.Shared.with_mutex(desk, { mut d => d.upload(move recording, format)? })
+    http.Response.json(202, reply)
+}
+
+priv fn copy(desk: std.sync.Shared<std.sync.Mutex<Desk>>, id: str) -> http.Response needs { Computer } fails { Refused } {
+    let known = completed(id)? ?? std.sync.Shared.with_mutex(desk, { d => d.reply(id) }) ?? Reply { identifier: id.clone(), phase: "" }
+    if known.text.is_empty() { fail Refused { status: 404, message: "Completed recording not found." } }
+    let copied = Computer.copy(known.text)
+    if copied {
+        std.sync.Shared.with_mutex(desk, { mut d => if d.find(id) is .Some(at) { d.entries[at].reply.copied = true } })
+    }
+    http.Response.json(200, Copied { copied })
+}
+
+/// Notices phones that are gone, and that the page should stop.
+priv layer Watch(desk: std.sync.Shared<std.sync.Mutex<Desk>>): http.Ticker needs { std.sys.Clock } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let now = std.sys.Clock.now()
+        let stopping = std.sync.Shared.with_mutex(desk, { mut d =>
+            d.expire(now)
+            d.stopping
+        })
+        if stopping { .Stop } else { .Continue }
+    }
+}
+
+/// Converts and recognises one recording after another until the page stops.
+priv fn recognise_all(desk: std.sync.Shared<std.sync.Mutex<Desk>>, runtime: str) needs { Computer, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    while true {
+        let (next, busy, stopping) = std.sync.Shared.with_mutex(desk, { mut d =>
+            (d.take(), d.recording() is .Some(_), d.stopping)
+        })
+        if stopping { return }
+        let .Some(work) = move next else {
+            // Quick while somebody is speaking, so that the text comes soon after Stop.
+            std.sys.Clock.sleep(std.time.millis(if busy { 25 } else { 200 }))
+            continue
+        }
+        let Work { recording, format } = move work
+        let id = recording.identifier.clone()
+        let answer = answer_to(move recording, format, runtime)
+        std.sync.Shared.with_mutex(desk, { mut d => d.finish(id, answer) })
+    }
+}
+
+priv fn answer_to(move recording: Recording, format: str, runtime: str) -> Answer needs { Computer, std.sys.Fs, std.sys.Process } {
+    if !format.is_empty() {
+        let sound = convert(runtime, format, recording.sound) catch { Error { message } => return Answer { text: "", message } }
+        recording.sound = sound
+    }
+    Computer.recognise(move recording)
+}
+
+/// Serves the page on this computer until `line.close()`. `line.status()` tells when it answers.
+pub fn serve(settings: Settings, line: Line) needs { Computer, Keys, Signature, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { Error } {
+    if !valid_origin(settings.origin) { fail Error { message: "The phone page's address must be an HTTPS origin with no path." } }
+    let files: Vec<Vec<u8>> = []
+    for i in 0..ASSETS.len() {
+        files.push(std.sys.Fs.read("${settings.page}/${ASSETS[i].file}") catch { _ => fail Error { message: "The files of the phone page are missing." } })
+    }
+    let door = std.sync.Shared.new_mutex<Door>(open_door(settings.team, settings.audience)?)
+    defer std.sync.Shared.release_mutex(move door)
+    let config = http.ServerConfig {
+        port: settings.port
+        // A sign-in may take 16 KB, and a browser sends it twice.
+        config: http.Config { max_body: MAX_UPLOAD, max_head: 65536, max_headers: 100 }
+        max_conns: 64
+        tick_ms: .Some(200)
+        drain_ms: 1000
+    }
+    let (server, handle) = http.BoundServer.bind(config) catch { _ => fail Error { message: "The phone page's port ${settings.port} is already in use." } }
+    // Only after binding: another running page may be using the folder.
+    if (try open_runtime(settings.runtime)) is .Err(Error { message }) {
+        handle.release()
+        server.close()
+        fail Error { message }
+    }
+    let port = handle.port()
+    let desk = line.desk.share()
+    defer std.sync.Shared.release_mutex(move desk)
+    handle.release()
+    std.sync.Shared.with_mutex(desk, { mut d => d.port = port })
+    let ended = scope {
+        let worker = fork { recognise_all(desk, settings.runtime) }
+        let ended = provide { Page(desk, door, settings.origin, files), Watch(desk), http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            let whole: Option<()> = try server.run()
+            whole is .Some(_)
+        }
+        std.sync.Shared.with_mutex(desk, { mut d => d.stopping = true })
+        worker.join_ok()
+        ended
+    }
+    std.sync.Shared.with_mutex(desk, { mut d => d.port = 0 })
+    if !ended { fail Error { message: "The phone page stopped unexpectedly." } }
+}

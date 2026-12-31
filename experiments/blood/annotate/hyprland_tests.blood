@@ -48,7 +48,7 @@ needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } f
     defer std.r#test.TempDir.close(move folder)?
     let peer = Peer.start(folder.path(), answers)?
     defer peer.stop()
-    let wrong = match (try bind_keys(peer.socket, APP, TOKEN, .Shift)) { .Ok(_) => "", .Err(e) => e.message.clone() }
+    let wrong = match (try bind_keys(peer.socket, APP, "/opt/mluva-blood", TOKEN, .Shift)) { .Ok(_) => "", .Err(e) => e.message.clone() }
     let made: Vec<str> = []
     for _ in 0..requests { made.push(peer.request()?) }
     (wrong, made)
@@ -57,7 +57,7 @@ needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } f
 test "both bindings are added, confirmed and removed" {
     provide { std.sys.Host, std.os.Libc } {
         let (wrong, made) = attempt("{\"j/binds\":[\"[]\",${std.json.encode(OURS)}],\"eval\":[\"ok\"]}", 3)?
-        assert(wrong == "" && made[1].starts_with("/eval do\n") && made[1].contains("hl.bind(\"SHIFT + mouse:272\", hl.dsp.global(\"cz.mluva.Blood:annotate-pin\")"))
+        assert(wrong == "" && made[1].starts_with("/eval do\n") && made[1].contains("hl.bind(\"SHIFT + mouse:272\", hl.dsp.exec_cmd(\"\\\"/opt/mluva-blood\\\" pin\")"))
         assert(made[1].contains("non_consuming = true, ignore_mods = true, transparent = true") && made[1].contains(TOKEN))
     }
 }

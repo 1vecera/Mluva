@@ -1,0 +1,16 @@
+/// Which conversation a folder of screen drawings belongs to.
+namespace store
+
+/// Notes that the drawings `id` were made during a recording.
+pub fn History.keep_drawing(mut h: History, identifier: str, id: str, keyframes: u64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let _ = run(mut h.db, "INSERT INTO conversation_annotations (identifier, history_identifier, created_at, keyframes) VALUES (?, ?, ?, ?)",
+        [text(id), text(identifier), text(std.time.format_rfc3339(std.sys.Clock.wall())), .Int(keyframes.to_i64())])?
+}
+
+/// The drawings that still belong to a conversation. Deleting a recording drops them from here.
+pub fn History.drawings(mut h: History) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut h.db, "SELECT identifier FROM conversation_annotations ORDER BY created_at, identifier", [])?
+    let names: Vec<str> = []
+    for row in 0..rows.len() { names.push(text_at(rows, row, 0)) }
+    names
+}

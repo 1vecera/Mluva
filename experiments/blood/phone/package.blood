@@ -1,0 +1,22 @@
+/// Mluva's phone microphone: a private web page on this computer's own address, reached from a phone
+/// through Cloudflare Access and Tunnel. It hands finished recordings to the app and shows the text.
+/// Not Blood yet: OpenSSL checks sign-in signatures (`verify.c`), `curl` fetches the public keys for them
+/// and `ffmpeg` reads the browser's sound files.
+Package {
+    name: "phone"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Env, .Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        // Named here because the workspace approves only what a package names itself.
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+        Dep { name: "jwt", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["mluva_phone_*"]
+        common: Link { c_sources: ["verify.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+        linux: Link { libs: ["crypto"] }
+    }
+}

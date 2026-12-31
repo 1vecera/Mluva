@@ -147,6 +147,9 @@ priv fn Drawing.want(mut d: Drawing, stroke: u64) {
     } else { d.reveal(stroke, t) }
 }
 
+/// Whether a picture is wanted.
+pub fn Drawing.wants(d: Drawing) -> bool { !d.wanted.is_empty() }
+
 /// The next picture to take, at once and away from the main thread; `.None` when none is wanted.
 pub fn Drawing.next_shot(mut d: Drawing) -> Option<Shot> { if d.wanted.is_empty() { .None } else { (try d.wanted.remove(0)).ok() } }
 

@@ -62,25 +62,28 @@ void mluva_http_close(uint64_t handle) {
     free(http);
 }
 
-/* Add each line of `lines` as one header. */
-static int add_headers(struct mluva_http *http, const uint8_t *lines, size_t length) {
+/* Add each line of `lines` to `list` as one header. `websocket.c` uses it too. */
+int mluva_http_lines(struct curl_slist **list, const uint8_t *lines, size_t length) {
     size_t start = 0;
-    /* An upload starts at once instead of asking the service first. */
-    http->headers = curl_slist_append(NULL, "Expect:");
-    if (!http->headers) return 0;
     for (size_t at = 0; at <= length; at++) {
         if (at < length && lines[at] != '\n') continue;
         if (at > start) {
             char *line = strndup((const char *)lines + start, at - start);
-            struct curl_slist *longer = line ? curl_slist_append(http->headers, line) : NULL;
+            struct curl_slist *longer = line ? curl_slist_append(*list, line) : NULL;
             if (line) explicit_bzero(line, at - start);
             free(line);
             if (!longer) return 0;
-            http->headers = longer;
+            *list = longer;
         }
         start = at + 1;
     }
     return 1;
+}
+
+/* An upload starts at once instead of asking the service first. */
+static int add_headers(struct mluva_http *http, const uint8_t *lines, size_t length) {
+    http->headers = curl_slist_append(NULL, "Expect:");
+    return http->headers && mluva_http_lines(&http->headers, lines, length);
 }
 
 /* Start a POST of `body`, or a GET when it is empty. The exchange fails when connecting takes
@@ -110,6 +113,8 @@ uint64_t mluva_http_open(const uint8_t *url, size_t url_length, const uint8_t *h
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, http);
         set = curl_easy_setopt(curl, CURLOPT_URL, address);
         if (!set) set = curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+        /* Sound for a server on this computer must not pass a system proxy. */
+        if (!set) set = curl_easy_setopt(curl, CURLOPT_NOPROXY, "127.0.0.1,localhost,::1");
         if (!set) set = curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
         if (!set) set = curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
         if (!set) set = curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);

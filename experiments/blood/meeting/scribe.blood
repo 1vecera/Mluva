@@ -1,0 +1,108 @@
+/// The recognition of a meeting: ElevenLabs Scribe with the speakers told apart.
+namespace meeting
+
+/// How to reach the service.
+pub struct Scribe {
+    /// A stand-in on this computer for tests; empty for the service itself.
+    pub endpoint: str = ""
+    pub key: str
+    pub model: str
+    pub language: str
+}
+
+/// What the service heard.
+priv struct Heard { text: str, language: str, id: Option<str>, turns: Vec<Turn> }
+
+/// The key goes only to an encrypted address or to this computer.
+priv fn address(endpoint: str) -> Option<str> {
+    if endpoint.is_empty() { return .Some("https://api.elevenlabs.io/v1/speech-to-text") }
+    let http = if endpoint.starts_with("ws") { "http${endpoint[2..endpoint.len()]}" } else { endpoint.clone() }
+    if http.starts_with("https://") || http.starts_with("http://127.0.0.1:") || http.starts_with("http://localhost:") { .Some(http) } else { .None }
+}
+
+priv fn printable(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < ' ' || text.byte(i) > '~' { return false } }
+    true
+}
+
+/// The form with the settings and the sound as a WAV file.
+priv fn form(s: Scribe, pcm: [u8], boundary: str) -> Vec<u8> {
+    let fields = [("model_id", s.model.clone()), ("timestamps_granularity", "word"), ("tag_audio_events", "false"), ("diarize", "true")].to_vec()
+    if s.language != "auto" { fields.push(("language_code", s.language.clone())) }
+    let body: Vec<u8> = Vec.with_capacity(pcm.len + 2_048)
+    let part = "Content-Disposition: form-data; name="
+    for (name, value) in fields { body.push_bytes(std.bytes.of_str("--$boundary\r\n$part\"$name\"\r\n\r\n$value\r\n")) }
+    body.push_bytes(std.bytes.of_str("--$boundary\r\n$part\"file\"; filename=\"recording.wav\"\r\nContent-Type: audio/wav\r\n\r\n"))
+    body.push_bytes(header(pcm.len))
+    body.push_bytes(pcm)
+    body.push_bytes(std.bytes.of_str("\r\n--$boundary--\r\n"))
+    body
+}
+
+/// Uploads the sound and reads the answer. `.None` for every failure: the person gets one sentence for all of them.
+/// Another thread ends it with `stop`.
+fn Scribe.hear(s: Scribe, pcm: [u8], stop: std.sync.Atomic<bool>) -> Option<Heard> needs { speech.Socket, std.sys.Random } {
+    let .Some(url) = address(s.endpoint) else { return .None }
+    let .Ok(mark) = (try std.Uuid.v4()) else { return .None }
+    if s.key.is_empty() || !printable(s.key) || !printable(url) { return .None }
+    let boundary = "MluvaBoundary${mark.text().replace("-", "")}"
+    let headers = "Content-Type: multipart/form-data; boundary=$boundary\nUser-Agent: Mluva\nxi-api-key: ${s.key}"
+    let handle = speech.Socket.http_open(std.bytes.of_str(url), std.bytes.of_str(headers), form(s, pcm, boundary), 256_000_000, 300)
+    if handle == 0 { return .None }
+    defer speech.Socket.http_close(handle)
+    while speech.Socket.http_wait(handle, 50) == 0 { if stop.load(.Acquire) { return .None } }
+    let length = speech.Socket.http_length(handle)
+    if stop.load(.Acquire) || !(speech.Socket.http_status(handle) >= 200 && speech.Socket.http_status(handle) < 300) || length < 0 { return .None }
+    let answer = Vec.filled(length.to_u64(), 0u8)
+    speech.Socket.http_take(handle, mut answer)
+    let .Ok(v) = (try std.json.Value.parse_bytes(answer)) else { return .None }
+    heard(v)
+}
+
+priv fn heard(v: std.json.Value) -> Option<Heard> {
+    let .Some(text) = field(v, "text") else { return .None }
+    let .Some(language) = field(v, "language_code") else { return .None }
+    .Some(Heard { text: words.trim(text), language, id: field(v, "transcription_id"), turns: turns_in(v) })
+}
+
+priv fn field(v: std.json.Value, key: str) -> Option<str> { if v.get_view(key) is .Some(x) { x.as_str() } else { .None } }
+
+priv fn time(v: std.json.Value, key: str, least: f64) -> f64 {
+    if v.get_view(key) is .Some(x) { if x.as_f64() is .Some(n) { return std.num.max(n, least) } }
+    least
+}
+
+/// Joins the words of one speaker in a row into a turn.
+priv fn turns_in(v: std.json.Value) -> Vec<Turn> {
+    let turns: Vec<Turn> = []
+    let open: Option<Turn> = .None
+    let ended = 0.0
+    let .Some(list) = v.get_view("words") else { return turns }
+    for i in 0..list.len() {
+        let .Some(w) = list.at_view(i) else { continue }
+        if !((field(w, "type") ?? "") is "word" | "spacing") { continue }
+        let .Some(text) = field(w, "text") else { continue }
+        let before = if open is .Some(o) { o.speaker.clone() } else { "speaker_unknown" }
+        let named = field(w, "speaker_id") ?? ""
+        let speaker = if named.is_empty() { before.clone() } else { named }
+        let start = if w.get_view("start") is .Some(_) { time(w, "start", 0.0) } else { ended }
+        let end = time(w, "end", start)
+        if open is .Some(o) && speaker != before { push_turn(mut turns, o); open = .None }
+        ended = std.num.max(ended, end)
+        open = .Some(if open is .Some(o) { Turn { text: "${o.text}$text", end: ended, ..o.clone() } } else { Turn { speaker, text, start, end: ended } })
+    }
+    if open is .Some(o) { push_turn(mut turns, o) }
+    turns
+}
+
+priv fn push_turn(mut turns: Vec<Turn>, t: Turn) {
+    let text = words.trim(t.text)
+    if !text.is_empty() { turns.push(Turn { speaker: speaker_name(t.speaker), text, start: t.start, end: std.num.max(t.end, t.start) }) }
+}
+
+/// "speaker_0" is "Speaker 1" for people; a name the service gives otherwise stays.
+priv fn speaker_name(id: str) -> str {
+    if !id.starts_with("speaker_") { return id.clone() }
+    let n: Option<u64> = (try std.num.parse_u64(id[8..id.len()])).ok()
+    if n is .Some(k) { "Speaker ${k + 1}" } else { id.clone() }
+}

@@ -34,12 +34,12 @@ priv fn Setup.open_key(s: Setup) -> str fails { Error } {
 }
 
 /// Whether the service can give words while the person still speaks.
-pub fn Setup.live(s: Setup) -> bool { s.provider == "elevenlabs" }
+pub fn Setup.live(s: Setup) -> bool { s.provider is "elevenlabs" | "microsoft" | "xai" | "mistral" }
 
 /// Opens a live session. Ask `live` first.
 pub fn listen(s: Setup) -> Session needs { Socket } fails { Error } {
-    let endpoint = if s.endpoint.is_empty() { REALTIME_ENDPOINT.clone() } else { s.endpoint.clone() }
-    open(realtime_url(endpoint, s.language, realtime_model(s.model)), s.open_key()?)?
+    let id = fresh_id()
+    connect(service_name(s.provider), door(s, s.open_key()?, id)?)?
 }
 
 /// Recognises a finished recording: 16 kHz, 16-bit mono samples. It may take as long as the service needs.

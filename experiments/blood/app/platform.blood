@@ -66,3 +66,9 @@ pub fn program() -> str needs { std.sys.Env, std.sys.Fs } {
 pub fn runtime_dir() -> str needs { std.sys.Env } {
     std.sys.Env.var("XDG_RUNTIME_DIR") ?? (std.sys.Env.var("TMPDIR") ?? "/tmp")
 }
+
+/// A file that came with the program.
+pub fn beside(name: str) -> str needs { std.sys.Process } {
+    let exe = std.sys.Process.self_path() catch { _ => "" }
+    std.path.join(std.path.parent(exe) catch { _ => "." }, name)
+}

@@ -46,6 +46,8 @@ pub enum Ask {
     /// What became of a conversation's text at its agent.
     Outcome { id: str, outcome: str }
     Step { session: str, event: store.RouteEvent, route: store.Route, seconds: f64 }
+    /// One step of a meeting for the timing ledger.
+    Meeting { id: str, stage: store.Stage, provider: store.Provider, outcome: store.Outcome, seconds: f64 }
     Recent { query: str, limit: i64 }
     Open(str)
     SaveText { id: str, text: str }
@@ -100,6 +102,9 @@ priv linear struct Desk {
     priv ledger: store.Ledger
     priv words: words.PersonalizationStore
     priv paths: store.Paths
+    /// The drawings that belong to the next recording that is kept.
+    priv drawn: str
+    priv keyframes: u64
 }
 
 priv fn title_of(e: store.Entry, text: str) -> str { if e.title is .Some(t) { t.clone() } else { store.fallback_title(text) } }
@@ -236,13 +241,14 @@ priv fn Desk.time(mut d: Desk, t: mluva.engine.Take, delivery_ms: Option<i64>) n
 priv fn Desk.prune(mut d: Desk, config: store.Config) needs { std.sys.Fs, std.sys.Clock } fails { store.Error } {
     let days = config.retention_days()?
     if days > 0 { let _ = d.history.prune(days, [], std.sys.Clock.wall())? }
+    d.sweep()?
 }
 
 /// Writes one recording into the history. `text` is what was delivered.
 priv fn Desk.keep(mut d: Desk, t: mluva.engine.Take, heard: speech.Heard, text: str, outcome: str, keep_audio: bool, delivery_ms: i64) -> store.Entry
 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { store.Error } {
     if !keep_audio { std.os.unlink_quiet(t.file) }
-    d.history.add(store.NewEntry {
+    let entry = d.history.add(store.NewEntry {
         raw_text: heard.text.clone(), delivered_text: text.clone()
         language_code: if heard.language.is_empty() { t.config.language_code.clone() } else { heard.language.clone() }
         transcription_id: heard.id.clone(), delivery_outcome: outcome.clone(), application_identifier: some(t.application)
@@ -251,14 +257,55 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { store.E
         recognition_route: .Some(t.route.clone()), recognition_fallback_reason: t.fallback.clone()
         recognition_ms: .Some(t.recognition_ms), enhancement_ms: .Some(0), delivery_ms: .Some(delivery_ms)
     })?
+    if !d.drawn.is_empty() {
+        d.history.keep_drawing(entry.identifier, d.drawn, d.keyframes)?
+        d.drawn = ""
+    }
+    entry
 }
 
-priv fn Desk.finish(mut d: Desk, t: mluva.engine.Take, news: std.sync.Channel<News>, fields: desktop.Fields)
+/// A picture takes three seconds at most, and the last one was asked for before the recording ended.
+priv const SKETCH_NS: u64 = 6_000_000_000
+
+/// What was drawn during the recording `name`. Older drawings that nobody waited for go.
+priv fn sketch(name: str, sketches: std.sync.Channel<mluva.ink.Sketch>) -> Option<mluva.ink.Sketch> needs { std.sys.Fs } {
+    while sketches.recv_timeout(SKETCH_NS) is .Ok(s) {
+        if s.name == name { return .Some(s.clone()) }
+        annotate.remove_frames(s.folder)
+    }
+    .None
+}
+
+/// Writes the illustrated note of a recording and returns the words that lead an agent to it. The next recording
+/// that is kept owns it.
+priv fn Desk.illustrate(mut d: Desk, s: mluva.ink.Sketch, said: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { annotate.Error } {
+    let folder = std.path.join(d.paths.data, "annotations")
+    let font = std.sys.Fs.read(mluva.platform.beside("JetBrainsMono-Bold.ttf")) catch { _ => fail annotate.Error { message: "The font for screen annotations is missing." } }
+    let used = d.history.drawings() catch { _ => fail annotate.Error { message: "Could not save the screen annotation." } }
+    let id = annotate.reserve_bundle(folder, used)?
+    errdefer { let _ = try annotate.delete_bundle(folder, id) }
+    let words = annotate.transcript(said, [], s.capture.preview, s.capture.duration_ms)
+    let bundle = annotate.write_bundle(annotate.bundle_folder(folder, id)?, s.capture, words, font)?
+    d.drawn = id
+    d.keyframes = bundle.keyframes
+    bundle.summary.clone()
+}
+
+/// Deletes drawings whose conversation is gone.
+priv fn Desk.sweep(mut d: Desk) needs { std.sys.Fs } fails { store.Error } {
+    let folder = std.path.join(d.paths.data, "annotations")
+    let .Ok(there) = (try std.sys.Fs.list(folder)) else { return }
+    let owned = d.history.drawings()?
+    for f in there { if !owned.contains(f.name) { let _ = try annotate.delete_bundle(folder, f.name) } }
+}
+
+priv fn Desk.finish(mut d: Desk, t: mluva.engine.Take, news: std.sync.Channel<News>, fields: desktop.Fields, sketches: std.sync.Channel<mluva.ink.Sketch>)
 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, words.LocalTime } fails { store.Error } {
     let keep_failed = !t.config.incognito_mode && t.config.audio_retention_policy.should_retain(false)
     let keep_good = !t.config.incognito_mode && t.config.audio_retention_policy.should_retain(true)
     let heard = match t.heard {
         .Err(e) => {
+            if t.sketched && sketch(t.session, sketches) is .Some(s) { annotate.remove_frames(s.folder) }
             let _ = try d.time(t, .None)
             if !t.config.incognito_mode { let _ = d.keep(t, speech.Heard {}, "", "recognition-failed", keep_failed, 0)? }
             let rest = if keep_failed { "The recording is kept in History to try again." } else { "The recording was erased." }
@@ -269,6 +316,15 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
         }
         .Ok(h) => speech.Heard { text: h.text.clone(), language: h.language.clone(), id: h.id.clone() }
     }
+    let drawn = ""
+    let lost = ""
+    if t.sketched && sketch(t.session, sketches) is .Some(s) {
+        match try d.illustrate(s, heard.text) {
+            .Ok(summary) => drawn = summary.clone()
+            .Err(e) => lost = " ${e.message} The dictation was delivered without screen annotation."
+        }
+        annotate.remove_frames(s.folder)
+    }
     // Words for an agent, or only for Mluva, touch neither the clipboard nor another window.
     let kept = t.goal is .Agent | .Keep && t.conversation.is_empty()
     if heard.text.trim().is_empty() {
@@ -277,7 +333,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
         if kept { let _ = news.send(.Changed) }
         return
     }
-    let text = d.prepared(t.config, heard.text, t.application)
+    let text = annotate.delivered_text(d.prepared(t.config, heard.text, t.application), drawn)
     if kept {
         let id = ""
         if t.config.incognito_mode {
@@ -315,7 +371,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
     let sent = deliver(fields, text, t)
     let took = ((std.sys.Clock.now() - from) / 1_000_000).to_i64()
     let _ = try d.time(t, .Some(took))
-    let said = sent.said.clone()
+    let said = "${sent.said}$lost"
     if t.fallback is .Some(why) { said = "$said ${fallback_words(why, store.scribe_display_name(t.config.transcription_model))}" }
     match try d.keep(t, heard, text, sent.outcome, keep_good, took) {
         .Ok(entry) => { let _ = news.send(.Opened(d.conversation(entry.identifier)?)) }
@@ -355,10 +411,10 @@ priv fn Desk.rows(mut d: Desk, entries: [store.Entry], twelve_hours: bool) -> Ve
     rows
 }
 
-priv fn Desk.answer(mut d: Desk, ask: Ask, config: std.sync.Mutex<store.Config>, news: std.sync.Channel<News>, fields: desktop.Fields)
+priv fn Desk.answer(mut d: Desk, ask: Ask, config: std.sync.Mutex<store.Config>, news: std.sync.Channel<News>, fields: desktop.Fields, sketches: std.sync.Channel<mluva.ink.Sketch>)
 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, words.LocalTime } fails { store.Error } {
     match ask {
-        .Finished(t) => if t.retry.is_empty() { d.finish(t, news, fields)? } else { d.finish_retry(t, news)? }
+        .Finished(t) => if t.retry.is_empty() { d.finish(t, news, fields, sketches)? } else { d.finish_retry(t, news)? }
         .Dropped => { let _ = news.send(.Dropped) }
         .Outcome { id, outcome } => {
             let e = d.history.find(id)?
@@ -370,6 +426,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
             let secret = config.with { mut c => c.incognito_mode }
             if !secret { d.ledger.record_route(session, event, route, seconds)? }
         }
+        .Meeting { id, stage, provider, outcome, seconds } => d.ledger.record(id, "meeting", stage, provider, outcome, seconds)?
         .Recent { query, limit } => {
             let clock = config.with { mut c => c.time_format.clone() }
             let found = d.history.search(query, limit + 1, .None)?
@@ -388,6 +445,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
         }
         .Delete(id) => {
             d.history.delete(id)?
+            d.sweep()?
             let _ = news.send(.Changed)
         }
         .Targets { id, query } => { let _ = news.send(.Targets(d.rows(d.history.search(query, 80, .Some(id.clone()))?, config.with { mut c => c.time_format == "12h" })?)) }
@@ -457,7 +515,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
 }
 
 /// Runs until the questions end. A failure becomes a sentence in the window, never the end of the desk.
-pub fn run(paths: store.Paths, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>, config: std.sync.Mutex<store.Config>, fields: desktop.Fields, bell: std.os.Fd)
+pub fn run(paths: store.Paths, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>, config: std.sync.Mutex<store.Config>, fields: desktop.Fields, sketches: std.sync.Channel<mluva.ink.Sketch>, bell: std.os.Fd)
 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, words.LocalTime } {
     let opened: Result<(), store.Error> = try {
         let desk = Desk {
@@ -465,11 +523,13 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
             ledger: store.Ledger.open(paths.diagnostics_file(), 1_000)?
             words: words.PersonalizationStore.open(std.path.join(paths.data, "personalization.json"))
             paths: paths.clone()
+            drawn: ""
+            keyframes: 0
         }
         defer desk.close()
         let _ = try desk.prune(config.with { mut c => c.clone() })
         while (try asks.recv()) is .Ok(ask) {
-            if (try desk.answer(ask, config, news, fields)) is .Err(e) { let _ = news.send(.Said(e.text())) }
+            if (try desk.answer(ask, config, news, fields, sketches)) is .Err(e) { let _ = news.send(.Said(e.text())) }
             let _ = try std.os.write_all(bell, [1])
         }
     }

@@ -1,0 +1,252 @@
+/// The recordings in progress and the latest answers, held in memory only.
+namespace phone
+
+pub struct Error { message: str }
+
+/// What the page is told about one recording.
+@derive(std.Json, Eq, Show)
+pub struct Reply {
+    pub identifier: str
+    /// `recording`, `processing`, `completed`, `failed` or `cancelled`.
+    pub phase: str
+    /// How many pieces of a live recording have arrived.
+    pub sequence: u64 = 0
+    pub text: str = ""
+    /// Whether the text is on this computer's clipboard.
+    pub copied: bool = false
+    pub incognito: bool = false
+    pub message: str = ""
+}
+
+/// One finished recording: 16 kHz, 16-bit, little-endian mono sound.
+pub struct Recording {
+    /// The page's own name for it, a UUID. Keep it with the text, so that `Computer.find` can answer later.
+    pub identifier: str
+    pub sound: Vec<u8>
+    /// Nothing about it may be written to a disk.
+    pub incognito: bool
+}
+
+/// A request that is turned down, with the sentence the page shows.
+struct Refused { status: u16, message: str }
+
+/// What waits for the worker: sound, or a browser's file that must be converted first.
+struct Work { recording: Recording, format: str = "" }
+
+struct Entry {
+    reply: Reply
+    live: bool
+    sound: Vec<u8> = []
+    heard: u64 = 0
+    level: f64 = 0.0
+}
+
+/// What the app can show in its settings and its recording strip.
+@derive(Copy, Eq, Show)
+pub struct Status {
+    /// The port that answers on this computer, 0 while the page is off.
+    pub port: u16
+    pub recording: bool
+    pub processing: bool
+    /// The length of the live recording so far, and its loudness from 0 to 1.
+    pub seconds: f64
+    pub level: f64
+}
+
+struct Desk {
+    entries: Vec<Entry> = []
+    work: Vec<Work> = []
+    port: u16 = 0
+    stopping: bool = false
+}
+
+/// The longest recording, 2 hours.
+pub const MAX_SECONDS: u64 = 7200
+priv const BYTES_PER_SECOND: u64 = 32_000
+priv const MAX_SOUND: u64 = MAX_SECONDS * BYTES_PER_SECOND
+/// One second of live sound.
+priv const MAX_PIECE: u64 = BYTES_PER_SECOND
+/// A phone that is silent for so long is gone.
+priv const SILENCE: u64 = 20 * SECOND
+/// Older answers are forgotten; finished recordings stay in the app's history.
+priv const REMEMBERED: u64 = 50
+priv const ENDED: str = "Desktop recording ended. Keep the audio on your phone to retry or download."
+
+priv fn active(phase: str) -> bool { phase == "recording" || phase == "processing" }
+
+priv fn conflict(message: str) -> Refused { Refused { status: 409, message: message.clone() } }
+
+pub fn Desk.find(d: Desk, id: str) -> Option<u64> { d.entries.find_index({ e => e.reply.identifier == id }) }
+
+pub fn Desk.reply(d: Desk, id: str) -> Option<Reply> { if d.find(id) is .Some(at) { .Some(d.entries[at].reply.clone()) } else { .None } }
+
+priv fn Desk.add(mut d: Desk, move entry: Entry) {
+    if d.entries.len() >= REMEMBERED { d.entries.retain({ e => active(e.reply.phase) }) }
+    d.entries.push(entry)
+}
+
+priv fn Desk.live_index(d: Desk, id: str) -> u64 fails { Refused } {
+    let at = d.find(id) ?? fail conflict("This desktop session is unavailable. Keep the phone audio and retry its transfer.")
+    at
+}
+
+/// Opens a live recording; asking again for the same one changes nothing. `obstacle` is why the app cannot take one.
+pub fn Desk.start(mut d: Desk, id: str, obstacle: str, incognito: bool, now: u64) -> Reply fails { Refused } {
+    if d.find(id) is .Some(at) { return d.entries[at].reply.clone() }
+    if !obstacle.is_empty() { fail conflict(obstacle) }
+    if d.entries.find_index({ e => e.live && active(e.reply.phase) }) is .Some(_) {
+        fail conflict("Finish the current PC recording first.")
+    }
+    let reply = Reply { identifier: id.clone(), phase: "recording", incognito }
+    d.add(Entry { reply: reply.clone(), live: true, heard: now })
+    reply
+}
+
+priv fn loudest(piece: [u8]) -> f64 {
+    let top: i64 = 0
+    for i in 0..piece.len() / 2 {
+        let raw = piece[2 * i].to_i64() + piece[2 * i + 1].to_i64() * 256
+        let sample = if raw > 32767 { 65536 - raw } else { raw }
+        if sample > top { top = sample }
+    }
+    top.to_f64() / 32768.0
+}
+
+/// Adds piece number `sequence`. A repeated one counts once; a missing one is an error.
+pub fn Desk.hear(mut d: Desk, id: str, sequence: u64, piece: [u8], now: u64) -> Reply fails { Refused } {
+    let at = d.live_index(id)?
+    if d.entries[at].reply.phase == "recording" {
+        let expected = d.entries[at].reply.sequence
+        if sequence > expected { fail conflict("An audio chunk is missing. Keep the phone recording.") }
+        if sequence == expected {
+            d.entries[at].sound.push_bytes(piece)
+            d.entries[at].reply.sequence = expected + 1
+            d.entries[at].heard = now
+            d.entries[at].level = loudest(piece)
+            if d.entries[at].sound.len() >= MAX_SOUND { d.hand_over(at) }
+        }
+    }
+    d.entries[at].reply.clone()
+}
+
+/// The live recording is over; its sound goes to the worker.
+priv fn Desk.hand_over(mut d: Desk, at: u64) {
+    d.entries[at].reply.phase = "processing"
+    let sound = std.mem.replace(mut d.entries[at].sound, [])
+    let reply = d.entries[at].reply.clone()
+    d.work.push(Work { recording: Recording { identifier: reply.identifier, sound, incognito: reply.incognito } })
+}
+
+pub fn Desk.stop(mut d: Desk, id: str, sequence: u64) -> Reply fails { Refused } {
+    let at = d.live_index(id)?
+    if d.entries[at].reply.phase == "recording" {
+        if sequence != d.entries[at].reply.sequence { fail conflict("Some audio has not arrived. Keep the phone recording.") }
+        d.hand_over(at)
+    }
+    d.entries[at].reply.clone()
+}
+
+/// Ends a live recording and forgets its sound. One that is being recognised is no longer wanted either.
+pub fn Desk.cancel(mut d: Desk, id: str) -> Reply fails { Refused } {
+    let at = d.live_index(id)?
+    if d.entries[at].live && active(d.entries[at].reply.phase) { d.end(at) }
+    d.entries[at].reply.clone()
+}
+
+priv fn Desk.end(mut d: Desk, at: u64) {
+    d.entries[at].reply.phase = "cancelled"
+    d.entries[at].reply.message = ENDED
+    d.entries[at].sound = []
+    let id = d.entries[at].reply.identifier.clone()
+    d.work.retain({ w => w.recording.identifier != id })
+}
+
+/// Ends the live recording of a phone that no longer sends.
+pub fn Desk.expire(mut d: Desk, now: u64) {
+    for at in 0..d.entries.len() {
+        if d.entries[at].reply.phase == "recording" && now > d.entries[at].heard + SILENCE { d.end(at) }
+    }
+}
+
+/// What is already known about an upload of `id`, or `.None` when it may be sent.
+pub fn Desk.uploaded(d: Desk, id: str) -> Option<Reply> fails { Refused } {
+    let .Some(at) = d.find(id) else { return .None }
+    let entry = d.entries[at]
+    if entry.live && active(entry.reply.phase) {
+        fail conflict("This recording is still active on the PC. Wait for it to finish before retrying.")
+    }
+    if active(entry.reply.phase) || entry.reply.phase == "completed" { return .Some(entry.reply.clone()) }
+    .None
+}
+
+/// Takes a browser's sound file. One recording is recognised at a time.
+pub fn Desk.upload(mut d: Desk, move recording: Recording, format: str) -> Reply fails { Refused } {
+    if d.entries.find_index({ e => e.reply.phase == "processing" }) is .Some(_) {
+        fail Refused { status: 503, message: "Another recording is processing. Keep this recording and retry shortly." }
+    }
+    let id = recording.identifier.clone()
+    d.entries.retain({ e => e.reply.identifier != id })
+    let reply = Reply { identifier: id, phase: "processing", incognito: recording.incognito }
+    d.work.push(Work { recording, format: format.clone() })
+    d.add(Entry { reply: reply.clone(), live: false })
+    reply
+}
+
+/// The oldest recording that waits for the worker.
+pub fn Desk.take(mut d: Desk) -> Option<Work> { (try d.work.remove(0)).ok() }
+
+/// The worker's result; a recording cancelled meanwhile stays cancelled.
+pub fn Desk.finish(mut d: Desk, id: str, answer: Answer) {
+    let .Some(at) = d.find(id) else { return }
+    if d.entries[at].reply.phase != "processing" { return }
+    let failed = answer.text.is_empty()
+    d.entries[at].reply.phase = if failed { "failed" } else { "completed" }
+    d.entries[at].reply.text = answer.text.clone()
+    d.entries[at].reply.copied = answer.copied
+    d.entries[at].reply.message = if !answer.message.is_empty() { answer.message.clone() }
+        else if failed { "Transcription failed. Your recording is still on this device; retry or download it." }
+        else if answer.copied { "Copied to the PC clipboard." }
+        else { "Text is ready. PC clipboard copying is disabled or unavailable." }
+}
+
+pub fn Desk.status(d: Desk) -> Status {
+    let status = Status { port: d.port, recording: false, processing: false, seconds: 0.0, level: 0.0 }
+    for e in d.entries {
+        if e.reply.phase == "processing" { status.processing = true }
+        if e.reply.phase != "recording" { continue }
+        status.recording = true
+        status.seconds = e.sound.len().to_f64() / BYTES_PER_SECOND.to_f64()
+        status.level = e.level
+    }
+    status
+}
+
+/// The app's hold on a running page, for any thread.
+pub struct Line { priv desk: std.sync.Shared<std.sync.Mutex<Desk>> }
+
+pub fn Line.new() -> Line { Line { desk: std.sync.Shared.new_mutex<Desk>(Desk {}) } }
+
+/// Another hold on the same page, for the thread that serves it.
+pub fn Line.share(line: Line) -> Line { Line { desk: line.desk.share() } }
+
+pub fn Line.release(move line: Line) {
+    let Line { desk } = move line
+    std.sync.Shared.release_mutex(move desk)
+}
+
+pub fn Line.status(line: Line) -> Status { std.sync.Shared.with_mutex(line.desk, { d => d.status() }) }
+
+/// Makes `serve` return. A recording that is being recognised is finished first.
+pub fn Line.close(line: Line) { std.sync.Shared.with_mutex(line.desk, { mut d => d.stopping = true }) }
+
+pub fn Desk.recording(d: Desk) -> Option<u64> { d.entries.find_index({ e => e.reply.phase == "recording" }) }
+
+/// Stops the live recording from this computer and recognises what has arrived.
+pub fn Line.stop_recording(line: Line) {
+    std.sync.Shared.with_mutex(line.desk, { mut d => if d.recording() is .Some(at) { d.hand_over(at) } })
+}
+
+/// Throws the live recording away from this computer.
+pub fn Line.cancel_recording(line: Line) {
+    std.sync.Shared.with_mutex(line.desk, { mut d => if d.recording() is .Some(at) { d.end(at) } })
+}

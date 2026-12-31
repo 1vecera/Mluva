@@ -7,6 +7,8 @@ mkfifo "$OUT/pointer"; python3 "$(dirname "$0")/pointer.py" <"$OUT/pointer" & ex
 conf="$XDG_CONFIG_HOME/mluva-blood"; mkdir -p "$conf"; chmod 700 "$conf"
 [ -n "${WELCOME:-}" ] || echo '{"welcome_completed": true}' >"$conf/config.json"
 "$APP" >"$OUT/app.log" 2>&1 & app=$!
+# The window has the keyboard only while there is one.
+wtype -s 60000 & typist=$!
 sleep "${START:-2.5}"
 for step in $STEPS; do
   case $step in
@@ -20,4 +22,4 @@ for step in $STEPS; do
   sleep 0.3
 done
 ps -o rss=,pcpu= -p "$app" > "$OUT/usage.txt"
-"$APP" quit; sleep 0.5
+"$APP" quit; kill "$typist"; sleep 0.5

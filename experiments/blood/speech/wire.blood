@@ -1,0 +1,129 @@
+/// What a live service is sent and how its messages are read, whichever service it is. Each service's
+/// own part is in `microsoft.blood`, `xai.blood` and `mistral.blood`; ElevenLabs' is in `scribe.blood`.
+namespace speech
+
+/// One WebSocket message.
+@derive(Eq, Show)
+priv struct Frame { binary: bool = false, bytes: Vec<u8> }
+
+priv fn text_frame(text: str) -> Frame { Frame { bytes: std.bytes.of_str(text) } }
+
+priv enum Wire {
+    Scribe
+    /// `id` names the turn in every message; `locale` is empty to detect the language.
+    Microsoft { id: str, locale: str }
+    Xai
+    /// `language` is empty to detect it.
+    Mistral { language: str }
+}
+
+/// Where and how a service is reached.
+priv struct Door {
+    address: str
+    /// Whole header lines, the key among them.
+    headers: Vec<str>
+    wire: Wire
+}
+
+/// The service's name in messages.
+priv fn service_name(provider: str) -> str {
+    match provider {
+        "microsoft" => "Microsoft"
+        "xai" => "xAI"
+        "mistral" => "Mistral"
+        _ => "ElevenLabs"
+    }
+}
+
+/// How the service of `s` is reached. `id` is new for every connection.
+priv fn door(s: Setup, key: str, id: str) -> Door fails { Error } {
+    if key.is_empty() { fail Error { message: missing_key(s.provider) } }
+    let bearer = "Authorization: Bearer $key"
+    match s.provider {
+        "microsoft" => {
+            let own = if s.endpoint.is_empty() { microsoft_realtime_endpoint(s.azure_region)? } else { s.endpoint.clone() }
+            Door {
+                address: own, headers: ["Ocp-Apim-Subscription-Key: $key", "X-ConnectionId: $id"]
+                wire: .Microsoft { id: id.clone(), locale: if s.language == "auto" { "" } else { locale(s.language) } }
+            }
+        }
+        "xai" => {
+            let own = if s.endpoint.is_empty() { XAI_REALTIME_ENDPOINT.clone() } else { s.endpoint.clone() }
+            Door { address: xai_realtime_url(own, s.language), headers: [bearer], wire: .Xai }
+        }
+        "mistral" => {
+            let own = if s.endpoint.is_empty() { MISTRAL_REALTIME_ENDPOINT.clone() } else { s.endpoint.clone() }
+            Door {
+                address: mistral_realtime_url(own), headers: [bearer]
+                wire: .Mistral { language: if s.language == "auto" { "" } else { iso_code(s.language) } }
+            }
+        }
+        "elevenlabs" => {
+            let own = if s.endpoint.is_empty() { REALTIME_ENDPOINT.clone() } else { s.endpoint.clone() }
+            Door { address: realtime_url(own, s.language, realtime_model(s.model)), headers: ["xi-api-key: $key"], wire: .Scribe }
+        }
+        _ => fail Error { message: "This speech service has no live words." }
+    }
+}
+
+/// `endpoint` with `query` instead of its own.
+priv fn with_query(endpoint: str, query: str) -> str {
+    let hash = endpoint.find("#") ?? endpoint.len()
+    let question = endpoint[0..hash].find("?") ?? hash
+    "${endpoint[0..question]}?$query${endpoint[hash..endpoint.len()]}"
+}
+
+/// Refuses an endpoint that is not a WebSocket address or that carries credentials.
+priv fn check_url(name: str, url: str) fails { Error } {
+    let start: u64 = if url.starts_with("wss://") { 6 } else if url.starts_with("ws://") { 5 } else { 0 }
+    let end = start
+    while end < url.len() && !(url.byte(end) is '/' | '?' | '#') { end += 1 }
+    if start == 0 || end == start || !header_text(url) {
+        fail Error { message: "The $name realtime endpoint must be a ws:// or wss:// URL." }
+    }
+    if url[start..end].contains("@") {
+        fail Error { message: "The $name realtime endpoint cannot contain credentials." }
+    }
+}
+
+/// Whether the service's first message must accept the stream before sound may flow.
+priv fn waits_for_ready(w: Wire) -> bool { !(w is .Microsoft { .. }) }
+
+/// What is sent before any sound. `now` is the time as the messages carry it.
+priv fn opening(w: Wire, now: str) -> Vec<Frame> {
+    match w {
+        .Microsoft { id, locale } => microsoft_opening(id, locale, now)
+        .Mistral { language } => [mistral_opening(language)]
+        .Xai | .Scribe => []
+    }
+}
+
+/// Messages with sound; `first` for the first of the session.
+priv fn sound_frames(w: Wire, pcm: [u8], first: bool, now: str) -> Vec<Frame> {
+    match w {
+        .Microsoft { id, .. } => microsoft_sound(id, pcm, first, now)
+        .Mistral { .. } => [text_frame("{\"type\":\"input_audio.append\",\"audio\":\"${std.enc.base64_str(pcm, .Standard)}\"}")]
+        .Xai => [Frame { binary: true, bytes: pcm.to_vec() }]
+        .Scribe => [text_frame(audio_message(pcm, false))]
+    }
+}
+
+/// Says that no more sound follows.
+priv fn end_frame(w: Wire, now: str) -> Frame {
+    match w {
+        .Microsoft { id, .. } => microsoft_frame(id, [], now)
+        .Mistral { .. } => text_frame("{\"type\":\"input_audio.end\"}")
+        .Xai => text_frame("{\"type\":\"audio.done\"}")
+        .Scribe => text_frame(audio_message([], true))
+    }
+}
+
+/// Reads one message of a service that works in turns; `.None` for one that changes nothing.
+priv fn heed(w: Wire, message: [u8]) -> Option<Heeded> {
+    match w {
+        .Microsoft { .. } => microsoft_heed(message)
+        .Mistral { .. } => mistral_heed(message)
+        .Xai => xai_heed(message)
+        .Scribe => .None
+    }
+}

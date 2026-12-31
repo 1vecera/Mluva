@@ -1,0 +1,39 @@
+/// The drawing key's rules that a person would notice when they break.
+namespace mluva.ink
+
+priv fn desk_paper() -> Paper {
+    let screen = annotate.Screen { name: "A", x: 0.0, y: 0.0, width: 800.0, height: 600.0, scale: 1.0 }
+    Paper { on: true, began_ns: 1, socket: "none", screens: [screen.clone()], drawing: annotate.Drawing.new([screen], "") }
+}
+
+test "a quick tap that arrives the wrong way round leaves no pen in the hand" {
+    provide { std.sys.Host, std.os.Libc } {
+        let paper = std.sync.Mutex.new(desk_paper())
+        let camera = std.sync.Channel.unbounded<Job>()
+        touch(paper, camera, .Up)
+        touch(paper, camera, .Down)
+        let held = paper.with { mut p => p.drawing.drawing() }
+        touch(paper, camera, .Down)
+        let again = paper.with { mut p => p.drawing.drawing() }
+        let _ = std.sync.Mutex.into_inner(move paper)
+        std.sync.Channel.release(move camera)
+        assert(!held && again)
+    }
+}
+
+test "a recording without marks hands nothing out, and one with a stroke does" {
+    provide { std.sys.Host, std.os.Libc } {
+        let paper = std.sync.Mutex.new(desk_paper())
+        let camera = std.sync.Channel.unbounded<Job>()
+        let empty = end(paper, camera, "first")
+        paper.with { mut p => p = desk_paper() }
+        touch(paper, camera, .Down)
+        for i in 0..20 { draw(paper, camera, 0, i.to_f32() * 10.0, 50.0, 1_000_000_000 + i * 10_000_000) }
+        let marked = end(paper, camera, "second")
+        let last = ""
+        while camera.try_recv() is .Ok(job) { if job is .End { name } { last = name.clone() } }
+        let _ = std.sync.Mutex.into_inner(move paper)
+        std.sync.Channel.release(move camera)
+        assert(!empty && marked && last == "second")
+    }
+}

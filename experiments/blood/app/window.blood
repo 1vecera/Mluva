@@ -2,7 +2,7 @@
 namespace mluva.window
 
 @derive(Copy, Eq)
-pub enum Page { Workspace, History, Settings }
+pub enum Page { Workspace, History, Meeting, Settings }
 
 /// What the window asks the app to do; `main` carries it out.
 pub enum Ask {
@@ -17,10 +17,12 @@ pub enum Ask {
     /// Gives a field the keyboard.
     Focus(ui.Id)
     Agent(mluva.agent.Ask)
+    Meeting(mluva.meeting.Ask)
     /// The settings page changed something of the agents'.
     Tell(mluva.agent.Msg)
     Models(mluva.models.Ask)
     StopDownload
+    Ink(mluva.ink.Settings)
 }
 
 pub enum Msg {
@@ -29,6 +31,7 @@ pub enum Msg {
     Commands(bool)
     CommandQuery(str)
     CommandStep(i64)
+    Escape
     /// Runs the command at this place in the list, or the highlighted one.
     CommandRun(Option<u64>)
     Record
@@ -41,6 +44,7 @@ pub enum Msg {
     History(mluva.history.Msg)
     Settings(mluva.settings.Msg)
     Agent(mluva.agent.Msg)
+    Meeting(mluva.meeting.Msg)
 }
 
 pub struct State {
@@ -66,6 +70,7 @@ pub struct State {
     pub history: mluva.history.State = mluva.history.State {}
     pub settings: mluva.settings.State = mluva.settings.State {}
     pub agent: mluva.agent.State
+    pub meeting: mluva.meeting.State = mluva.meeting.State {}
     pub asks: Vec<Ask> = []
 }
 
@@ -121,11 +126,16 @@ pub fn State.tick(mut s: State) {
     }
     s.agent.tick(s.now_ns)
     while (try s.agent.asks.remove(0)) is .Ok(ask) { s.asks.push(.Agent(move ask)) }
+    s.meeting.dictating = !(s.live.phase is .Idle | .Failed)
+    s.meeting.microphone = s.settings.device_name(false)
+    s.meeting.output = s.settings.device_name(true)
+    s.meeting.tick(s.now_ns, s.settings.config)
+    while (try s.meeting.asks.remove(0)) is .Ok(ask) { s.asks.push(.Meeting(move ask)) }
 }
 
 pub struct Command { title: str, words: str, keys: str, icon: str }
 
-const COMMANDS: u64 = 7
+const COMMANDS: u64 = 8
 
 /// The commands, always in the same order; `run` acts on the same numbers.
 fn command(s: State, i: u64) -> Command {
@@ -135,7 +145,8 @@ fn command(s: State, i: u64) -> Command {
         2 => Command { title: "New conversation", words: "empty start", keys: "Ctrl N", icon: mluva.icon.PLUS }
         3 => Command { title: "History", words: "archive search", keys: "Ctrl H", icon: mluva.icon.CLOCK }
         4 => Command { title: "Toggle history sidebar", words: "navigation show hide", keys: "Ctrl B", icon: mluva.icon.SIDEBAR }
-        5 => Command { title: "Settings", words: "speech models appearance preferences", keys: "Ctrl ,", icon: mluva.icon.SETTINGS }
+        5 => Command { title: "Meeting recording", words: "capture microphone computer sound speakers", keys: "", icon: mluva.icon.PEOPLE }
+        6 => Command { title: "Settings", words: "speech models appearance preferences", keys: "Ctrl ,", icon: mluva.icon.SETTINGS }
         _ => Command { title: "Workspace", words: "home conversation", keys: "", icon: mluva.icon.HOME }
     }
 }
@@ -147,7 +158,8 @@ fn run(i: u64) -> Msg {
         2 => .New
         3 => .Show(.History)
         4 => .Sidebar
-        5 => .Show(.Settings)
+        5 => .Show(.Meeting)
+        6 => .Show(.Settings)
         _ => .Show(.Workspace)
     }
 }
@@ -171,7 +183,7 @@ priv fn header(mut v: ui.View<Msg>, s: State) {
         mluva.look.icon_button(mut v, l, "sidebar", mluva.icon.SIDEBAR, "Show or hide the history sidebar", s.sidebar, .Sidebar)
         mluva.look.icon_button(mut v, l, "home", mluva.icon.HOME, "Workspace", false, .Show(.Workspace))
         v.space()
-        let name = match s.page { .Workspace => "", .History => "History", .Settings => "Settings" }
+        let name = match s.page { .Workspace => "", .Meeting => "Meeting", .History => "History", .Settings => "Settings" }
         if name.len() > 0 { mluva.look.line(mut v, l, "page", name, .Quiet) }
         v.space()
         mluva.look.icon_button(mut v, l, "commands", mluva.icon.COMMANDS, "Commands", s.commands_open, .Commands(!s.commands_open))
@@ -253,6 +265,7 @@ priv fn command_keys(mut v: ui.View<Msg>) {
 /// `cmd` is Ctrl on Linux and Command on a Mac.
 priv fn shortcuts(mut v: ui.View<Msg>) {
     let ctrl = ui.Mods { cmd: true }
+    v.key(.Escape, ui.Mods {}, .Escape)
     v.key(.Char { ch: 'p' }, ctrl, .Commands(true))
     v.key(.Char { ch: 'b' }, ctrl, .Sidebar)
     v.key(.Char { ch: 'h' }, ctrl, .Show(.History))
@@ -279,6 +292,7 @@ pub fn draw(mut v: ui.View<Msg>, s: State) {
                         match s.page {
                             .Workspace => v.scope("workspace", .Workspace) { mut v => mluva.workspace.draw(mut v, l, s.workspace, s.live, s.settings.config.incognito_mode, s.now_ns) }
                             .History => v.scope("history", .History) { mut v => mluva.history.draw(mut v, l, s.history, s.rows, s.more, s.search) }
+                            .Meeting => v.scope("meeting", .Meeting) { mut v => mluva.meeting.draw(mut v, l, s.meeting) }
                             .Settings => v.scope("settings", .Settings) { mut v => mluva.settings.draw(mut v, l, s.settings, s.agent) }
                         }
                     }
@@ -342,6 +356,8 @@ pub fn update(mut s: State, move m: Msg) {
             .More => update(mut s, .More)
             other => mluva.history.update(mut s.history, move other, mut s.asks)
         }
+        .Meeting(m) => mluva.meeting.update(mut s.meeting, move m)
+        .Escape => if !s.meeting.cancel() && s.live.phase is .Recording { s.asks.push(.Agent(.Drop)) }
         .Agent(m) => mluva.agent.update(mut s.agent, move m, s.workspace.editor.words())
         .Settings(m) => mluva.settings.update(mut s.settings, move m, s.now_ns, mut s.asks)
     }

@@ -75,14 +75,17 @@ pub fn new_token() -> str needs { std.sys.Random } fails { Error } {
 
 priv fn valid_token(token: str) -> bool { token.len() >= 16 && token.len() <= 64 && std.bytes.of_str(token).all({ b => std.text.is_ascii_hexdigit(b) }) }
 
-/// The script that adds both bindings. The key on its own still reaches the apps and reports press and
-/// release whatever else is held; the click is kept from them, so that it selects nothing there.
-priv fn add_script(app: str, token: str, modifier: Modifier) -> str {
+/// The script that adds the bindings, which run `program` with `ink`, `ink-up` or `pin`. The key on its own still
+/// reaches the apps and reports press and release whatever else is held; the click is kept from them, so that it
+/// selects nothing there.
+priv fn add_script(app: str, program: str, token: str, modifier: Modifier) -> str {
     let (key, chord, _) = modifier.names()
+    let run = "hl.dsp.exec_cmd(\"\\\"${program.replace("\\", "\\\\").replace("\"", "\\\"")}\\\""
     let script = REMOVE_ALL.clone()
     script.push("_G.mluva_blood_annotation = { [\"$token\"] = {\n")
-    script.push("  hl.bind(\"$key\", hl.dsp.global(\"$app:$INK_ACTION\"), { non_consuming = true, ignore_mods = true, transparent = true, description = \"$app $INK_ACTION\" }),\n")
-    script.push("  hl.bind(\"$chord + mouse:272\", hl.dsp.global(\"$app:$PIN_ACTION\"), { description = \"$app $PIN_ACTION\" }),\n} }\n")
+    script.push("  hl.bind(\"$key\", $run ink\"), { non_consuming = true, ignore_mods = true, transparent = true, description = \"$app $INK_ACTION\" }),\n")
+    script.push("  hl.bind(\"$key\", $run ink-up\"), { release = true, non_consuming = true, ignore_mods = true, transparent = true, description = \"$app $INK_ACTION\" }),\n")
+    script.push("  hl.bind(\"$chord + mouse:272\", $run pin\"), { description = \"$app $PIN_ACTION\" }),\n} }\n")
     script
 }
 
@@ -108,14 +111,14 @@ priv fn conflicting(binds: std.json.Value, app: str, modifier: Modifier) -> bool
 }
 
 /// Adds the bindings of one recording and checks that Hyprland holds them; every failure after sending
-/// them removes them again. `app` is the name the global shortcuts are registered under.
-pub fn bind_keys(socket: str, app: str, token: str, modifier: Modifier) needs { std.os.Libc, std.sys.Clock } fails { Error } {
+/// them removes them again. `app` names them for the person, and `program` is Mluva, which answers them.
+pub fn bind_keys(socket: str, app: str, program: str, token: str, modifier: Modifier) needs { std.os.Libc, std.sys.Clock } fails { Error } {
     if !valid_token(token) { fail unavailable() }
     if conflicting(ask_json(socket, "j/binds")?, app, modifier) {
         fail Error { message: "The selected key or its click shortcut already has a Hyprland binding, so screen annotation stays off for this recording." }
     }
     errdefer { let _ = unbind_keys(socket, token) }
-    if !run_script(socket, add_script(app, token, modifier)) { fail Error { message: "Hyprland could not add the annotation bindings." } }
+    if !run_script(socket, add_script(app, program, token, modifier)) { fail Error { message: "Hyprland could not add the annotation bindings." } }
     let binds = ask_json(socket, "j/binds")?
     for action in [INK_ACTION, PIN_ACTION] {
         let held = false

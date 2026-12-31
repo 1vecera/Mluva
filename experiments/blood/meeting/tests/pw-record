@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""Stands in for `pw-record` in the meeting tests: `pw-record SAMPLE COUNT DELAY MODE …`.
+
+Waits DELAY seconds, writes COUNT samples of the value SAMPLE, then goes on like the real program: with MODE `stay`
+until it is interrupted, with `pause` it writes the same again after a second, with `fail` it stops with an error.
+"""
+
+import sys
+import time
+
+value, count, delay, mode = int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3]), sys.argv[4]
+sound = value.to_bytes(2, "little", signed=True) * count
+try:
+    time.sleep(delay)
+    sys.stdout.buffer.write(sound)
+    sys.stdout.buffer.flush()
+    if mode == "fail":
+        sys.exit(2)
+    if mode == "pause":
+        time.sleep(1)
+        sys.stdout.buffer.write(sound)
+        sys.stdout.buffer.flush()
+    time.sleep(30)
+except KeyboardInterrupt:
+    sys.exit(1)

@@ -65,13 +65,13 @@ pub struct Line { pub text: str, pub voice: str, pub key: str }
 /// Says a sentence and returns when it has been heard, or stops as soon as `stop` is set.
 pub fn speak(endpoint: str, line: Line, stop: std.sync.Atomic<bool>) needs { Socket, std.sys.Clock, std.sys.Process } fails { Error } {
     if !speakable(line.text, line.voice) { fail Error { message: "Choose a voice and a short status sentence." } }
-    check_url(endpoint)?
+    check_url("ElevenLabs", endpoint)?
     if line.key.is_empty() || !header_text(line.key) { fail Error { message: "An ElevenLabs API key is required." } }
-    let handle = Socket.open(std.bytes.of_str(endpoint), std.bytes.of_str(line.key), SESSION_TIMEOUT_MS)
-    if handle == 0 { fail Error { message: "ElevenLabs refused the voice connection. Check your key, voice and v4 Turbo access; the text is still here." } }
+    let handle = Socket.open(std.bytes.of_str(endpoint), std.bytes.of_str("xi-api-key: ${line.key}\nUser-Agent: ${user_agent()}"), SESSION_TIMEOUT_MS)
     defer Socket.close(handle)
+    if Socket.status(handle) != SWITCHED { fail Error { message: "ElevenLabs refused the voice connection. Check your key, voice and v4 Turbo access; the text is still here." } }
     for part in question(line.text, line.voice) {
-        if Socket.send(handle, std.bytes.of_str(part), SEND_TIMEOUT_MS) != 0 { fail Error { message: UNSPOKEN.clone() } }
+        if Socket.send(handle, std.bytes.of_str(part), 0, SEND_TIMEOUT_MS) != 0 { fail Error { message: UNSPOKEN.clone() } }
     }
     let out = player()?
     let end = std.sys.Clock.now() + 30_000_000_000
