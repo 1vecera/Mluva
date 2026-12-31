@@ -99,7 +99,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         desk: std.sync.Channel.unbounded<mluva.desk.Ask>()
         shown: std.sync.Mutex.new(mluva.engine.Shown {})
         config: std.sync.Mutex.new(config.clone())
-        keys: speech.Keys.read()
+        keys: std.sync.Mutex.new(speech.Keys.read())
         recordings: std.path.join(paths.data, "recordings")
     }
     let news = std.sync.Channel.unbounded<mluva.desk.News>()
@@ -127,6 +127,9 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         let quit = false
         let bell_fd = bell_in.borrow().raw_fd()
         let placed = std.u64.MAX
+        // The service whose key the settings already know about.
+        let asked = app.window.settings.key_wanted()
+        shared.keys.with { mut k => app.window.settings.know_keys(k) }
         while !quit && {
             if placed != app.places { LayerHost.stage([layer(app.place)]) }
             placed = app.places
@@ -175,6 +178,10 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                 let t = std.sys.Clock.now()
                 a.overlay.now_ns = t
                 a.window.now_ns = t
+                if asked != a.window.settings.key_wanted() {
+                    asked = a.window.settings.key_wanted()
+                    shared.keys.with { mut k => a.window.settings.know_keys(k) }
+                }
                 a.window.settings.tick(t, mut a.window.asks)
                 a.window.workspace.save(t, false, mut a.window.asks)
                 if a.window.notice.len() > 0 && t > a.window.notice_until { a.window.notice = "" }
@@ -184,6 +191,11 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                         .Retry { id, file } => { let _ = shared.orders.send(.Retry { id, file }) }
                         .Continue(id) => { let _ = shared.orders.send(.Continue(id)) }
                         .Copy { text, said } => a.window.say(if mluva.platform.copy(text) { said } else { "Could not copy text to the desktop clipboard." })
+                        .SaveKey { provider, key } => {
+                            shared.keys.with { mut k => k.remember(provider, key) }
+                            a.window.say("Key saved. You can continue.")
+                            asked = ""
+                        }
                         .Paste => a.window.workspace.paste(mluva.platform.clipboard(), t, mut a.window.asks)
                         .Focus(id) => a.window.focus = .Some(id)
                         .Library(q) => { let _ = shared.desk.send(move q) }

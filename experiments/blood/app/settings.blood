@@ -20,7 +20,7 @@ fn Section.name(s: Section) -> str {
 
 /// One changed setting.
 pub enum Change {
-    Provider(u64)
+    Provider(str)
     Model(str)
     Mode(u64)
     Language(str)
@@ -59,6 +59,13 @@ pub enum Msg {
     AcceptSuggestion { spoken: str, written: str }
     DropSuggestion(str)
     ExportTimings
+    /// The key being typed; it is never shown and never written to a file.
+    Key(str)
+    SaveKey
+    Why
+    /// The welcome steps.
+    Step(u64)
+    Finish
 }
 
 pub struct State {
@@ -73,30 +80,28 @@ pub struct State {
     pub written: str = ""
     pub trigger: str = ""
     pub expansion: str = ""
+    pub key: str = ""
+    /// What is known about the chosen service's key, and for which service that is.
+    pub key_state: speech.KeySource = .Missing
+    pub key_hint: str = ""
+    pub why: bool = false
+    pub step: u64 = 0
+}
+
+/// The settings that decide which key is needed.
+pub fn State.key_wanted(s: State) -> str { "${s.config.transcription_provider} ${s.config.transcription_api_key_env}" }
+
+/// Looks up what the page says about the chosen service's key. The key itself stays out of the window.
+pub fn State.know_keys(mut s: State, keys: speech.Keys) {
+    s.key_state = keys.source(s.config.transcription_provider)
+    s.key_hint = speech.connection_hint(keys, s.config.transcription_provider, s.config.transcription_api_key_env)
 }
 
 /// Typed settings are saved this long after the last key.
 priv const TYPING_NS: u64 = 700_000_000
 
-const PROVIDERS: [str; 6] = ["elevenlabs", "microsoft", "xai", "mistral", "litellm", "local"]
-const PROVIDER_NAMES: [str; 6] = ["ElevenLabs", "Microsoft", "xAI", "Mistral", "LiteLLM", "This computer"]
-const PROVIDER_WORDS: [str; 6] = [
-    "Scribe v3, the most accurate. Shows words while you speak.",
-    "MAI-Transcribe-2 through your Azure Speech resource.",
-    "Grok Voice Transcribe.",
-    "Voxtral.",
-    "Any OpenAI-compatible server, local or remote.",
-    "A model that runs here. No sound leaves this computer.",
-]
 const POSITIONS: [str; 3] = ["bottom-left", "bottom-center", "bottom-right"]
 const KEEP_DAYS: [str; 5] = ["0", "7", "30", "90", "365"]
-/// The languages offered first; the rest are found by name.
-const LANGUAGES: [str; 16] = ["auto", "eng", "ces", "spa", "fra", "deu", "ita", "por", "nld", "jpn", "cmn", "kor", "pol", "rus", "slk", "ukr"]
-const LANGUAGE_NAMES: [str; 16] = [
-    "Auto-detect", "English", "Czech", "Spanish", "French", "German", "Italian", "Portuguese", "Dutch", "Japanese",
-    "Mandarin Chinese", "Korean", "Polish", "Russian", "Slovak", "Ukrainian",
-]
-
 fn at(names: [str], name: str) -> Option<u64> {
     for i in 0..names.len { if names[i] == name { return .Some(i) } }
     .None
@@ -107,7 +112,11 @@ fn typed(c: Change) -> bool { c is .AzureRegion(_) || c is .Address(_) || c is .
 
 fn apply(mut c: store.Config, change: Change) {
     match change {
-        .Provider(i) => c.transcription_provider = PROVIDERS[i].clone()
+        .Provider(id) => {
+            c.transcription_provider = id.clone()
+            // Each cloud service keeps its own model; ElevenLabs is the only one with a choice.
+            for m in speech.models(id) { if m.is_default { c.transcription_model = m.id.clone() } }
+        }
         .Model(m) => if c.transcription_provider == "local" { c.local_model = m.clone() } else { c.transcription_model = m.clone() }
         .Mode(i) => c.transcription_mode = if i == 0 { "realtime" } else { "batch" }
         .Language(code) => c.language_code = code.clone()
@@ -162,6 +171,17 @@ pub fn update(mut s: State, move m: Msg, now_ns: u64, mut asks: Vec<mluva.window
         .AcceptSuggestion { spoken, written } => asks.push(.Library(.AddReplacement { spoken: move spoken, written: move written }))
         .DropSuggestion(id) => asks.push(.Library(.DropSuggestion(move id)))
         .ExportTimings => asks.push(.Library(.ExportTimings))
+        .Key(t) => s.key = move t
+        .SaveKey => {
+            if !s.key.trim().is_empty() { asks.push(.SaveKey { provider: s.config.transcription_provider.clone(), key: s.key.trim() }) }
+            s.key = ""
+        }
+        .Why => s.why = !s.why
+        .Step(n) => s.step = n
+        .Finish => {
+            apply(mut s.config, .Welcomed)
+            s.save(mut asks)
+        }
     }
 }
 
@@ -175,57 +195,159 @@ pub fn State.tick(mut s: State, now_ns: u64, mut asks: Vec<mluva.window.Ask>) {
     if s.unsaved > 0 && now_ns > s.unsaved + TYPING_NS { s.save(mut asks) }
 }
 
-priv fn speech(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+priv fn provider_row(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, p: speech.Provider) {
+    let on = s.config.transcription_provider == p.id
+    let st = v.style(ui.Style { bg: .Some(if on { l.c.action.with_alpha(0.1) } else { ui.Color.clear() }), hover_bg: .Some(l.wash(0.055)), border: .Some(if on { l.c.action } else { l.c.outline.with_alpha(0.5) }), border_w: 1.0, radius: 4.0, pad: ui.Insets.xy(12.0, 8.0), ..ui.Style.plain() })
+    v.col(p.id, ui.Box { style: st, gap: 3.0 }) { mut v =>
+        v.on_click(.Set(.Provider(p.id.clone())))
+        v.describe_label(p.label)
+        v.describe_radio(on)
+        v.row("head", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            mluva.look.line(mut v, l, "name", p.label, if on { .Action } else { .Strong })
+            if p.pricing is .Some(cost) { mluva.look.line(mut v, l, "price", "live $$${cost.realtime} · batch $$${cost.batch} an hour", .Small) }
+            v.space()
+            if on { mluva.icon.draw(mut v, "chosen", mluva.icon.CHECK, 16.0, l.c.action) }
+        }
+        if on { mluva.look.text(mut v, l, "about", p.description, .Small) }
+    }
+}
+
+/// The key of a cloud service: whether there is one, and a field to give a new one.
+priv fn key(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+    let known = match s.key_state { .Keyring => "A key is saved in your desktop keyring.", .Environment => s.key_hint.clone(), .Missing => s.key_hint.clone() }
+    mluva.look.setting(mut v, l, "key", "API key", known) { mut v =>
+        let dots = "•".repeat(words.scalars(s.key).len())
+        v.row("entry", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            secret(mut v, l, "new", "Paste a key", dots, s.key)
+            mluva.look.button(mut v, l, "save", "Save key", if s.key.is_empty() { .Plain } else { .Primary }, .SaveKey)
+        }
+    }
+}
+
+/// A field that shows dots for what is typed into it. Typing goes to the end, which is all that pasting a key needs.
+priv fn secret(mut v: ui.View<Msg>, l: mluva.look.Look, key: str, label: str, dots: str, held: str) {
+    mluva.look.field(mut v, l, key, label, dots, .Fixed(240.0), { move typed =>
+        let kept = words.scalars(typed)
+        let next: Vec<u32> = []
+        let old = words.scalars(held)
+        let still: u64 = 0
+        for c in kept { if c == '•' { if still < old.len() { next.push(old[still]) }; still += 1 } else { next.push(c) } }
+        .Key(words.text_of(next))
+    })
+}
+
+pub fn speech_choices(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
     let c = s.config
-    mluva.look.choice_list(mut v, l, "provider", PROVIDER_NAMES, PROVIDER_WORDS, at(PROVIDERS, c.transcription_provider), { i => .Set(.Provider(i)) })
+    let all = speech.providers()
+    v.col("providers", ui.Box { gap: 6.0 }) { mut v => for i in 0..all.len() { provider_row(mut v, l, s, all[i]) } }
+    if c.is_cloud_provider() { key(mut v, l, s) }
     match c.transcription_provider {
-        "elevenlabs" => mluva.look.setting(mut v, l, "model", "Model", "Scribe v3 is the most accurate; Scribe v2 is the previous model.") { mut v =>
-            mluva.look.choice(mut v, l, "models", "Model", ["Scribe v3", "Scribe v2"], .Some(if c.transcription_model == "scribe_v2" { 1 } else { 0 }), { i => .Set(.Model(if i == 1 { "scribe_v2" } else { "scribe_v3" })) })
+        "elevenlabs" => mluva.look.setting(mut v, l, "model", "Model", "") { mut v =>
+            mluva.look.choice(mut v, l, "models", "Model", ["Scribe v3 · most accurate", "Scribe v2 · previous model"], .Some(if c.transcription_model == "scribe_v2" { 1 } else { 0 }), { i => .Set(.Model(if i == 1 { "scribe_v2" } else { "scribe_v3" })) })
         }
         "microsoft" => mluva.look.setting(mut v, l, "azure", "Azure Speech region", "The region of your Azure Speech resource, such as swedencentral. Streaming MAI-Transcribe-2 is served in swedencentral, centralus, eastus2 and southeastasia.") { mut v =>
             mluva.look.field(mut v, l, "region", "swedencentral", c.microsoft_region, .Fixed(220.0), { move t => .Set(.AzureRegion(move t)) })
         }
         "litellm" => {
             mluva.look.setting(mut v, l, "remote", "Model ID / deployment alias", "") { mut v =>
-                mluva.look.field(mut v, l, "id", "whisper", c.transcription_remote_model ?? "", .Fixed(300.0), { move t => .Set(.RemoteModel(move t)) })
+                mluva.look.field(mut v, l, "id", "whisper", if c.transcription_remote_model is .Some(m) { m } else { "" }, .Fixed(300.0), { move t => .Set(.RemoteModel(move t)) })
             }
             mluva.look.setting(mut v, l, "address", "API base URL (include the API prefix)", "Use HTTPS, or HTTP for a local server. Never put a key in the URL or these fields.") { mut v =>
                 mluva.look.field(mut v, l, "url", "http://localhost:4000/v1", c.transcription_base_url, .Fixed(300.0), { move t => .Set(.Address(move t)) })
             }
-            mluva.look.setting(mut v, l, "variable", "API key environment variable · name only", "Keep keys in your secret manager") { mut v =>
+            mluva.look.setting(mut v, l, "variable", "API key environment variable · name only", s.key_hint) { mut v =>
                 mluva.look.field(mut v, l, "name", "LITELLM_API_KEY", c.transcription_api_key_env, .Fixed(300.0), { move t => .Set(.KeyName(move t)) })
             }
         }
         _ => ()
     }
-    if c.is_cloud_provider() {
-        mluva.look.setting(mut v, l, "mode", "Mode", if c.transcription_mode == "batch" { "Batch sends the whole recording when you stop. Text appears after Stop, and it usually costs about half as much." } else { "Realtime shows words while you speak and sends audio as you record. If it cannot start or finish, Mluva recognizes the recording in batch and says so." }) { mut v =>
-            mluva.look.choice(mut v, l, "modes", "Mode", ["Realtime", "Batch"], .Some(if c.transcription_mode == "batch" { 1 } else { 0 }), { i => .Set(.Mode(i)) })
+    if c.is_cloud_provider() { mode(mut v, l, s) }
+}
+
+priv fn mode(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+    let batch = s.config.transcription_mode == "batch"
+    let about = if batch { "Batch sends the whole recording when you stop. Text appears after Stop, and it usually costs about half as much." } else { "Realtime shows words while you speak and sends audio as you record. If it cannot start or finish, Mluva recognizes the recording in batch and says so." }
+    for p in speech.providers() {
+        if p.id != s.config.transcription_provider { continue }
+        let .Some(cost) = p.pricing else { return }
+        let note = if batch { cost.batch_note.clone() } else { cost.realtime_note.clone() }
+        v.col("mode", ui.Box { gap: 4.0 }) { mut v =>
+            mluva.look.text(mut v, l, "title", "Mode and price per audio hour", .Body)
+            mluva.look.text(mut v, l, "about", if note.is_empty() { about } else { "$about $note" }, .Small)
+            mluva.look.choice(mut v, l, "modes", "Mode", [cost.realtime_label(), cost.batch_label()], .Some(if batch { 1 } else { 0 }), { i => .Set(.Mode(i)) })
         }
-    } else {
+        return
+    }
+}
+
+priv fn speech_page(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+    speech_choices(mut v, l, s)
+    if !s.config.is_cloud_provider() {
         mluva.look.setting(mut v, l, "seconds", "Seconds per audio chunk", "Shorter chunks update sooner but make more requests. Batch providers recognize again at Stop.") { mut v =>
-            stepper(mut v, l, "chunk", "Seconds per audio chunk", c.transcription_chunk_seconds, 2, 30, { n => .Set(.PreviewSeconds(n)) })
+            stepper(mut v, l, "chunk", "Seconds per audio chunk", s.config.transcription_chunk_seconds, 2, 30, { n => .Set(.PreviewSeconds(n)) })
         }
     }
     language(mut v, l, s)
+    mluva.look.divider(mut v, l, "why-line")
+    mluva.look.icon_text_button(mut v, l, "why", if s.why { mluva.icon.UP } else { mluva.icon.DOWN }, "Why these providers", .Plain, .Why)
+    if s.why { benchmark(mut v, l) }
+}
+
+priv fn benchmark(mut v: ui.View<Msg>, l: mluva.look.Look) {
+    mluva.look.text(mut v, l, "table-about", "A 62-clip benchmark of Czech and English speech, word error rates in %", .Small)
+    v.col("table", ui.Box { gap: 4.0 }) { mut v =>
+        bench_row(mut v, l, "head", speech.BENCHMARK_HEADER, .Strong)
+        for i in 0..speech.BENCHMARK_ROWS.len() { bench_row(mut v, l, speech.BENCHMARK_ROWS[i][0], speech.BENCHMARK_ROWS[i], .Small) }
+    }
+    for i in 0..speech.WHY_LINES.len() { mluva.look.text(mut v, l, speech.WHY_LINES[i][0..12], speech.WHY_LINES[i], .Small) }
+    mluva.look.text(mut v, l, "note", speech.WHY_NOTE, .Small)
+}
+
+priv fn bench_row(mut v: ui.View<Msg>, l: mluva.look.Look, key: str, cells: [str; 7], tone: mluva.look.Tone) {
+    v.row(key, ui.Box { gap: 8.0 }) { mut v =>
+        for i in 0..cells.len() {
+            v.col_ix(i, ui.Box { w: if i == 0 { .Fixed(150.0) } else { .Fill } }) { mut v => mluva.look.text(mut v, l, "t", cells[i], tone) }
+        }
+    }
 }
 
 priv fn language(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
-    let c = s.config
-    let now = if at(LANGUAGES, c.language_code) is .Some(i) { LANGUAGE_NAMES[i].clone() } else { "Custom ISO code (${c.language_code})" }
+    let code = s.config.language_code
+    let model = if s.config.transcription_provider == "local" { s.config.local_model.clone() } else { "" }
+    let all = speech.languages(model)
+    let now = if code == "auto" { "Auto-detect" } else { "Custom ISO code ($code)" }
+    for g in all { if g.code == code { now = g.name.clone() } }
     mluva.look.setting(mut v, l, "language", "Transcription language: $now", "Auto-detect lets the selected speech provider choose the language") { mut v =>
         mluva.look.field(mut v, l, "find", "Find a language", s.find_language, .Fixed(220.0), { move t => .FindLanguage(move t) })
     }
     let wanted = s.find_language.lower()
     v.row("languages", ui.Box { gap: 4.0 }) { mut v =>
+        if wanted.is_empty() { mluva.look.button(mut v, l, "auto", "Auto-detect", if code == "auto" { .Primary } else { .Plain }, .Set(.Language("auto"))) }
         let shown: u64 = 0
-        for i in 0..LANGUAGES.len() {
-            if shown < 6 && LANGUAGE_NAMES[i].lower().contains(wanted) {
-                shown += 1
-                mluva.look.button(mut v, l, LANGUAGES[i], LANGUAGE_NAMES[i], if LANGUAGES[i] == c.language_code { .Primary } else { .Plain }, .Set(.Language(LANGUAGES[i].clone())))
-            }
+        for g in all {
+            if shown == 6 || !"${g.name.lower()} ${g.code} ${g.iso}".contains(wanted) { continue }
+            shown += 1
+            mluva.look.button(mut v, l, g.code, g.name, if g.code == code { .Primary } else { .Plain }, .Set(.Language(g.code.clone())))
         }
         if shown == 0 && (wanted.len() == 2 || wanted.len() == 3) { mluva.look.button(mut v, l, "code", "Use the code “$wanted”", .Plain, .Set(.Language(wanted.clone()))) }
+    }
+}
+
+/// The first start: which speech service, then how the recorder looks.
+pub fn welcome(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+    v.col("welcome", ui.Box { h: .Fill }) { mut v =>
+        mluva.look.page(mut v, "step-${s.step}", 700.0) { mut v =>
+            mluva.look.text(mut v, l, "setup", "Set up Mluva in two steps", .Quiet)
+            mluva.look.heading(mut v, l, "title", if s.step == 0 { "Choose speech recognition" } else { "Make Mluva yours" }, .Title)
+            mluva.look.text(mut v, l, "step", if s.step == 0 { "Step 1 of 2 · Speech" } else { "Step 2 of 2 · Recorder" }, .Small)
+            if s.step == 0 { speech_choices(mut v, l, s) } else { recorder(mut v, l, s) }
+        }
+        v.row("buttons", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
+            if s.step > 0 { mluva.look.button(mut v, l, "back", "Back", .Plain, .Step(0)) }
+            let missing = s.step == 0 && s.config.is_cloud_provider() && s.key_state is .Missing
+            mluva.look.text(mut v, l, "need", if missing { "Paste your key above, or choose another provider." } else { "" }, .Small)
+            if s.step == 0 { mluva.look.button(mut v, l, "next", "Continue", .Primary, .Step(1)) } else { mluva.look.button(mut v, l, "open", "Open Mluva", .Primary, .Finish) }
+        }
     }
 }
 
@@ -369,7 +491,7 @@ pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
         mluva.look.page(mut v, s.section.name(), 700.0) { mut v =>
             mluva.look.heading(mut v, l, "title", s.section.name(), .Title)
             match s.section {
-                .Speech => speech(mut v, l, s)
+                .Speech => speech_page(mut v, l, s)
                 .Recording => recording(mut v, l, s)
                 .Recorder => recorder(mut v, l, s)
                 .Workspace => workspace(mut v, l, s)

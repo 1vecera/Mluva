@@ -1,9 +1,11 @@
 #!/bin/sh
 # Pictures of the main window: `private.sh OUT tests/window.sh`. Commands come from $STEPS, one per word, where
 # `=name` takes the picture name.png, `+keys` presses keys with wtype, `:text` types text `@x,y` clicks there and `~n` turns the wheel.
-# SEED=1 starts with invented conversations.
+# SEED=1 starts with invented conversations, WELCOME=1 with the first-start steps.
 mkfifo "$OUT/pointer"; python3 "$(dirname "$0")/pointer.py" <"$OUT/pointer" & exec 9>"$OUT/pointer"
 [ -z "${SEED:-}" ] || python3 "$(dirname "$0")/seed.py" "$XDG_DATA_HOME/mluva-blood"
+conf="$XDG_CONFIG_HOME/mluva-blood"; mkdir -p "$conf"; chmod 700 "$conf"
+[ -n "${WELCOME:-}" ] || echo '{"welcome_completed": true}' >"$conf/config.json"
 "$APP" >"$OUT/app.log" 2>&1 & app=$!
 sleep "${START:-2.5}"
 for step in $STEPS; do

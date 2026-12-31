@@ -11,6 +11,7 @@ pub enum Ask {
     Continue(str)
     Copy { text: str, said: str }
     Retry { id: str, file: str }
+    SaveKey { provider: str, key: str }
     /// Wants the clipboard's text in the editor.
     Paste
     /// Gives a field the keyboard.
@@ -245,6 +246,10 @@ pub fn draw(mut v: ui.View<Msg>, s: State) {
             v.row("body", ui.Box { h: .Fill }) { mut v =>
                 if s.sidebar { sidebar(mut v, s) }
                 v.col("page", ui.Box.fill()) { mut v =>
+                    if !s.settings.config.welcome_completed {
+                        v.scope("welcome", .Settings) { mut v => mluva.settings.welcome(mut v, l, s.settings) }
+                        return
+                    }
                     v.col("content", ui.Box { h: .Fill }) { mut v =>
                         match s.page {
                             .Workspace => v.scope("workspace", .Workspace) { mut v => mluva.workspace.draw(mut v, l, s.workspace, s.live, s.now_ns) }
