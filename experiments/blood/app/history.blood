@@ -1,0 +1,188 @@
+/// The History page: every conversation with its recordings, how they were made, and the ways to get them back.
+namespace mluva.history
+
+pub struct State {
+    /// The conversation that is folded open.
+    pub open: Option<mluva.desk.Details> = .None
+    pub title: str = ""
+    /// The final text of one recording while the person corrects it.
+    pub correcting: Option<(str, mluva.editor.State)> = .None
+    /// The conversation that waits for a yes before it is deleted.
+    pub deleting: str = ""
+}
+
+pub enum Msg {
+    Fold(str)
+    TitleText(str)
+    SaveTitle
+    Read
+    Copy(str)
+    Restore(str)
+    Reprocess(str)
+    Retry(str)
+    Correct(str)
+    Edit(mluva.editor.Msg)
+    SaveCorrection
+    Export(store.ExportFormat)
+    /// Asks first.
+    Delete
+    DeleteNow
+    Keep
+    Search(str)
+    More
+}
+
+/// Folds a conversation open with what the desk found, or refreshes the one that is open.
+pub fn State.show(mut s: State, move d: mluva.desk.Details) {
+    s.title = d.title.clone()
+    s.open = .Some(move d)
+    s.correcting = .None
+}
+
+fn State.is_open(s: State, id: str) -> bool { s.open is .Some(d) && d.id == id }
+
+priv fn recording(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, r: mluva.desk.Recording, alone: bool) {
+    v.col(r.id, ui.Box { gap: 8.0 }) { mut v =>
+        if !alone { mluva.look.text(mut v, l, "when", r.when, .Strong) }
+        if s.correcting is .Some((id, words)) && id == r.id {
+            v.stack("correction", ui.Box { h: .Fixed(140.0) }) { mut v =>
+                v.scope("editor", .Edit) { mut v => mluva.editor.draw(mut v, l, words, "The corrected text") }
+            }
+            mluva.look.text(mut v, l, "hint", "Small saved edits can become review-only vocabulary suggestions; nothing is learned automatically.", .Small)
+            v.row("correct", ui.Box { gap: 4.0 }) { mut v =>
+                mluva.look.button(mut v, l, "save", "Save correction", .Primary, .SaveCorrection)
+                mluva.look.button(mut v, l, "cancel", "Cancel", .Plain, .Correct(""))
+            }
+        } else {
+            mluva.look.text(mut v, l, "final", if r.final_text.is_empty() { "No final text is available" } else { r.final_text }, if r.final_text.is_empty() { .Quiet } else { .Body })
+        }
+        v.row("actions", ui.Box { gap: 4.0 }) { mut v =>
+            if !r.final_text.is_empty() {
+                mluva.look.icon_text_button(mut v, l, "copy", mluva.icon.COPY, "Copy", .Plain, .Copy(r.final_text.clone()))
+                mluva.look.button(mut v, l, "correct", "Correct final text", .Plain, .Correct(r.id.clone()))
+            }
+            if !r.raw.is_empty() {
+                mluva.look.button(mut v, l, "raw", "Copy raw", .Plain, .Copy(r.raw.clone()))
+                if r.raw != r.final_text { mluva.look.button(mut v, l, "restore", "Restore raw", .Plain, .Restore(r.id.clone())) }
+                mluva.look.button(mut v, l, "again", "Reprocess raw", .Plain, .Reprocess(r.id.clone()))
+            }
+            if r.has_audio && r.raw.is_empty() { mluva.look.button(mut v, l, "retry", "Retry transcription", .Primary, .Retry(r.id.clone())) }
+        }
+        v.col("facts", ui.Box { gap: 2.0 }) { mut v =>
+            for i in 0..r.facts.len() {
+                let (name, value) = r.facts[i]
+                mluva.look.text(mut v, l, name, "$name: $value", .Small)
+            }
+        }
+    }
+}
+
+priv fn details(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, d: mluva.desk.Details) {
+    let pad = ui.Insets { left: 12.0, top: 4.0, right: 12.0, bottom: 12.0 }
+    v.col("details", ui.Box { gap: 12.0, pad }) { mut v =>
+        v.row("title", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            mluva.look.field(mut v, l, "field", "Optional title", s.title, .Fill, { move t => .TitleText(move t) })
+            v.key(.Enter, ui.Mods {}, .SaveTitle)
+            mluva.look.button(mut v, l, "save", "Save title", .Plain, .SaveTitle)
+        }
+        if d.recordings.len() > 1 {
+            mluva.look.text(mut v, l, "current", "Current text", .Strong)
+            mluva.look.text(mut v, l, "text", d.text, .Body)
+            mluva.look.text(mut v, l, "originals", "Original recordings", .Strong)
+        }
+        for i in 0..d.recordings.len() { recording(mut v, l, s, d.recordings[i], d.recordings.len() == 1) }
+        mluva.look.divider(mut v, l, "line")
+        if s.deleting == d.id {
+            mluva.look.text(mut v, l, "sure", "Delete this history entry? Its original, saved rewrites and retained recovery audio will be permanently deleted.", .Body)
+            v.row("answer", ui.Box { gap: 4.0 }) { mut v =>
+                mluva.look.button(mut v, l, "keep", "Cancel", .Plain, .Keep)
+                mluva.look.button(mut v, l, "delete", "Delete permanently", .Danger, .DeleteNow)
+            }
+            return
+        }
+        v.row("whole", ui.Box { gap: 4.0 }) { mut v =>
+            mluva.look.button(mut v, l, "read", "Open", .Primary, .Read)
+            mluva.look.icon_text_button(mut v, l, "markdown", mluva.icon.DOWNLOAD, "Export Markdown", .Plain, .Export(.Markdown))
+            mluva.look.icon_text_button(mut v, l, "json", mluva.icon.DOWNLOAD, "Export JSON", .Plain, .Export(.Json))
+            mluva.look.icon_text_button(mut v, l, "delete", mluva.icon.TRASH, "Delete", .Danger, .Delete)
+        }
+    }
+}
+
+pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, rows: [mluva.desk.Row], more: bool, search: str) {
+    mluva.look.page(mut v, "history", 760.0) { mut v =>
+        mluva.look.heading(mut v, l, "title", "Recent transcriptions", .Title)
+        mluva.look.field(mut v, l, "search", "Search history", search, .Fill, { move t => .Search(move t) })
+        if rows.len == 0 {
+            mluva.look.text(mut v, l, "none", if search.is_empty() { "No transcriptions yet" } else { "No matching conversations" }, .Strong)
+            if search.is_empty() { mluva.look.text(mut v, l, "why", "Completed non-Incognito captures will remain recoverable here.", .Quiet) }
+        }
+        v.col("rows", ui.Box { gap: 4.0 }) { mut v =>
+            for i in 0..rows.len {
+                let row = rows[i]
+                let on = s.is_open(row.id)
+                let whole = v.style(ui.Style { bg: .Some(if on { l.wash(0.035) } else { ui.Color.clear() }), border: .Some(l.c.outline.with_alpha(0.5)), border_w: 1.0, radius: mluva.look.RADIUS, ..ui.Style.plain() })
+                v.col(row.id, ui.Box { style: whole }) { mut v =>
+                    let head = v.style(ui.Style { hover_bg: .Some(l.wash(0.055)), radius: mluva.look.RADIUS, pad: ui.Insets.xy(12.0, 8.0), ..ui.Style.plain() })
+                    v.row("head", ui.Box { style: head, gap: 10.0, align: .Center }) { mut v =>
+                        v.on_click(.Fold(row.id.clone()))
+                        v.describe_label(row.title)
+                        v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+                            mluva.look.clipped(mut v, l, "title", row.title, .Strong)
+                            mluva.look.clipped(mut v, l, "about", "Dictation · ${row.about} · ${row.when}", .Small)
+                        }
+                        mluva.icon.draw(mut v, "fold", if on { mluva.icon.UP } else { mluva.icon.DOWN }, 16.0, l.c.ink_muted)
+                    }
+                    if on && s.open is .Some(d) { details(mut v, l, s, d) }
+                }
+            }
+        }
+        if more { mluva.look.button(mut v, l, "more", "Show more", .Plain, .More) }
+    }
+}
+
+pub fn update(mut s: State, move m: Msg, mut asks: Vec<mluva.window.Ask>) {
+    let id = if s.open is .Some(d) { d.id.clone() } else { "" }
+    match move m {
+        .Fold(which) => {
+            s.deleting = ""
+            if s.is_open(which) { s.open = .None } else { asks.push(.Library(.Inspect(move which))) }
+        }
+        .TitleText(t) => s.title = move t
+        .SaveTitle => {
+            asks.push(.Library(.Rename { id: id.clone(), title: s.title.clone() }))
+            asks.push(.Library(.Inspect(id)))
+        }
+        .Read => asks.push(.Library(.Open(id)))
+        .Copy(text) => asks.push(.Copy { text: move text, said: "Copied. Paste in the target application." })
+        .Restore(which) => asks.push(.Library(.RestoreRaw(move which)))
+        .Reprocess(which) => asks.push(.Library(.Reprocess(move which)))
+        .Retry(which) => asks.push(.Library(.RetryAudio(move which)))
+        .Correct(which) => {
+            s.correcting = .None
+            if s.open is .Some(d) {
+                for r in d.recordings { if r.id == which { s.correcting = .Some((which.clone(), mluva.editor.State.of(r.final_text))) } }
+            }
+        }
+        .Edit(e) => {
+            s.correcting = match std.mem.replace(mut s.correcting, .None) {
+                .Some((which, words)) => {
+                    let next = words.clone()
+                    mluva.editor.update(mut next, move e)
+                    .Some((which.clone(), next))
+                }
+                .None => .None
+            }
+        }
+        .SaveCorrection => if s.correcting is .Some((which, words)) { asks.push(.Library(.Correct { id: which.clone(), text: words.words() })) }
+        .Export(format) => asks.push(.Library(.Export { id, format }))
+        .Delete => s.deleting = id
+        .Keep => s.deleting = ""
+        .DeleteNow => {
+            asks.push(.Library(.Delete(id)))
+            s.deleting = ""
+            s.open = .None
+        }
+        .Search(_) | .More => ()
+    }
+}

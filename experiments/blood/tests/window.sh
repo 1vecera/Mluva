@@ -1,6 +1,9 @@
 #!/bin/sh
-# Pictures of the main window: `private.sh OUT tests/window.sh`. Commands come from $STEPS, one per word,
-# where `=name` takes the picture name.png, `+keys` presses keys with wtype and `:text` types text.
+# Pictures of the main window: `private.sh OUT tests/window.sh`. Commands come from $STEPS, one per word, where
+# `=name` takes the picture name.png, `+keys` presses keys with wtype, `:text` types text `@x,y` clicks there and `~n` turns the wheel.
+# SEED=1 starts with invented conversations.
+mkfifo "$OUT/pointer"; python3 "$(dirname "$0")/pointer.py" <"$OUT/pointer" & exec 9>"$OUT/pointer"
+[ -z "${SEED:-}" ] || python3 "$(dirname "$0")/seed.py" "$XDG_DATA_HOME/mluva-blood"
 "$APP" >"$OUT/app.log" 2>&1 & app=$!
 sleep "${START:-2.5}"
 for step in $STEPS; do
@@ -8,6 +11,8 @@ for step in $STEPS; do
     =*) sleep 0.5; grim "$OUT/${step#=}.png" ;;
     +*) wtype $(echo "${step#+}" | sed 's/_/ /g') ;;
     :*) wtype "${step#:}" ;;
+    @*) echo "click $(echo "${step#@}" | tr , ' ')" >&9; sleep 0.2 ;;
+    ~*) echo "wheel ${step#\~}" >&9; sleep 0.2 ;;
     *) "$APP" "$step" ;;
   esac
   sleep 0.3

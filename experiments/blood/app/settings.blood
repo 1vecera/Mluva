@@ -1,0 +1,382 @@
+/// The Settings pages. Every change is checked and saved by the desk; there is no button for it.
+namespace mluva.settings
+
+@derive(Copy, Eq)
+pub enum Section { Speech, Recording, Recorder, Workspace, Words, Privacy, Advanced }
+
+const SECTIONS: [Section; 7] = [.Speech, .Recording, .Recorder, .Workspace, .Words, .Privacy, .Advanced]
+
+fn Section.name(s: Section) -> str {
+    match s {
+        .Speech => "Speech recognition"
+        .Recording => "Capture"
+        .Recorder => "Recorder"
+        .Workspace => "Workspace"
+        .Words => "Personalization"
+        .Privacy => "Privacy"
+        .Advanced => "Advanced"
+    }
+}
+
+/// One changed setting.
+pub enum Change {
+    Provider(u64)
+    Model(str)
+    Mode(u64)
+    Language(str)
+    AzureRegion(str)
+    Address(str)
+    KeyName(str)
+    RemoteModel(str)
+    PreviewSeconds(i64)
+    Position(u64)
+    Lines(i64)
+    Opacity(i64)
+    Sidebar(bool)
+    TwelveHours(bool)
+    RecordingKey(str)
+    SpokenStructure(bool)
+    Microphone(Option<str>)
+    Output(Option<str>)
+    Incognito(bool)
+    KeepAudio(u64)
+    KeepDays(str)
+    Welcomed
+}
+
+pub enum Msg {
+    Go(Section)
+    Set(Change)
+    FindLanguage(str)
+    Spoken(str)
+    Written(str)
+    AddReplacement
+    DropReplacement(str)
+    Trigger(str)
+    Expansion(str)
+    AddSnippet
+    DropSnippet(str)
+    AcceptSuggestion { spoken: str, written: str }
+    DropSuggestion(str)
+    ExportTimings
+}
+
+pub struct State {
+    pub section: Section = .Speech
+    /// What the page shows; the desk has saved it unless `unsaved` is set.
+    pub config: store.Config = store.Config {}
+    /// When typing began that is not saved yet; 0 when everything is.
+    pub unsaved: u64 = 0
+    pub words: mluva.desk.OwnWords = mluva.desk.OwnWords {}
+    pub find_language: str = ""
+    pub spoken: str = ""
+    pub written: str = ""
+    pub trigger: str = ""
+    pub expansion: str = ""
+}
+
+/// Typed settings are saved this long after the last key.
+priv const TYPING_NS: u64 = 700_000_000
+
+const PROVIDERS: [str; 6] = ["elevenlabs", "microsoft", "xai", "mistral", "litellm", "local"]
+const PROVIDER_NAMES: [str; 6] = ["ElevenLabs", "Microsoft", "xAI", "Mistral", "LiteLLM", "This computer"]
+const PROVIDER_WORDS: [str; 6] = [
+    "Scribe v3, the most accurate. Shows words while you speak.",
+    "MAI-Transcribe-2 through your Azure Speech resource.",
+    "Grok Voice Transcribe.",
+    "Voxtral.",
+    "Any OpenAI-compatible server, local or remote.",
+    "A model that runs here. No sound leaves this computer.",
+]
+const POSITIONS: [str; 3] = ["bottom-left", "bottom-center", "bottom-right"]
+const KEEP_DAYS: [str; 5] = ["0", "7", "30", "90", "365"]
+/// The languages offered first; the rest are found by name.
+const LANGUAGES: [str; 16] = ["auto", "eng", "ces", "spa", "fra", "deu", "ita", "por", "nld", "jpn", "cmn", "kor", "pol", "rus", "slk", "ukr"]
+const LANGUAGE_NAMES: [str; 16] = [
+    "Auto-detect", "English", "Czech", "Spanish", "French", "German", "Italian", "Portuguese", "Dutch", "Japanese",
+    "Mandarin Chinese", "Korean", "Polish", "Russian", "Slovak", "Ukrainian",
+]
+
+fn at(names: [str], name: str) -> Option<u64> {
+    for i in 0..names.len { if names[i] == name { return .Some(i) } }
+    .None
+}
+
+/// Whether the text of a field changed, which is saved only when the typing pauses.
+fn typed(c: Change) -> bool { c is .AzureRegion(_) || c is .Address(_) || c is .KeyName(_) || c is .RemoteModel(_) }
+
+fn apply(mut c: store.Config, change: Change) {
+    match change {
+        .Provider(i) => c.transcription_provider = PROVIDERS[i].clone()
+        .Model(m) => if c.transcription_provider == "local" { c.local_model = m.clone() } else { c.transcription_model = m.clone() }
+        .Mode(i) => c.transcription_mode = if i == 0 { "realtime" } else { "batch" }
+        .Language(code) => c.language_code = code.clone()
+        .AzureRegion(t) => c.microsoft_region = t.clone()
+        .Address(t) => c.transcription_base_url = t.clone()
+        .KeyName(t) => c.transcription_api_key_env = t.clone()
+        .RemoteModel(t) => c.transcription_remote_model = if t.is_empty() { .None } else { .Some(t.clone()) }
+        .PreviewSeconds(n) => c.transcription_chunk_seconds = n
+        .Position(i) => c.widget_position = POSITIONS[i].clone()
+        .Lines(n) => c.widget_lines = n
+        .Opacity(n) => c.widget_opacity = n
+        .Sidebar(on) => c.history_sidebar_visible = on
+        .TwelveHours(on) => c.time_format = if on { "12h" } else { "24h" }
+        .RecordingKey(k) => c.global_recording_key = k.clone()
+        .SpokenStructure(on) => c.spoken_commands_enabled = on
+        .Microphone(m) => c.microphone_target = m.clone()
+        .Output(o) => c.system_audio_target = o.clone()
+        .Incognito(on) => c.incognito_mode = on
+        .KeepAudio(i) => c.audio_retention_policy = if i == 0 { .Never } else if i == 1 { .Failures } else { .Always }
+        .KeepDays(n) => c.history_retention_days = std.json.Number { text: n.clone() }
+        .Welcomed => c.welcome_completed = true
+    }
+}
+
+pub fn update(mut s: State, move m: Msg, now_ns: u64, mut asks: Vec<mluva.window.Ask>) {
+    match move m {
+        .Go(section) => {
+            s.section = section
+            if section is .Words { asks.push(.Library(.OwnWords)) }
+        }
+        .Set(change) => {
+            apply(mut s.config, change)
+            if typed(change) { s.unsaved = now_ns } else { s.save(mut asks) }
+        }
+        .FindLanguage(t) => s.find_language = move t
+        .Spoken(t) => s.spoken = move t
+        .Written(t) => s.written = move t
+        .AddReplacement => {
+            asks.push(.Library(.AddReplacement { spoken: s.spoken.clone(), written: s.written.clone() }))
+            s.spoken = ""
+            s.written = ""
+        }
+        .DropReplacement(id) => asks.push(.Library(.DropReplacement(move id)))
+        .Trigger(t) => s.trigger = move t
+        .Expansion(t) => s.expansion = move t
+        .AddSnippet => {
+            asks.push(.Library(.AddSnippet { trigger: s.trigger.clone(), expansion: s.expansion.clone() }))
+            s.trigger = ""
+            s.expansion = ""
+        }
+        .DropSnippet(id) => asks.push(.Library(.DropSnippet(move id)))
+        .AcceptSuggestion { spoken, written } => asks.push(.Library(.AddReplacement { spoken: move spoken, written: move written }))
+        .DropSuggestion(id) => asks.push(.Library(.DropSuggestion(move id)))
+        .ExportTimings => asks.push(.Library(.ExportTimings))
+    }
+}
+
+priv fn State.save(mut s: State, mut asks: Vec<mluva.window.Ask>) {
+    s.unsaved = 0
+    asks.push(.Library(.Configure(s.config.clone())))
+}
+
+/// Saves typed settings once the typing has paused.
+pub fn State.tick(mut s: State, now_ns: u64, mut asks: Vec<mluva.window.Ask>) {
+    if s.unsaved > 0 && now_ns > s.unsaved + TYPING_NS { s.save(mut asks) }
+}
+
+priv fn speech(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+    let c = s.config
+    mluva.look.choice_list(mut v, l, "provider", PROVIDER_NAMES, PROVIDER_WORDS, at(PROVIDERS, c.transcription_provider), { i => .Set(.Provider(i)) })
+    match c.transcription_provider {
+        "elevenlabs" => mluva.look.setting(mut v, l, "model", "Model", "Scribe v3 is the most accurate; Scribe v2 is the previous model.") { mut v =>
+            mluva.look.choice(mut v, l, "models", "Model", ["Scribe v3", "Scribe v2"], .Some(if c.transcription_model == "scribe_v2" { 1 } else { 0 }), { i => .Set(.Model(if i == 1 { "scribe_v2" } else { "scribe_v3" })) })
+        }
+        "microsoft" => mluva.look.setting(mut v, l, "azure", "Azure Speech region", "The region of your Azure Speech resource, such as swedencentral. Streaming MAI-Transcribe-2 is served in swedencentral, centralus, eastus2 and southeastasia.") { mut v =>
+            mluva.look.field(mut v, l, "region", "swedencentral", c.microsoft_region, .Fixed(220.0), { move t => .Set(.AzureRegion(move t)) })
+        }
+        "litellm" => {
+            mluva.look.setting(mut v, l, "remote", "Model ID / deployment alias", "") { mut v =>
+                mluva.look.field(mut v, l, "id", "whisper", c.transcription_remote_model ?? "", .Fixed(300.0), { move t => .Set(.RemoteModel(move t)) })
+            }
+            mluva.look.setting(mut v, l, "address", "API base URL (include the API prefix)", "Use HTTPS, or HTTP for a local server. Never put a key in the URL or these fields.") { mut v =>
+                mluva.look.field(mut v, l, "url", "http://localhost:4000/v1", c.transcription_base_url, .Fixed(300.0), { move t => .Set(.Address(move t)) })
+            }
+            mluva.look.setting(mut v, l, "variable", "API key environment variable · name only", "Keep keys in your secret manager") { mut v =>
+                mluva.look.field(mut v, l, "name", "LITELLM_API_KEY", c.transcription_api_key_env, .Fixed(300.0), { move t => .Set(.KeyName(move t)) })
+            }
+        }
+        _ => ()
+    }
+    if c.is_cloud_provider() {
+        mluva.look.setting(mut v, l, "mode", "Mode", if c.transcription_mode == "batch" { "Batch sends the whole recording when you stop. Text appears after Stop, and it usually costs about half as much." } else { "Realtime shows words while you speak and sends audio as you record. If it cannot start or finish, Mluva recognizes the recording in batch and says so." }) { mut v =>
+            mluva.look.choice(mut v, l, "modes", "Mode", ["Realtime", "Batch"], .Some(if c.transcription_mode == "batch" { 1 } else { 0 }), { i => .Set(.Mode(i)) })
+        }
+    } else {
+        mluva.look.setting(mut v, l, "seconds", "Seconds per audio chunk", "Shorter chunks update sooner but make more requests. Batch providers recognize again at Stop.") { mut v =>
+            stepper(mut v, l, "chunk", "Seconds per audio chunk", c.transcription_chunk_seconds, 2, 30, { n => .Set(.PreviewSeconds(n)) })
+        }
+    }
+    language(mut v, l, s)
+}
+
+priv fn language(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+    let c = s.config
+    let now = if at(LANGUAGES, c.language_code) is .Some(i) { LANGUAGE_NAMES[i].clone() } else { "Custom ISO code (${c.language_code})" }
+    mluva.look.setting(mut v, l, "language", "Transcription language: $now", "Auto-detect lets the selected speech provider choose the language") { mut v =>
+        mluva.look.field(mut v, l, "find", "Find a language", s.find_language, .Fixed(220.0), { move t => .FindLanguage(move t) })
+    }
+    let wanted = s.find_language.lower()
+    v.row("languages", ui.Box { gap: 4.0 }) { mut v =>
+        let shown: u64 = 0
+        for i in 0..LANGUAGES.len() {
+            if shown < 6 && LANGUAGE_NAMES[i].lower().contains(wanted) {
+                shown += 1
+                mluva.look.button(mut v, l, LANGUAGES[i], LANGUAGE_NAMES[i], if LANGUAGES[i] == c.language_code { .Primary } else { .Plain }, .Set(.Language(LANGUAGES[i].clone())))
+            }
+        }
+        if shown == 0 && (wanted.len() == 2 || wanted.len() == 3) { mluva.look.button(mut v, l, "code", "Use the code “$wanted”", .Plain, .Set(.Language(wanted.clone()))) }
+    }
+}
+
+priv fn stepper(mut v: ui.View<Msg>, l: mluva.look.Look, key: str, label: str, value: i64, low: i64, high: i64, pick: i64 -> Msg) {
+    v.row(key, ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+        mluva.look.slider(mut v, l, "slider", label, value, low, high, 1, 200.0, pick)
+        mluva.look.line(mut v, l, "value", "$value", .Strong)
+    }
+}
+
+priv fn recording(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+    let c = s.config
+    mluva.look.text(mut v, l, "about", "These choices apply to the next capture and remain unchanged while recording.", .Small)
+    mluva.look.setting(mut v, l, "key", "Recording key", "Press once to start and again to stop. F1–F12 may already be used by applications or the desktop; F13–F24 are usually free but absent from most keyboards.") { mut v =>
+        v.row("keys", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            let n = std.num.parse_i64(c.global_recording_key[1..c.global_recording_key.len()]) catch { _ => 9 }
+            mluva.look.icon_button(mut v, l, "less", mluva.icon.BACK, "Previous key", false, .Set(.RecordingKey("F${if n > 1 { n - 1 } else { 24 }}")))
+            mluva.look.line(mut v, l, "name", c.global_recording_key, .Strong)
+            mluva.look.icon_button(mut v, l, "more", mluva.icon.FORWARD, "Next key", false, .Set(.RecordingKey("F${if n < 24 { n + 1 } else { 1 }}")))
+        }
+    }
+    mluva.look.switch_row(mut v, l, "structure", "Spoken structure", "Apply explicit punctuation, new line, new paragraph, and scratch-that commands", c.spoken_commands_enabled, .Set(.SpokenStructure(!c.spoken_commands_enabled)))
+}
+
+/// A small desktop with the recorder where it will sit, as opaque and as tall as it will be.
+priv fn preview(mut v: ui.View<Msg>, l: mluva.look.Look, c: store.Config) {
+    mluva.look.card(mut v, l, "preview") { mut v =>
+        mluva.look.text(mut v, l, "caption", "DESKTOP PREVIEW", .Small)
+        let desk = v.style(ui.Style { bg: .Some(l.c.action.with_alpha(0.22)), radius: 4.0, ..ui.Style.plain() })
+        let side: ui.Justify = match c.widget_position { "bottom-left" => .Start, "bottom-right" => .End, _ => .Center }
+        v.row("desktop", ui.Box { style: desk, h: .Fixed(210.0), align: .End, justify: side, pad: ui.Insets.all(10.0) }) { mut v =>
+            let panel = v.style(ui.Style { bg: .Some(l.c.canvas.with_alpha(c.widget_opacity.to_f32() / 100.0)), border: .Some(l.c.outline.with_alpha(0.7)), border_w: 1.0, radius: 4.0, ..ui.Style.plain() })
+            v.col("recorder", ui.Box { style: panel, w: .Fixed(300.0), gap: 2.0, pad: ui.Insets.xy(10.0, 8.0) }) { mut v =>
+                mluva.look.text(mut v, l, "head", "Recording · 0:12", .Small)
+                let first = SAMPLE.len() - std.num.min(c.widget_lines.to_u64(), SAMPLE.len())
+                for i in first..SAMPLE.len() { mluva.look.clipped(mut v, l, SAMPLE[i], SAMPLE[i], .Small) }
+            }
+        }
+    }
+}
+
+const SAMPLE: [str; 10] = [
+    "A small idea becomes a clear thought.", "Speak naturally and keep your rhythm.", "Your words appear while you talk.",
+    "The original transcript stays yours.", "Five lines leave room for the desktop.", "New words gently move into view.",
+    "Choose more space for longer thoughts.", "Or keep the recorder small and quiet.", "Adjust the background to suit your eyes.",
+    "This is the last of ten sample lines.",
+]
+
+pub fn recorder(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+    let c = s.config
+    preview(mut v, l, c)
+    mluva.look.setting(mut v, l, "place", "Where should it sit?", "") { mut v =>
+        mluva.look.choice(mut v, l, "places", "Position", ["Left", "Centre", "Right"], at(POSITIONS, c.widget_position), { i => .Set(.Position(i)) })
+    }
+    mluva.look.setting(mut v, l, "lines", "Visible transcript lines", "") { mut v => stepper(mut v, l, "count", "Visible transcript lines", c.widget_lines, 1, 10, { n => .Set(.Lines(n)) }) }
+    mluva.look.setting(mut v, l, "opacity", "Recorder background opacity", "Less shows more desktop; more gives more contrast.") { mut v => stepper(mut v, l, "percent", "Recorder background opacity", c.widget_opacity, 0, 100, { n => .Set(.Opacity(n)) }) }
+}
+
+priv fn workspace(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+    let c = s.config
+    mluva.look.switch_row(mut v, l, "sidebar", "Show history sidebar by default", "", c.history_sidebar_visible, .Set(.Sidebar(!c.history_sidebar_visible)))
+    mluva.look.setting(mut v, l, "time", "History time format", "") { mut v =>
+        mluva.look.choice(mut v, l, "clock", "History time format", ["24-hour", "12-hour"], .Some(if c.time_format == "12h" { 1 } else { 0 }), { i => .Set(.TwelveHours(i == 1)) })
+    }
+}
+
+/// One saved word or snippet with a way to remove it.
+priv fn entry(mut v: ui.View<Msg>, l: mluva.look.Look, id: str, name: str, meaning: str, move drop: Msg) {
+    v.row(id, ui.Box { gap: 10.0, align: .Center, min_h: 34.0 }) { mut v =>
+        v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+            mluva.look.text(mut v, l, "name", name, .Body)
+            mluva.look.text(mut v, l, "meaning", meaning, .Small)
+        }
+        mluva.look.icon_button(mut v, l, "drop", mluva.icon.TRASH, "Delete $name", false, move drop)
+    }
+}
+
+priv fn own_words(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+    let w = s.words
+    mluva.look.text(mut v, l, "dictionary", "Dictionary", .Strong)
+    mluva.look.text(mut v, l, "dictionary-about", "Exact whole-phrase replacements run locally before delivery.", .Small)
+    for i in 0..w.replacements.len() { entry(mut v, l, w.replacements[i].identifier, w.replacements[i].spoken, "becomes ${w.replacements[i].written}", .DropReplacement(w.replacements[i].identifier.clone())) }
+    v.row("new-word", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        mluva.look.field(mut v, l, "spoken", "Spoken phrase", s.spoken, .Fill, { move t => .Spoken(move t) })
+        mluva.look.field(mut v, l, "written", "Written replacement", s.written, .Fill, { move t => .Written(move t) })
+        mluva.look.button(mut v, l, "add", "Save entry", .Primary, .AddReplacement)
+    }
+    mluva.look.divider(mut v, l, "one")
+    mluva.look.text(mut v, l, "suggestions", "Suggestions from your edits", .Strong)
+    mluva.look.text(mut v, l, "suggestions-about", "Only small corrections explicitly saved in History appear here. Add or dismiss each one; Mluva never learns automatically.", .Small)
+    if w.suggestions.is_empty() { mluva.look.text(mut v, l, "no-suggestions", "No suggestions awaiting review", .Quiet) }
+    for i in 0..w.suggestions.len() {
+        let g = w.suggestions[i]
+        v.row(g.identifier, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            mluva.look.text(mut v, l, "pair", "${g.spoken} → ${g.written}", .Body)
+            mluva.look.button(mut v, l, "add", "Add", .Plain, .AcceptSuggestion { spoken: g.spoken.clone(), written: g.written.clone() })
+            mluva.look.button(mut v, l, "dismiss", "Dismiss", .Plain, .DropSuggestion(g.identifier.clone()))
+        }
+    }
+    mluva.look.divider(mut v, l, "two")
+    mluva.look.text(mut v, l, "snippets", "Snippets", .Strong)
+    mluva.look.text(mut v, l, "snippets-about", "Say “snippet” and the trigger. Variables: {{date}}, {{time}}, {{datetime}}, and {{weekday}}.", .Small)
+    for i in 0..w.snippets.len() { entry(mut v, l, w.snippets[i].identifier, w.snippets[i].trigger, w.snippets[i].expansion, .DropSnippet(w.snippets[i].identifier.clone())) }
+    v.row("new-snippet", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        mluva.look.field(mut v, l, "trigger", "Spoken trigger", s.trigger, .Fixed(200.0), { move t => .Trigger(move t) })
+        mluva.look.field(mut v, l, "expansion", "Text", s.expansion, .Fill, { move t => .Expansion(move t) })
+        mluva.look.button(mut v, l, "add", "Save snippet", .Primary, .AddSnippet)
+    }
+}
+
+priv fn privacy(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+    let c = s.config
+    mluva.look.switch_row(mut v, l, "incognito", "Incognito", "New sessions write no local history or recovery audio. Recognition uses your selected speech provider.", c.incognito_mode, .Set(.Incognito(!c.incognito_mode)))
+    mluva.look.setting(mut v, l, "audio", "Keep audio", "Kept recordings can be recognised again from History.") { mut v =>
+        mluva.look.choice(mut v, l, "policy", "Keep audio", ["Never", "Failures", "Always"], .Some(match c.audio_retention_policy { .Never => 0, .Failures => 1, .Always => 2 }), { i => .Set(.KeepAudio(i)) })
+    }
+    mluva.look.setting(mut v, l, "history", "Keep history", "") { mut v =>
+        mluva.look.choice(mut v, l, "days", "Keep history", ["Forever", "7 days", "30 days", "90 days", "1 year"], at(KEEP_DAYS, c.history_retention_days.text), { i => .Set(.KeepDays(KEEP_DAYS[i].clone())) })
+    }
+}
+
+priv fn advanced(mut v: ui.View<Msg>, l: mluva.look.Look) {
+    mluva.look.setting(mut v, l, "timings", "Privacy-safe timing export", "Configuration and stage timings only; excludes audio, text, targets, credentials, and errors") { mut v =>
+        mluva.look.icon_text_button(mut v, l, "export", mluva.icon.DOWNLOAD, "Export", .Plain, .ExportTimings)
+    }
+}
+
+pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+    v.row("settings", ui.Box { h: .Fill }) { mut v =>
+        v.col("sections", ui.Box { w: .Fixed(210.0), gap: 2.0, pad: ui.Insets.all(12.0) }) { mut v =>
+            for i in 0..SECTIONS.len() {
+                let on = SECTIONS[i] == s.section
+                let st = v.style(ui.Style { bg: .Some(if on { l.c.action.with_alpha(0.08) } else { ui.Color.clear() }), hover_bg: .Some(l.wash(0.055)), radius: mluva.look.RADIUS, pad: ui.Insets.xy(8.0, 6.0), ..ui.Style.plain() })
+                v.row_ix(i, ui.Box { style: st }) { mut v =>
+                    v.on_click(.Go(SECTIONS[i]))
+                    v.describe_radio(on)
+                    mluva.look.text(mut v, l, "name", SECTIONS[i].name(), if on { .Action } else { .Body })
+                }
+            }
+        }
+        mluva.look.page(mut v, s.section.name(), 700.0) { mut v =>
+            mluva.look.heading(mut v, l, "title", s.section.name(), .Title)
+            match s.section {
+                .Speech => speech(mut v, l, s)
+                .Recording => recording(mut v, l, s)
+                .Recorder => recorder(mut v, l, s)
+                .Workspace => workspace(mut v, l, s)
+                .Words => own_words(mut v, l, s)
+                .Privacy => privacy(mut v, l, s)
+                .Advanced => advanced(mut v, l)
+            }
+        }
+    }
+}

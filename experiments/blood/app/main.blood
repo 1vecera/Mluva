@@ -84,7 +84,10 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
     let colors = mluva.theme.load()
     let app = App {
         overlay: mluva.overlay.State { colors }
-        window: mluva.window.State { look: mluva.look.Look { c: colors } }
+        window: mluva.window.State {
+            look: mluva.look.Look { c: colors }, sidebar: config.history_sidebar_visible
+            settings: mluva.settings.State { config: config.clone() }
+        }
         visible
     }
     app.window.start()
@@ -115,7 +118,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                 })
                 sh.on_close(.Hide)
                 sh.fd(bell_fd, .Bell)
-                if a.overlay.phase is .Recording || a.window.notice.len() > 0 { sh.every("clock", std.time.millis(200), .Second) }
+                if a.overlay.phase is .Recording || a.window.notice.len() > 0 || a.window.settings.unsaved > 0 { sh.every("clock", std.time.millis(200), .Second) }
             },
             { w, a, mut v => match w {
                 .Overlay => mluva.overlay.draw(a.overlay, mut v)
@@ -144,10 +147,12 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                 let t = std.sys.Clock.now()
                 a.overlay.now_ns = t
                 a.window.now_ns = t
+                a.window.settings.tick(t, mut a.window.asks)
                 if a.window.notice.len() > 0 && t > a.window.notice_until { a.window.notice = "" }
                 while (try a.window.asks.remove(0)) is .Ok(ask) {
                     match move ask {
                         .Toggle => { let _ = shared.orders.send(.Toggle { paste: false }) }
+                        .Retry { id, file } => { let _ = shared.orders.send(.Retry { id, file }) }
                         .Continue(id) => { let _ = shared.orders.send(.Continue(id)) }
                         .Copy { text, said } => a.window.say(if mluva.platform.copy(text) { said } else { "Could not copy text to the desktop clipboard." })
                         .Library(q) => { let _ = shared.desk.send(move q) }

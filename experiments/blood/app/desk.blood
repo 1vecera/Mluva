@@ -2,8 +2,33 @@
 /// It finishes every dictation and answers the window, which therefore never waits for a disk.
 namespace mluva.desk
 
-/// One line of the history list.
-pub struct Row { pub id: str, pub title: str, pub when: str }
+/// One line of the history list. `about` says how it was made and what became of it.
+pub struct Row { pub id: str, pub title: str, pub when: str, pub about: str }
+
+/// One recording of a conversation as the History page shows it.
+pub struct Recording {
+    pub id: str
+    pub when: str
+    pub raw: str
+    pub final_text: str
+    pub has_audio: bool
+    pub facts: Vec<(str, str)>
+}
+
+/// Everything the History page tells about one conversation.
+pub struct Details {
+    pub id: str
+    pub title: str
+    pub text: str
+    pub recordings: Vec<Recording>
+}
+
+/// The user's own words, as the settings show them.
+pub struct OwnWords {
+    pub replacements: Vec<words.DictionaryReplacement> = []
+    pub snippets: Vec<words.Snippet> = []
+    pub suggestions: Vec<words.VocabularySuggestion> = []
+}
 
 /// A saved conversation with the text the user works on.
 pub struct Conversation {
@@ -24,7 +49,23 @@ pub enum Ask {
     Merge { into: str, from: str }
     /// Writes the conversation's Markdown file and gives its path back for the clipboard.
     NotePath(str)
+    /// Everything about one conversation, for the History page.
+    Inspect(str)
+    RestoreRaw(str)
+    /// Applies today's rules and own words to the recognised text again.
+    Reprocess(str)
+    /// Recognises the kept sound again.
+    RetryAudio(str)
+    Correct { id: str, text: str }
+    Export { id: str, format: store.ExportFormat }
+    ExportTimings
     Configure(store.Config)
+    OwnWords
+    AddReplacement { spoken: str, written: str }
+    DropReplacement(str)
+    AddSnippet { trigger: str, expansion: str }
+    DropSnippet(str)
+    DropSuggestion(str)
 }
 
 pub enum News {
@@ -36,12 +77,16 @@ pub enum News {
     /// Something the person should read.
     Said(str)
     CopyThis { text: str, said: str }
+    Details(Details)
+    /// The kept sound of a recording, for the recorder to recognise again.
+    Retry { id: str, file: str }
+    OwnWords(OwnWords)
 }
 
 /// What the desk holds open while it works.
 priv linear struct Desk {
     priv history: store.History
-    priv ledger: Option<store.Ledger>
+    priv ledger: store.Ledger
     priv words: words.PersonalizationStore
     priv paths: store.Paths
 }
@@ -52,6 +97,86 @@ priv fn Desk.conversation(mut d: Desk, id: str) -> Conversation needs { std.sys.
     let entry = d.history.find(id)?
     let text = d.history.working_text(entry)?
     Conversation { id: id.clone(), title: title_of(entry, text), text, raw: entry.raw_text.clone() }
+}
+
+/// The words of the History page for a stored route or reason.
+priv fn route_words(route: str) -> str {
+    if route.ends_with("-retry") { return "${route_words(route[0..route.len() - 6].clone())} retry" }
+    match route {
+        "scribe-v3-realtime" => "Scribe v3 Live"
+        "scribe-v3-batch" => "Scribe v3 batch"
+        "scribe-v2-realtime" => "Scribe v2 Realtime"
+        "scribe-v2-batch" => "Scribe v2 batch"
+        "mai-realtime" => "MAI-Transcribe-2 Realtime"
+        "mai-batch" => "MAI-Transcribe-2 batch"
+        "grok-realtime" => "Grok Voice Transcribe Realtime"
+        "grok-batch" => "Grok Voice Transcribe batch"
+        "mistral-realtime" => "Voxtral Realtime"
+        "mistral-batch" => "Voxtral batch"
+        "managed-local" => "Local model"
+        "litellm-batch" => "LiteLLM batch"
+        "" => "Legacy/unknown route"
+        _ => "Unknown controlled route"
+    }
+}
+
+priv fn reason_words(reason: str) -> str {
+    match reason {
+        "realtime-unavailable" => "Realtime was unavailable before capture"
+        "realtime-startup-failed" => "Realtime session startup failed"
+        "realtime-stream-failed" => "Realtime stream did not produce committed text"
+        _ => "Unknown controlled fallback"
+    }
+}
+
+priv fn timing(name: str, ms: Option<i64>) -> str { if ms is .Some(n) { "$name $n ms" } else { "" } }
+
+priv fn recording(e: store.Entry, twelve_hours: bool) -> Recording needs { words.LocalTime } {
+    let facts: Vec<(str, str)> = [("Recognition route", route_words(e.recognition_route ?? ""))]
+    if e.recognition_fallback_reason is .Some(why) { facts.push(("Realtime fallback", reason_words(why))) }
+    if e.application_identifier is .Some(app) { facts.push(("Captured application scope", app.clone())) }
+    if e.enhancement_provider_id is .Some(p) { facts.push(("Enhancement provider", "$p · ${e.enhancement_model_identifier ?? ""} · ${e.enhancement_outcome ?? ""}")) }
+    let times = [timing("recognition", e.recognition_ms), timing("enhancement", e.enhancement_ms), timing("delivery", e.delivery_ms)]
+    let told = ""
+    for t in times { if !t.is_empty() { told = if told.is_empty() { t.clone() } else { "$told · $t" } } }
+    if !told.is_empty() { facts.push(("Stage timings", told)) }
+    Recording {
+        id: e.identifier.clone(), when: words.list_moment(e.created_at, twelve_hours), raw: e.raw_text.clone()
+        final_text: e.delivered_text.clone(), has_audio: e.retained_audio_path is .Some(_), facts
+    }
+}
+
+priv fn Desk.details(mut d: Desk, id: str, twelve_hours: bool) -> Details needs { std.sys.Fs, words.LocalTime } fails { store.Error } {
+    let entry = d.history.find(id)?
+    let text = d.history.working_text(entry)?
+    let recordings: Vec<Recording> = [recording(entry, twelve_hours)]
+    for e in d.history.continuations(id)? { recordings.push(recording(e, twelve_hours)) }
+    Details { id: id.clone(), title: entry.title ?? "", text, recordings }
+}
+
+/// After a change on the History page: its new contents, the list, and a word about it.
+priv fn Desk.show_again(mut d: Desk, id: str, news: std.sync.Channel<News>, said: str) needs { std.sys.Fs, words.LocalTime } fails { store.Error } {
+    let whole = d.history.conversation_of(id)?.identifier
+    let _ = news.send(.Details(d.details(whole, false)?))
+    let _ = news.send(.Changed)
+    let _ = news.send(.Said(said.clone()))
+}
+
+priv fn words_error(e: words.Error) -> store.Error { store.Error.Invalid { message: e.message.clone() } }
+
+/// How many of the newest recordings are looked through for corrections.
+priv const SUGGESTION_HISTORY: i64 = 500
+
+priv fn Desk.tell_words(mut d: Desk, news: std.sync.Channel<News>) needs { std.sys.Fs } fails { store.Error } {
+    let corrected: Vec<words.CorrectedText> = []
+    for e in d.history.recent(SUGGESTION_HISTORY)? {
+        corrected.push(words.CorrectedText { source: e.correction_source_text.clone(), delivered: e.delivered_text.clone(), application: e.application_identifier.clone() })
+    }
+    let known = d.words.state
+    let _ = news.send(.OwnWords(OwnWords {
+        replacements: known.dictionary.clone(), snippets: known.snippets.clone()
+        suggestions: words.suggestions(corrected, known.dictionary, known.dismissed)
+    }))
 }
 
 /// The recognised text with spoken structure, the user's own words and snippets applied.
@@ -178,7 +303,11 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
             let rows: Vec<Row> = []
             for i in 0..std.num.min(found.len(), limit.to_u64()) {
                 let e = found[i]
-                rows.push(Row { id: e.identifier.clone(), title: title_of(e, d.history.working_text(e)?), when: words.list_moment(e.created_at, clock == "12h") })
+                rows.push(Row {
+                    id: e.identifier.clone(), title: title_of(e, d.history.working_text(e)?)
+                    when: words.list_moment(e.created_at, clock == "12h")
+                    about: "${e.delivery_outcome}${if e.retained_audio_path is .Some(_) { " · recovery audio" } else { "" }}"
+                })
             }
             let _ = news.send(.Rows { rows, more: found.len() > limit.to_u64() })
         }
@@ -201,6 +330,54 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
             let _ = news.send(.Changed)
         }
         .NotePath(id) => { let _ = news.send(.CopyThis { text: d.history.write_note(id)?, said: "Path copied." }) }
+        .Inspect(id) => { let _ = news.send(.Details(d.details(id, config.with { mut c => c.time_format == "12h" })?)) }
+        .RestoreRaw(id) => {
+            let _ = d.history.restore_raw(id)?
+            d.show_again(id, news, "Raw transcript restored in history.")?
+        }
+        .Reprocess(id) => {
+            let from = std.sys.Clock.now()
+            let text = d.prepared(config.with { mut c => c.clone() }, d.history.find(id)?.raw_text)
+            let _ = d.history.reprocess(id, text, ((std.sys.Clock.now() - from) / 1_000_000).to_i64())?
+            d.show_again(id, news, "Current rules applied to the raw transcript.")?
+        }
+        .RetryAudio(id) => { let _ = news.send(.Retry { id: id.clone(), file: d.history.retained_audio(id)? }) }
+        .Correct { id, text } => {
+            let _ = d.history.correct(id, text)?
+            d.show_again(id, news, "Correction saved locally. Review derived suggestions in Personalization.")?
+        }
+        .Export { id, format } => { let _ = news.send(.Said("Exported to ${d.history.export(id, std.path.join(d.paths.data, "exports"), format)?}")) }
+        .ExportTimings => {
+            let file = d.ledger.export(std.path.join(d.paths.data, "exports"), config.with { mut c => c.clone() })?
+            let _ = news.send(.Said("Exported to $file"))
+        }
+        .OwnWords => d.tell_words(news)?
+        .AddReplacement { spoken, written } => {
+            let _ = d.words.save_dictionary_replacement(spoken, written, .None, .Fixed) catch {
+                words.Error { message } => fail store.Error.Invalid { message: message.clone() }
+                std.os.Errno { .. } => fail store.Error.Io { message: "The system gave no random numbers" }
+            }
+            d.tell_words(news)?
+        }
+        .DropReplacement(id) => {
+            d.words.delete_dictionary_replacement(id) catch { e => fail words_error(e) }
+            d.tell_words(news)?
+        }
+        .AddSnippet { trigger, expansion } => {
+            let _ = d.words.save_snippet(trigger, expansion, .None, .None) catch {
+                words.Error { message } => fail store.Error.Invalid { message: message.clone() }
+                std.os.Errno { .. } => fail store.Error.Io { message: "The system gave no random numbers" }
+            }
+            d.tell_words(news)?
+        }
+        .DropSnippet(id) => {
+            d.words.delete_snippet(id) catch { e => fail words_error(e) }
+            d.tell_words(news)?
+        }
+        .DropSuggestion(id) => {
+            d.words.dismiss_vocabulary_suggestion(id) catch { e => fail words_error(e) }
+            d.tell_words(news)?
+        }
         .Configure(next) => {
             next.validate()?
             store.save(d.paths.settings_file(), next)?
@@ -216,7 +393,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
     let opened: Result<(), store.Error> = try {
         let desk = Desk {
             history: store.History.open(paths.history_file())?
-            ledger: (try store.Ledger.open(paths.diagnostics_file(), 1_000)).ok()
+            ledger: store.Ledger.open(paths.diagnostics_file(), 1_000)?
             words: words.PersonalizationStore.open(std.path.join(paths.data, "personalization.json"))
             paths: paths.clone()
         }
@@ -235,5 +412,5 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
 priv fn Desk.close(move d: Desk) needs { std.sys.Fs } {
     let Desk { history, ledger, .. } = move d
     store.History.close(move history)
-    if move ledger is .Some(l) { store.Ledger.close(move l) }
+    store.Ledger.close(move ledger)
 }

@@ -200,7 +200,7 @@ priv fn clamp(n: i64, low: i64, high: i64) -> i64 { std.num.max(low, std.num.min
 pub fn slider<Msg: std.Clone>(mut v: ui.View<Msg>, l: Look, key: str, label: str, value: i64, low: i64, high: i64, step: i64, width: f32, pick: i64 -> Msg) {
     let ratio = (value - low).to_f32() / (high - low).to_f32()
     v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(24.0) }) { mut v =>
-        let bare = v.style(ui.Style.plain())
+        let bare = v.style(ui.Style.plain().with_bg(ui.Color.clear()))
         v.button_box("hit", "", .Fill, .Fill, bare, pick(clamp(value + step, low, high)))
         v.describe_label(label)
         v.describe_range(value.to_f32(), low.to_f32(), high.to_f32(), true, true)

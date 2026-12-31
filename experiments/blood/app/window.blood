@@ -10,6 +10,7 @@ pub enum Ask {
     Library(mluva.desk.Ask)
     Continue(str)
     Copy { text: str, said: str }
+    Retry { id: str, file: str }
 }
 
 pub enum Msg {
@@ -27,6 +28,8 @@ pub enum Msg {
     More
     Copy
     Workspace(mluva.workspace.Msg)
+    History(mluva.history.Msg)
+    Settings(mluva.settings.Msg)
 }
 
 pub struct State {
@@ -49,6 +52,8 @@ pub struct State {
     pub more: bool = false
     pub limit: i64 = 80
     pub workspace: mluva.workspace.State = mluva.workspace.State {}
+    pub history: mluva.history.State = mluva.history.State {}
+    pub settings: mluva.settings.State = mluva.settings.State {}
     pub asks: Vec<Ask> = []
 }
 
@@ -74,7 +79,13 @@ pub fn State.hear(mut s: State, move n: mluva.desk.News) {
             s.page = .Workspace
         }
         .Changed => s.refresh()
-        .Configured(_) => ()
+        .Configured(c) => {
+            if s.settings.unsaved == 0 { s.settings.config = move c }
+            s.refresh()
+        }
+        .Details(d) => s.history.show(move d)
+        .Retry { id, file } => s.asks.push(.Retry { id, file })
+        .OwnWords(w) => s.settings.words = move w
         .Said(what) => s.say(what)
         .CopyThis { text, said } => s.asks.push(.Copy { text, said })
     }
@@ -237,7 +248,8 @@ pub fn draw(mut v: ui.View<Msg>, s: State) {
                     v.col("content", ui.Box { h: .Fill }) { mut v =>
                         match s.page {
                             .Workspace => v.scope("workspace", .Workspace) { mut v => mluva.workspace.draw(mut v, l, s.workspace, s.live, s.now_ns) }
-                            .History | .Settings => ()
+                            .History => v.scope("history", .History) { mut v => mluva.history.draw(mut v, l, s.history, s.rows, s.more, s.search) }
+                            .Settings => v.scope("settings", .Settings) { mut v => mluva.settings.draw(mut v, l, s.settings) }
                         }
                     }
                     dock(mut v, s)
@@ -292,5 +304,11 @@ pub fn update(mut s: State, move m: Msg) {
         }
         .Copy => update(mut s, .Workspace(.Copy))
         .Workspace(w) => mluva.workspace.update(mut s.workspace, move w, mut s.asks)
+        .History(h) => match move h {
+            .Search(t) => update(mut s, .Search(move t))
+            .More => update(mut s, .More)
+            other => mluva.history.update(mut s.history, move other, mut s.asks)
+        }
+        .Settings(m) => mluva.settings.update(mut s.settings, move m, s.now_ns, mut s.asks)
     }
 }
