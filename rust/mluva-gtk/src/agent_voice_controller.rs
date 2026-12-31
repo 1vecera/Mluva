@@ -76,7 +76,7 @@ pub struct AgentVoiceController {
     polling: Cell<bool>,
     generation: Cell<u64>,
     last_poll: Cell<u64>,
-    last_tick: Cell<u64>,
+    last_tick: Cell<(u64, Instant)>,
     timer: RefCell<Option<glib::SourceId>>,
     subscriptions: RefCell<Vec<gio::SignalSubscription>>,
     connection: RefCell<String>,
@@ -96,6 +96,37 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// What to tell the person outside Mluva's window when a message did not go out and they did not
+/// stop it themselves. Never carries the text.
+fn undelivered_notice(attempt: &Attempt) -> Option<&'static str> {
+    Some(match attempt.phase {
+        RoutePhase::Unconfirmed => {
+            "Delivery is unconfirmed. Check that session before you send it again from Mluva."
+        }
+        RoutePhase::Held => "The session holds your message until you approve it there.",
+        RoutePhase::Draft(reason) => match reason {
+            DraftReason::RecipientChanged | DraftReason::Unavailable | DraftReason::Rejected => {
+                "The session is gone or cannot take a message. Your text is kept in Mluva."
+            }
+            DraftReason::Busy => "The session was busy. Your text is kept in Mluva.",
+            DraftReason::Interrupted => "Sending was interrupted. Your text is kept in Mluva.",
+            DraftReason::TooLong => "The message is too long. Your text is kept in Mluva.",
+            DraftReason::Empty => "No words were recognized.",
+            DraftReason::Kept | DraftReason::Edited | DraftReason::Cancelled => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// How often the countdown, the recording limit and the status line are looked at.
+const TICK_MS: u64 = 100;
+
+/// Whether the wall clock moved without this process: `awake_ms` comes from the monotonic
+/// clock, which stands still while the computer sleeps and ignores a clock being set.
+fn slept(previous: u64, time: u64, awake_ms: u64) -> bool {
+    time < previous || (time - previous).saturating_sub(awake_ms) > 1_000
 }
 
 /// What a new recording that stops a pending send tells the user: the text is in History only
@@ -159,7 +190,7 @@ impl AgentVoiceController {
             polling: Cell::new(false),
             generation: Cell::new(0),
             last_poll: Cell::new(0),
-            last_tick: Cell::new(now()),
+            last_tick: Cell::new((now(), Instant::now())),
             timer: RefCell::new(None),
             subscriptions: RefCell::new(vec![]),
             connection: RefCell::new("Looking for local sessions…".into()),
@@ -284,7 +315,7 @@ impl AgentVoiceController {
         });
         let weak = Rc::downgrade(self);
         self.timer.replace(Some(glib::timeout_add_local(
-            Duration::from_millis(100),
+            Duration::from_millis(TICK_MS),
             move || {
                 let Some(owner) = weak.upgrade().filter(|o| !o.closed.is_cancelled()) else {
                     return glib::ControlFlow::Break;
@@ -627,17 +658,24 @@ impl AgentVoiceController {
     }
     fn tick(self: &Rc<Self>) {
         let time = now();
-        let previous = self.last_tick.replace(time);
-        // A busy GTK frame is not a release/cancel gesture. Only an expired
-        // sending countdown needs the strict timing guard; lock/sleep signals
-        // and the recording safety limit still stop an active capture.
+        let awake = Instant::now();
+        let (previous, previously_awake) = self.last_tick.replace((time, awake));
+        let gap = awake.duration_since(previously_awake).as_millis() as u64;
+        // A busy GTK frame is not a release/cancel gesture, in a recording or in the sending
+        // countdown. Only a computer that slept, or whose clock was set, stops the countdown;
+        // lock/sleep signals and the recording safety limit still stop an active capture.
         let countdown = self
             .route
             .borrow()
             .attempt
             .as_ref()
             .is_some_and(|a| matches!(a.phase, RoutePhase::Grace { .. }));
-        if (countdown && (time < previous || time.saturating_sub(previous) > 1_000))
+        if countdown {
+            self.route
+                .borrow_mut()
+                .extend_grace(gap.saturating_sub(TICK_MS), time);
+        }
+        if (countdown && slept(previous, time, gap))
             || self.route.borrow().recording_timed_out(time)
         {
             self.interrupt();
@@ -808,6 +846,15 @@ impl AgentVoiceController {
                 return;
             }
             reported.1.push(step);
+        }
+        if let Some(body) = undelivered_notice(a)
+            && let Some(application) = gio::Application::default()
+        {
+            // Mluva's window is behind the agent's, so its status line alone goes unseen.
+            let notice =
+                gio::Notification::new(&format!("Not sent to {}", a.target.display_name()));
+            notice.set_body(Some(body));
+            application.send_notification(Some("agent-voice-undelivered"), &notice);
         }
         let milliseconds = match (a.submitted_ms, a.received_ms, a.final_ms, a.released_ms) {
             (Some(sent), Some(received), ..) => received.saturating_sub(sent),
@@ -1302,7 +1349,7 @@ fn accepted_message(target: &Target) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        accepted_message, countdown_message, delivered_message, interrupted_send_message,
+        accepted_message, countdown_message, delivered_message, interrupted_send_message, slept,
         submitting_message,
     };
     use mluva_core::agent_voice::{
@@ -1426,6 +1473,16 @@ mod tests {
             ..Target::default()
         };
         assert!(submitting_message(&herdr).starts_with("Submitting to builder…"));
+    }
+
+    #[test]
+    fn a_busy_screen_is_not_a_sleeping_computer() {
+        // Both clocks moved together: the interface was busy, however long.
+        assert!(!slept(10_000, 11_300, 1_300));
+        assert!(!slept(10_000, 40_000, 30_000));
+        // The wall clock moved alone: the computer slept, or its clock was set.
+        assert!(slept(10_000, 40_000, 200));
+        assert!(slept(10_000, 9_000, 100));
     }
 
     #[test]

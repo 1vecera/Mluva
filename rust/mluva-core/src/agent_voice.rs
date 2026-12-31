@@ -361,6 +361,19 @@ impl VoiceRoute {
         })
     }
 
+    /// Gives back the part of the cancel window that passed while the window could not answer,
+    /// so a busy screen neither drops the message nor sends it before it could be cancelled.
+    /// At most one full window is left afterwards.
+    pub fn extend_grace(&mut self, missed_ms: u64, now_ms: u64) {
+        if let Some(a) = self.attempt.as_mut()
+            && let RoutePhase::Grace { deadline_ms } = &mut a.phase
+        {
+            *deadline_ms = deadline_ms
+                .saturating_add(missed_ms)
+                .min(now_ms.saturating_add(CANCEL_WINDOW_MS));
+        }
+    }
+
     /// Consumes the automatic-send permission before asynchronous network work starts.
     pub fn take_submission(&mut self, now_ms: u64) -> Option<Submission> {
         let a = self.attempt.as_mut()?;
