@@ -5,13 +5,24 @@ namespace mluva.control
 @derive(Copy, Eq, Show)
 pub enum Command { Press, Release, Toggle, Cancel, Quit }
 
-pub fn parse(word: str) -> Option<Command> {
+/// What to bring up in the main window.
+@derive(Copy, Eq, Show)
+pub enum Place { Window, History, Settings, Commands }
+
+@derive(Copy, Eq, Show)
+pub enum Order { Record(Command), Bring(Place) }
+
+pub fn parse(word: str) -> Option<Order> {
     match word {
-        "press" => .Some(.Press)
-        "release" => .Some(.Release)
-        "toggle" => .Some(.Toggle)
-        "cancel" => .Some(.Cancel)
-        "quit" => .Some(.Quit)
+        "press" => .Some(.Record(.Press))
+        "release" => .Some(.Record(.Release))
+        "toggle" => .Some(.Record(.Toggle))
+        "cancel" => .Some(.Record(.Cancel))
+        "quit" => .Some(.Record(.Quit))
+        "show" => .Some(.Bring(.Window))
+        "history" => .Some(.Bring(.History))
+        "settings" => .Some(.Bring(.Settings))
+        "commands" => .Some(.Bring(.Commands))
         _ => .None
     }
 }
@@ -25,17 +36,24 @@ pub fn send(word: str) needs { std.sys.Env, std.os.Libc } fails { std.os.Errno }
     std.os.write_all(fd, std.bytes.of_str(word))?
 }
 
-/// Receives commands until `Quit`.
-pub fn serve(listener: std.os.Fd, out: std.sync.Channel<Command>) needs { std.os.Libc } {
+/// Receives commands until `Quit`: recording commands go to `out`, window commands to `window`, which `bell` wakes.
+pub fn serve(listener: std.os.Fd, out: std.sync.Channel<Command>, window: std.sync.Channel<Place>, bell: std.os.Fd) needs { std.os.Libc } {
     loop {
         let .Ok(fd) = (try std.os.unix_accept(listener)) else { break }
         let buf: [u8; 16] = [0; 16]
         let n = (try fd.read(mut buf)).ok() ?? 0
         std.os.close_quiet(move fd)
         let word = std.text.from_utf8_slice(buf[0..n]) catch { _ => "" }
-        if parse(word.trim()) is .Some(c) {
-            let _ = out.send(c)
-            if c is .Quit { break }
+        match parse(word.trim()) {
+            .Some(.Bring(place)) => {
+                let _ = window.send(place)
+                let _ = try std.os.write_all(bell, [1])
+            }
+            .Some(.Record(c)) => {
+                let _ = out.send(c)
+                if c is .Quit { break }
+            }
+            .None => ()
         }
     }
     out.close()

@@ -1,0 +1,26 @@
+/// The desk: one worker that owns the history database and the settings file, so the window never waits for a disk.
+namespace mluva.desk
+
+/// One line of the history list.
+pub struct Row { pub id: str, pub title: str, pub when: str }
+
+/// A saved conversation with the text the user works on.
+pub struct Conversation {
+    pub id: str = ""
+    pub title: str = ""
+    pub text: str = ""
+}
+
+pub enum Ask {
+    Recent { query: str, limit: i64 }
+    Open(str)
+    SaveText { id: str, text: str }
+    Rename { id: str, title: str }
+}
+
+pub enum News {
+    Rows { rows: Vec<Row>, more: bool }
+    Opened(Conversation)
+    Saved(str)
+    Failed(str)
+}

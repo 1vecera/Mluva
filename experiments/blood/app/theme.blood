@@ -1,13 +1,20 @@
-/// The colours of the running Omarchy theme.
+/// The colours of the running Omarchy theme, or Mluva's own light and dark ones.
 namespace mluva.theme
 
 @derive(Copy)
 pub struct Colors {
-    pub background: ui.Color
-    pub text: ui.Color
-    pub border: ui.Color
-    pub accent: ui.Color
-    pub urgent: ui.Color
+    pub dark: bool
+    pub canvas: ui.Color
+    pub surface: ui.Color
+    pub surface_subtle: ui.Color
+    pub ink: ui.Color
+    pub ink_secondary: ui.Color
+    pub ink_muted: ui.Color
+    pub outline: ui.Color
+    pub action: ui.Color
+    pub danger: ui.Color
+    pub success: ui.Color
+    pub warning: ui.Color
 }
 
 priv fn hex_color(s: str) -> Option<ui.Color> {
@@ -21,29 +28,57 @@ priv fn hex_color(s: str) -> Option<ui.Color> {
     .Some(ui.Color.from_rgb(rgb, 1.0))
 }
 
-/// Reads `name = "#rrggbb"` from the theme file, or gives `fallback`.
-pub fn color(file: str, name: str, fallback: u32) -> ui.Color {
+/// The value of `name = "value"` in the theme file.
+priv fn value(file: str, name: str) -> Option<str> {
     for line in file.lines() {
         let parts = line.split("=")
-        if parts.len() < 2 || parts[0].trim() != name { continue }
-        let value = parts[1].trim().replace("\"", "")
-        if hex_color(value) is .Some(c) { return c }
+        if parts.len() >= 2 && parts[0].trim() == name { return .Some(parts[1].trim().replace("\"", "")) }
     }
-    ui.Color.from_rgb(fallback, 1.0)
+    .None
 }
 
-pub fn from_text(file: str) -> Colors {
-    Colors {
-        background: color(file, "background", 0x2e3440)
-        text: color(file, "foreground", 0xd8dee9)
-        border: color(file, "accent", 0x81a1c1)
-        accent: color(file, "accent", 0x81a1c1)
-        urgent: color(file, "red", 0xbf616a)
+priv fn color(file: str, name: str) -> Option<ui.Color> {
+    hex_color(value(file, name)?)
+}
+
+priv fn of(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+pub fn standard(dark: bool) -> Colors {
+    if dark {
+        return Colors {
+            dark, canvas: of(0x151c1a), surface: of(0x1b2420), surface_subtle: of(0x232f29), ink: of(0xedf5ef), ink_secondary: of(0xb8cdc0)
+            ink_muted: of(0x8ea899), outline: of(0x354b3e), action: of(0x91e6c8), danger: of(0xe2554e), success: of(0x4cc38a), warning: of(0xd8a03e)
+        }
     }
+    Colors {
+        dark, canvas: of(0xf7faf8), surface: of(0xffffff), surface_subtle: of(0xf1f6f3), ink: of(0x19342f), ink_secondary: of(0x536b62)
+        ink_muted: of(0x62786f), outline: of(0xdfe8e2), action: of(0x287e6b), danger: of(0xe2483f), success: of(0x1f8a5d), warning: of(0x8a5f10)
+    }
+}
+
+/// A theme file needs a background, a foreground and an accent; the other colours are mixed from them.
+pub fn from_text(file: str) -> Option<Colors> {
+    let canvas = color(file, "background")?
+    let ink = color(file, "foreground")?
+    let action = color(file, "accent")?
+    .Some(Colors {
+        dark: (value(file, "mode") ?? "dark") == "dark"
+        canvas
+        surface: canvas
+        surface_subtle: color(file, "selection") ?? ui.Color.mix_srgb(canvas, ink, 0.06)
+        ink
+        ink_secondary: ui.Color.mix_srgb(canvas, ink, 0.85)
+        ink_muted: ui.Color.mix_srgb(canvas, ink, 0.65)
+        outline: ui.Color.mix_srgb(canvas, ink, 0.18)
+        action
+        danger: color(file, "red") ?? action
+        success: color(file, "green") ?? action
+        warning: color(file, "yellow") ?? action
+    })
 }
 
 pub fn load() -> Colors needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? ""
     let text = try { std.sys.Fs.read_text("$home/.local/state/omarchy/current/theme/colors.toml")? } catch { _ => "" }
-    from_text(text)
+    from_text(text) ?? standard(true)
 }

@@ -1,11 +1,13 @@
-/// `mluva-blood` runs the app; `mluva-blood press|release|toggle|cancel|quit` steers the running one.
+/// `mluva-blood` runs the app or brings its window back; `mluva-blood press|release|toggle|cancel|quit` and
+/// `mluva-blood show|history|settings|commands` steer the running one. `mluva-blood background` starts without the window.
 namespace mluva
 
 @derive(Copy, Eq)
-priv enum Win { Overlay }
+priv enum Win { Overlay, Main }
 
-@derive(Copy, Eq)
-priv enum Msg { Bell, Second }
+priv enum Msg { Bell, Second, Hide, Window(mluva.window.Msg) }
+
+priv struct App { window: mluva.window.State, overlay: mluva.overlay.State, visible: bool }
 
 /// The layer-shell request that `ui.Window.open_layer` stages for the next window of this thread.
 @repr(C) @derive(Copy)
@@ -25,19 +27,34 @@ priv extern service LayerHost {
     fn stage(request: [Layer]) = "blood_linux_stage_layer"
 }
 
-/// Mluva's own font file beside the program, or the installed family.
-priv fn font_spec() -> str needs { std.sys.Fs, std.sys.Process } {
+/// Every face of the interface is JetBrains Mono: Mluva's own file beside the program, or the installed family.
+priv fn load_fonts(mut r: ui.app.Runner<Win, Msg>) needs { std.sys.Fs, std.sys.Process, ui.WindowHost } {
     let exe = std.sys.Process.self_path() catch { _ => "" }
-    let file = std.path.join(std.path.parent(exe) catch { _ => "." }, "JetBrainsMono-Regular.ttf")
-    if std.sys.Fs.exists(file) catch { _ => false } { file } else { "JetBrains Mono" }
+    let folder = std.path.parent(exe) catch { _ => "." }
+    let names = ["Regular", "Medium", "Bold", "Italic"]
+    for i in 0..names.len() {
+        let file = std.path.join(folder, "JetBrainsMono-${names[i]}.ttf")
+        let found = std.sys.Fs.exists(file) catch { _ => false }
+        r.font(mluva.look.REGULAR + i.to_u8(), if found { file } else { "JetBrains Mono" }, 0)
+    }
 }
 
-priv fn run_app() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, speech.Socket, ui.WindowHost, LayerHost } {
+priv fn App.command(mut a: App, place: mluva.control.Place) {
+    a.visible = true
+    match place {
+        .History => mluva.window.update(mut a.window, .Show(.History))
+        .Settings => mluva.window.update(mut a.window, .Show(.Settings))
+        .Commands => mluva.window.update(mut a.window, .Commands(true))
+        .Window => ()
+    }
+}
+
+priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, speech.Socket, ui.WindowHost, LayerHost } {
     let path = mluva.control.path()
     if (try std.os.unix_connect(path)) is .Ok(fd) {
         std.os.close_quiet(move fd)
-        std.os.write_stderr(std.bytes.of_str("mluva-blood is already running\n"))
-        return 1
+        let _ = try mluva.control.send("show")
+        return 0
     }
     let _ = try std.sys.Fs.remove(path)
     let .Ok(listener) = (try std.os.unix_listen_with_mode(path, 8, 0o600)) else { return 1 }
@@ -54,50 +71,90 @@ priv fn run_app() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys
     let key = try speech.key()
     let commands = std.sync.Channel.unbounded<mluva.control.Command>()
     let shared = std.sync.Mutex.new(mluva.engine.Shown {})
-    let view = mluva.overlay.State { colors: mluva.theme.load() }
+    let shows = std.sync.Channel.unbounded<mluva.control.Place>()
+    let colors = mluva.theme.load()
+    let app = App {
+        overlay: mluva.overlay.State { colors }
+        window: mluva.window.State { look: mluva.look.Look { c: colors } }
+        visible
+    }
+    app.window.start()
     scope {
-        let ears = fork { mluva.control.serve(listener, commands) }
+        let ears = fork { mluva.control.serve(listener, commands, shows, bell_out) }
         let worker = fork { mluva.engine.run(settings, key, commands, shared, bell_out) }
         // Bottom centre, 48 points above the edge, over every window and never focused.
         LayerHost.stage([Layer { layer: 3, anchors: 2, top: 0, right: 0, bottom: 48, left: 0, zone: 0, keyboard: 0, output: std.u32.MAX }])
         let r = ui.app.Runner.open<Win, Msg>()
         defer r.close()
         r.set_quit_policy(.Explicit)
-        r.font(ui.FACE_USER, font_spec(), 0)
+        load_fonts(mut r)
         let quit = false
         let bell_fd = bell_in.borrow().raw_fd()
         while !quit && r.next(
-            mut view,
-            { s, mut sh =>
-                sh.window_with(.Overlay, "Mluva Blood", ui.app.WindowSpec { kind: .OverlayHud {
-                    size: ui.Size { w: mluva.overlay.WIDTH, h: mluva.overlay.height(s.lines) }
-                    visible: !(s.phase is .Idle)
+            mut app,
+            { a, mut sh =>
+                sh.window_with(.Overlay, "Mluva Blood recorder", ui.app.WindowSpec { kind: .OverlayHud {
+                    size: ui.Size { w: mluva.overlay.WIDTH, h: mluva.overlay.height(a.overlay.lines) }
+                    visible: !(a.overlay.phase is .Idle)
                 } })
+                sh.window_with(.Main, "Mluva Blood", ui.app.WindowSpec {
+                    kind: .Standard { initial_size: ui.Size { w: 1050.0, h: 770.0 }, min: .Some(ui.Size { w: 420.0, h: 480.0 }), close: .Hide, visible: a.visible }
+                    theme: if a.window.look.c.dark { .Dark } else { .Light }
+                    capacity: 2048
+                })
+                sh.on_close(.Hide)
                 sh.fd(bell_fd, .Bell)
-                if s.phase is .Recording { sh.every("clock", std.time.millis(200), .Second) }
+                if a.overlay.phase is .Recording || a.window.notice.len() > 0 { sh.every("clock", std.time.millis(200), .Second) }
             },
-            { _w, s, mut v => mluva.overlay.draw(s, mut v) },
-            { mut s, move msg, mut _cmds =>
-                if msg is .Bell {
-                    let drop: [u8; 256] = [0; 256]
-                    let _ = try bell_in.read(mut drop)
-                    shared.with { mut now =>
-                        s.phase = now.phase
-                        s.preview = now.preview.clone()
-                        s.level = now.level
-                        s.started_ns = now.started_ns
-                        quit = now.quit
+            { w, a, mut v => match w {
+                .Overlay => mluva.overlay.draw(a.overlay, mut v)
+                .Main => v.scope("main", .Window) { mut v => mluva.window.draw(mut v, a.window) }
+            } },
+            { mut a, move msg, mut _cmds =>
+                match move msg {
+                    .Bell => {
+                        let drop: [u8; 256] = [0; 256]
+                        let _ = try bell_in.read(mut drop)
+                        shared.with { mut now =>
+                            a.overlay.phase = now.phase
+                            a.overlay.preview = now.preview.clone()
+                            a.overlay.level = now.level
+                            a.overlay.started_ns = now.started_ns
+                            a.window.live = now.clone()
+                            quit = now.quit
+                        }
+                        while shows.try_recv() is .Ok(c) { a.command(c) }
+                    }
+                    .Second => ()
+                    .Hide => a.visible = false
+                    .Window(m) => mluva.window.update(mut a.window, move m)
+                }
+                let t = std.sys.Clock.now()
+                a.overlay.now_ns = t
+                a.window.now_ns = t
+                if a.window.notice.len() > 0 && t > a.window.notice_until { a.window.notice = "" }
+                while (try a.window.asks.remove(0)) is .Ok(ask) {
+                    match move ask {
+                        .Toggle => { let _ = commands.send(.Toggle) }
+                        .Copy(text) => a.window.say(if mluva.platform.copy(text) { "Copied. Paste in the target application." } else { "The text could not be copied." })
+                        .Library(_) => ()
                     }
                 }
-                s.now_ns = std.sys.Clock.now()
             },
-        ) {}
+        ) {
+            // Only a message sent to the window itself may move its keyboard focus.
+            if app.window.focus is .Some(id) {
+                app.window.focus = .None
+                let _ = r.send(mut app, .Main, .Second, { mut _a, move _m, mut c => c.focus(id) })
+            }
+        }
         commands.close()
         let _ = try mluva.control.send("quit")
         std.tasks.Task.join_ok(move worker)
         std.tasks.Task.join_ok(move ears)
     }
     std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move shows)
     let _ = std.sync.Mutex.into_inner(move shared)
     let _ = try std.sys.Fs.remove(path)
     0
@@ -107,9 +164,10 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, speech.Socket, ui.WindowHost, LayerHost } {
         std.sys.Process.ignore_sigpipe()
         let args = std.os.args()
-        if args.len() == 0 { return run_app() }
+        if args.len() == 0 { return run_app(true) }
+        if args[0] == "background" { return run_app(false) }
         if mluva.control.parse(args[0]) is .None {
-            std.sys.Stdio.eprintln("usage: mluva-blood [press|release|toggle|cancel|quit]")
+            std.sys.Stdio.eprintln("usage: mluva-blood [background|show|history|settings|commands|press|release|toggle|cancel|quit]")
             return 2
         }
         if (try mluva.control.send(args[0])).is_ok() { return 0 }

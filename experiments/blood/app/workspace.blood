@@ -1,0 +1,99 @@
+/// The conversation page: its title, its text, and the live words while recording.
+namespace mluva.workspace
+
+pub struct State {
+    /// Empty for a new conversation.
+    pub open: mluva.desk.Conversation = mluva.desk.Conversation {}
+    pub editor: mluva.editor.State = mluva.editor.State {}
+    /// The title while it is being changed.
+    pub title: Option<str> = .None
+}
+
+pub enum Msg {
+    Edit(mluva.editor.Msg)
+    EditTitle
+    TitleText(str)
+    TitleDone(bool)
+    Continue
+    CopyPath
+    Copy
+}
+
+pub fn State.show(mut s: State, move c: mluva.desk.Conversation) {
+    s.editor = mluva.editor.State.of(c.text)
+    s.open = move c
+    s.title = .None
+}
+
+priv fn heading(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+    v.row("heading", ui.Box { gap: 4.0, align: .Center, min_h: 32.0 }) { mut v =>
+        if s.title is .Some(words) {
+            mluva.look.field(mut v, l, "title-edit", "Conversation title", words, .Fill, { move t => .TitleText(move t) })
+            v.key(.Enter, ui.Mods {}, .TitleDone(true))
+            v.key(.Escape, ui.Mods {}, .TitleDone(false))
+            mluva.look.icon_button(mut v, l, "title-close", mluva.icon.CLOSE, "Close title editor", false, .TitleDone(false))
+        } else {
+            let st = v.style(ui.Style {
+                color: .Some(l.c.ink), hover_bg: .Some(l.wash(0.065)), radius: mluva.look.RADIUS, pad: ui.Insets.xy(8.0, 4.0)
+                font: mluva.look.font(15.5, mluva.look.BOLD), text_align: .Some(.Left), ..ui.Style.plain()
+            })
+            v.button_box("title", if s.open.title.len() > 0 { s.open.title } else { "Untitled" }, .Fill, .Hug, st, .EditTitle)
+            v.describe_click_label("Rename conversation")
+            mluva.look.button(mut v, l, "continue", "Continue recording", .Plain, .Continue)
+            mluva.look.button(mut v, l, "path", "Copy as path", .Plain, .CopyPath)
+        }
+    }
+}
+
+priv fn welcome(mut v: ui.View<Msg>, l: mluva.look.Look) {
+    v.col("empty", ui.Box { gap: 10.0, h: .Fill, pad: ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        mluva.icon.draw(mut v, "mark", mluva.icon.MARK, 40.0, l.c.action)
+        mluva.look.heading(mut v, l, "title", "Your words, ready to use", .Title)
+        mluva.look.text(mut v, l, "one", "Dictate, then send your words where they belong.", .Quiet)
+        mluva.look.text(mut v, l, "two", "Use Dictate to agent to send to the selected session, or Dictate to paste into your app.", .Quiet)
+    }
+}
+
+/// The words as they are recognised, with the light and the time above them.
+priv fn listening(mut v: ui.View<Msg>, l: mluva.look.Look, live: mluva.engine.Shown, now_ns: u64) {
+    v.row("live-head", ui.Box { gap: 8.0, align: .Center, h: .Fixed(32.0) }) { mut v =>
+        mluva.overlay.light(mut v, live.phase, if live.phase is .Recording || live.phase is .Failed { l.c.danger } else { l.c.action })
+        mluva.look.line(mut v, l, "status", mluva.overlay.status(live.phase), .Quiet)
+        v.space()
+        if live.phase is .Recording { mluva.look.line(mut v, l, "time", mluva.overlay.clock(now_ns - std.num.min(live.started_ns, now_ns)), .Small) }
+    }
+    v.scroll("live", ui.Box.fill()) { mut v =>
+        mluva.look.text(mut v, l, "words", if live.preview.len() > 0 { live.preview } else { "Waiting for speech…" }, if live.preview.len() > 0 { .Body } else { .Quiet })
+    }
+}
+
+pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, live: mluva.engine.Shown, now_ns: u64) {
+    v.col("workspace", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+        if !(live.phase is .Idle) {
+            listening(mut v, l, live, now_ns)
+        } else if s.open.id.len() == 0 {
+            welcome(mut v, l)
+        } else {
+            heading(mut v, l, s)
+            v.scope("editor", .Edit) { mut v => mluva.editor.draw(mut v, l, s.editor, "This conversation has no text.") }
+        }
+        mluva.look.text(mut v, l, "notice", if s.open.id.len() > 0 && live.phase is .Idle { "Edits save automatically." } else { "Text is delivered automatically when you stop." }, .Small)
+    }
+}
+
+pub fn update(mut s: State, move m: Msg, mut asks: Vec<mluva.window.Ask>) {
+    match move m {
+        .Edit(e) => mluva.editor.update(mut s.editor, move e)
+        .EditTitle => s.title = .Some(s.open.title.clone())
+        .TitleText(t) => s.title = .Some(move t)
+        .TitleDone(keep) => {
+            if keep && s.title is .Some(t) {
+                s.open.title = t.clone()
+                asks.push(.Library(.Rename { id: s.open.id.clone(), title: t.clone() }))
+            }
+            s.title = .None
+        }
+        .Copy => asks.push(.Copy(s.editor.words()))
+        .Continue | .CopyPath => ()
+    }
+}

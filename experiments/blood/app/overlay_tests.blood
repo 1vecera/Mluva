@@ -1,13 +1,15 @@
-namespace mluva.overlay
+namespace mluva.overlay_tests
 
-test "the clock shows minutes and seconds" {
-    assert clock(0) == "00:00"
-    assert clock(67_900_000_000) == "01:07"
+test "the overlay clock counts minutes and seconds" {
+    assert mluva.overlay.clock(7_400_000_000) == "00:07"
+    assert mluva.overlay.clock(754_000_000_000) == "12:34"
 }
 
-test "theme colours come from the file, with a fallback" {
-    let red = mluva.theme.color("red = \"#ff0000\"\n", "red", 0)
-    assert red.r > 0.99 && red.g < 0.01
-    let none = mluva.theme.color("", "red", 0x0000ff)
-    assert none.b > 0.99
+test "a theme needs a background, a foreground and an accent, and mixes the rest" {
+    let full = "background = \"#101010\"\nforeground = \"#f0f0f0\"\naccent = \"#ff0000\"\n"
+    let .Some(c) = mluva.theme.from_text(full) else { assert false; return }
+    assert c.danger == c.action
+    assert c.surface == c.canvas
+    assert mluva.theme.from_text("accent = \"#ff0000\"") is .None
+    assert mluva.theme.from_text(full.replace("#101010", "#10101")) is .None
 }

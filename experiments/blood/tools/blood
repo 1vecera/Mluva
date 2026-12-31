@@ -1,10 +1,11 @@
 #!/bin/sh
-# The pinned compiler, held to 4 cores and 8 GB at low priority, and never on battery.
+# The pinned compiler at low priority, and never on battery. All builds together stay within
+# 4 cores and 8 GB, because the limit sits on the slice they share.
 here=$(dirname "$(readlink -f "$0")")
 for ac in /sys/class/power_supply/A*/online; do
   [ -r "$ac" ] && [ "$(cat "$ac")" = 0 ] && { echo "on battery: not building" >&2; exit 75; }
 done
-export BLOOD_CC="$here/wgpu-clang"
-exec systemd-run --user --scope --quiet --collect --slice=mluva-blood.slice \
-  -p CPUQuota=400% -p MemoryMax=8G -p MemorySwapMax=0 \
+export BLOOD_CC="$here/wgpu-clang" BLOOD_JOBS="${BLOOD_JOBS:-4}"
+systemctl --user set-property --runtime mluvablood.slice CPUQuota=400% MemoryMax=8G MemorySwapMax=0
+exec systemd-run --user --scope --quiet --collect --slice=mluvablood.slice \
   nice -n 15 "${BLOOD_HOME:-$HOME/.local/share/blood/0.0.28}/blood" "$@"

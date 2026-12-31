@@ -1,0 +1,18 @@
+/// Placeholder for the text editor: shows the text.
+namespace mluva.editor
+
+pub struct State { text: str = "" }
+
+pub enum Msg { Nothing }
+
+pub fn State.of(text: str) -> State { State { text: text.clone() } }
+
+pub fn State.words(s: State) -> str { s.text.clone() }
+
+pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, hint: str) {
+    v.scroll("editor", ui.Box.fill()) { mut v =>
+        if s.text.len() == 0 { mluva.look.text(mut v, l, "hint", hint, .Quiet) } else { mluva.look.text(mut v, l, "text", s.text, .Body) }
+    }
+}
+
+pub fn update(mut _s: State, move _m: Msg) {}

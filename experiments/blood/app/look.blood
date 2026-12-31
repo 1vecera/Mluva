@@ -1,0 +1,241 @@
+/// The parts every Mluva page is made of. Sizes and tints follow the present app's stylesheet.
+namespace mluva.look
+
+pub const RADIUS: f32 = 2.0
+
+/// The faces of JetBrains Mono, which `main` loads for the whole interface.
+pub const REGULAR: u8 = 16u8
+pub const MEDIUM: u8 = 17u8
+pub const BOLD: u8 = 18u8
+pub const ITALIC: u8 = 19u8
+
+/// How a run of text reads: its size, weight and colour together.
+@derive(Copy, Eq)
+pub enum Tone { Body, Strong, Title, Quiet, Small, Success, Warning, Danger, Action }
+
+@derive(Copy, Eq)
+pub enum Kind { Plain, Primary, Danger }
+
+/// What a page needs to know to draw itself.
+@derive(Copy)
+pub struct Look { pub c: mluva.theme.Colors }
+
+pub fn font(size: f32, face: u8) -> ui.Font { ui.Font { face, explicit_face: true, size_pt: size, line_height: std.f32.round(size * 1.4), trim_line_height: false } }
+
+pub fn Look.ink(l: Look, tone: Tone) -> ui.Color {
+    match tone {
+        .Body | .Strong | .Title => l.c.ink
+        .Quiet | .Small => l.c.ink_secondary
+        .Success => l.c.success
+        .Warning => l.c.warning
+        .Danger => l.c.danger
+        .Action => l.c.action
+    }
+}
+
+priv fn face(tone: Tone) -> ui.Font {
+    match tone {
+        .Title => font(17.0, BOLD)
+        .Strong => font(14.0, BOLD)
+        .Small => font(12.0, REGULAR)
+        _ => font(14.0, REGULAR)
+    }
+}
+
+pub fn Look.style(l: Look, tone: Tone) -> ui.Style { ui.Style { color: .Some(l.ink(tone)), font: face(tone), ..ui.Style.plain() } }
+
+/// A tint of the text colour over whatever is behind it.
+pub fn Look.wash(l: Look, alpha: f32) -> ui.Color { l.c.ink.with_alpha(alpha) }
+
+/// Text that takes the width it is given and wraps there.
+pub fn text<Msg>(mut v: ui.View<Msg>, l: Look, key: str, words: str, tone: Tone) {
+    let st = v.style(l.style(tone))
+    v.text_box(key, words, .Fill, .Hug, st)
+}
+
+/// Text on one line, as wide as its words.
+pub fn line<Msg>(mut v: ui.View<Msg>, l: Look, key: str, words: str, tone: Tone) {
+    let st = v.style(l.style(tone))
+    v.text(key, words, st)
+}
+
+/// Text on one line that takes the width it is given and is cut there.
+pub fn clipped<Msg>(mut v: ui.View<Msg>, l: Look, key: str, words: str, tone: Tone) {
+    let st = v.style(l.style(tone))
+    v.text_box(key, words, .Fill, .Fixed(face(tone).line_height), st)
+}
+
+pub fn heading<Msg>(mut v: ui.View<Msg>, l: Look, key: str, words: str, tone: Tone) {
+    text(mut v, l, key, words, tone)
+    v.describe_heading()
+}
+
+priv fn button_style(l: Look, kind: Kind, on: bool) -> ui.Style {
+    let accent = if kind is .Danger { l.c.danger } else { l.c.action }
+    let quiet = kind is .Plain && !on
+    ui.Style {
+        radius: RADIUS, border_w: 1.0, pad: ui.Insets.xy(10.0, 4.0)
+        bg: .Some(if quiet { ui.Color.clear() } else { accent.with_alpha(if on { 0.14 } else { 0.10 }) })
+        hover_bg: .Some(if quiet { l.wash(0.065) } else { accent.with_alpha(0.20) })
+        pressed_bg: .Some(accent.with_alpha(0.24))
+        border: .Some(if kind is .Plain { ui.Color.clear() } else { accent.with_alpha(0.26) })
+        color: .Some(if quiet { l.c.ink_secondary } else { accent })
+        font: font(14.0, MEDIUM)
+        ..ui.Style.plain()
+    }
+}
+
+pub fn button<Msg>(mut v: ui.View<Msg>, l: Look, key: str, label: str, kind: Kind, move msg: Msg) {
+    let st = v.style(button_style(l, kind, false))
+    v.button_box(key, label, .Hug, .Fixed(30.0), st, move msg)
+}
+
+/// A button with an icon before its words.
+pub fn icon_text_button<Msg>(mut v: ui.View<Msg>, l: Look, key: str, icon: str, label: str, kind: Kind, move msg: Msg) {
+    let st = v.style(button_style(l, kind, false))
+    let ink = if kind is .Plain { l.c.ink_secondary } else if kind is .Danger { l.c.danger } else { l.c.action }
+    let words = v.style(ui.Style { color: .Some(ink), font: font(14.0, MEDIUM), ..ui.Style.plain() })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed(30.0), gap: 8.0, align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        mluva.icon.draw(mut v, "icon", icon, 16.0, ink)
+        v.text("words", label, words)
+    }
+}
+
+/// An icon alone; `label` names it for a screen reader and in its hint.
+pub fn icon_button<Msg>(mut v: ui.View<Msg>, l: Look, key: str, icon: str, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { pad: ui.Insets.all(6.0), ..button_style(l, .Plain, on) })
+    v.row(key, ui.Box { style: st, w: .Fixed(30.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        mluva.icon.draw(mut v, "icon", icon, 16.0, if on { l.c.action } else { l.c.ink_secondary.with_alpha(0.8) })
+    }
+}
+
+/// A bordered block of settings or text.
+pub fn card<Msg>(mut v: ui.View<Msg>, l: Look, key: str, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { bg: .Some(l.c.surface.with_alpha(0.6)), border: .Some(l.c.outline.with_alpha(0.7)), border_w: 1.0, radius: 4.0, pad: ui.Insets.xy(14.0, 12.0), ..ui.Style.plain() })
+    v.col(key, ui.Box { style: st, gap: 10.0 }, body)
+}
+
+pub fn divider<Msg>(mut v: ui.View<Msg>, l: Look, key: str) {
+    let st = v.style(ui.Style.plain().with_bg(l.c.outline.with_alpha(0.5)))
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: st })
+}
+
+priv fn setting_words<Msg>(mut v: ui.View<Msg>, l: Look, title: str, detail: str) {
+    v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+        text(mut v, l, "title", title, .Body)
+        if detail.len() > 0 { text(mut v, l, "detail", detail, .Small) }
+    }
+}
+
+/// A setting's name and explanation at the left; its control goes to the right.
+pub fn setting<Msg>(mut v: ui.View<Msg>, l: Look, key: str, title: str, detail: str, control: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { gap: 16.0, align: .Center, min_h: 34.0 }) { mut v =>
+        setting_words(mut v, l, title, detail)
+        control(mut v)
+    }
+}
+
+pub fn switch<Msg>(mut v: ui.View<Msg>, l: Look, key: str, label: str, on: bool, move msg: Msg) {
+    let track = v.style(ui.Style { corners: .Capsule, bg: .Some(if on { l.c.action } else { l.wash(0.18) }), transition: .Curve(motion.SNAP.enter), ..ui.Style.plain() })
+    v.stack(key, ui.Box { style: track, w: .Fixed(38.0), h: .Fixed(22.0) }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        v.describe_switch(on)
+        let rail = ui.Insets { left: if on { 19.0 } else { 3.0 }, top: 3.0, right: if on { 3.0 } else { 19.0 }, bottom: 3.0 }
+        v.col("rail", ui.Box { w: .Fill, h: .Fill, pad: rail }) { mut v =>
+            v.decorative()
+            let thumb = v.style(ui.Style { corners: .Capsule, bg: .Some(if on { l.c.canvas } else { l.c.ink_secondary }), transition: .Curve(motion.SNAP.enter), ..ui.Style.plain() })
+            v.rect("thumb", ui.Box { style: thumb, w: .Fixed(16.0), h: .Fixed(16.0) })
+        }
+    }
+}
+
+/// A name, an explanation and an on/off switch.
+pub fn switch_row<Msg>(mut v: ui.View<Msg>, l: Look, key: str, title: str, detail: str, on: bool, move msg: Msg) {
+    v.row(key, ui.Box { gap: 16.0, align: .Center, min_h: 34.0 }) { mut v =>
+        setting_words(mut v, l, title, detail)
+        switch(mut v, l, "switch", title, on, move msg)
+    }
+}
+
+/// One choice of a few, side by side.
+pub fn choice<Msg>(mut v: ui.View<Msg>, l: Look, key: str, label: str, names: [str], chosen: Option<u64>, pick: u64 -> Msg) {
+    v.row(key, ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        v.describe_label(label)
+        for i in 0..names.len() {
+            let st = v.style(button_style(l, .Plain, chosen == .Some(i)))
+            v.button_box(names[i], names[i], .Hug, .Fixed(30.0), st, pick(i))
+            v.describe_radio(chosen == .Some(i))
+        }
+    }
+}
+
+/// Choices too many or too long for one line: one row each.
+pub fn choice_list<Msg>(mut v: ui.View<Msg>, l: Look, key: str, names: [str], details: [str], chosen: Option<u64>, pick: u64 -> Msg) {
+    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+        for i in 0..names.len() {
+            let on = chosen == .Some(i)
+            let st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 8.0), ..button_style(l, .Plain, on) })
+            v.row_ix(i, ui.Box { style: st, gap: 12.0, align: .Center }) { mut v =>
+                v.on_click(pick(i))
+                v.describe_label(names[i])
+                v.describe_radio(on)
+                v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                    text(mut v, l, "name", names[i], if on { .Action } else { .Body })
+                    if i < details.len() && details[i].len() > 0 { text(mut v, l, "detail", details[i], .Small) }
+                }
+                if on { mluva.icon.draw(mut v, "chosen", mluva.icon.CHECK, 16.0, l.c.action) }
+            }
+        }
+    }
+}
+
+priv fn clamp(n: i64, low: i64, high: i64) -> i64 { std.num.max(low, std.num.min(high, n)) }
+
+/// A slider over whole numbers. `pick` gets the new value.
+pub fn slider<Msg: std.Clone>(mut v: ui.View<Msg>, l: Look, key: str, label: str, value: i64, low: i64, high: i64, step: i64, width: f32, pick: i64 -> Msg) {
+    let ratio = (value - low).to_f32() / (high - low).to_f32()
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(24.0) }) { mut v =>
+        let bare = v.style(ui.Style.plain())
+        v.button_box("hit", "", .Fill, .Fill, bare, pick(clamp(value + step, low, high)))
+        v.describe_label(label)
+        v.describe_range(value.to_f32(), low.to_f32(), high.to_f32(), true, true)
+        v.on_drag { ev =>
+            if ev.kind is .Cancel || ev.rect.w <= 16.0 { return .None }
+            let part = (ev.x - ev.rect.x - 8.0) / (ev.rect.w - 16.0)
+            let steps = std.f32.round(part * (high - low).to_f32() / step.to_f32()).to_i64()
+            let next = clamp(low + steps * step, low, high)
+            if next == value { .None } else { .Some(pick(next)) }
+        }
+        v.on_key(.Left, ui.Mods {}, pick(clamp(value - step, low, high)))
+        v.on_key(.Right, ui.Mods {}, pick(clamp(value + step, low, high)))
+        v.on_key(.Down, ui.Mods {}, pick(clamp(value - step, low, high)))
+        v.on_key(.Up, ui.Mods {}, pick(clamp(value + step, low, high)))
+        v.row("line", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            let filled = v.style(ui.Style { corners: .Capsule, bg: .Some(l.c.action), ..ui.Style.plain() })
+            let rest = v.style(ui.Style { corners: .Capsule, bg: .Some(l.wash(0.15)), ..ui.Style.plain() })
+            let knob = v.style(ui.Style { corners: .Circle, bg: .Some(l.c.surface), border: .Some(l.c.action), border_w: 2.0, ..ui.Style.plain() })
+            v.rect("filled", ui.Box { style: filled, w: .Fixed((width - 16.0) * ratio), h: .Fixed(3.0) })
+            v.rect("knob", ui.Box { style: knob, w: .Fixed(16.0), h: .Fixed(16.0) })
+            v.rect("rest", ui.Box { style: rest, h: .Fixed(3.0) })
+        }
+    }
+}
+
+/// One line of text the user can edit. `label` names it and shows while it is empty.
+pub fn field<Msg>(mut v: ui.View<Msg>, l: Look, key: str, label: str, value: str, width: ui.Sizing, send: (move str) -> Msg) {
+    let st = v.style(ui.Style { bg: .Some(l.wash(0.035)), border: .Some(l.wash(0.16)), border_w: 1.0, radius: RADIUS, pad: ui.Insets.xy(10.0, 6.0), ..l.style(.Body) })
+    v.field(key, label, value, ui.FieldSpec { style: st, w: width, h: .Fixed(34.0), font: .Some(font(14.0, REGULAR)) }, send)
+}
+
+/// A page's own column: at most as wide as reads well, and centred.
+pub fn page<Msg>(mut v: ui.View<Msg>, key: str, width: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.scroll(key, ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+        v.col("column", ui.Box { max_w: width, gap: 14.0 }, body)
+    }
+}
