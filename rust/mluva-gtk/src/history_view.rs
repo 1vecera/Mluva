@@ -11,7 +11,7 @@ use mluva_core::{
     text,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     rc::Rc,
@@ -40,6 +40,8 @@ pub struct HistoryPage {
     pub store: HistoryStore,
     pub conversations: Option<ConversationStore>,
     focused: RefCell<Option<String>>,
+    /// The archive changed while it was out of sight; it is rebuilt when it is shown.
+    stale: Cell<bool>,
     time_format: RefCell<String>,
     export_directory: PathBuf,
     callbacks: HistoryCallbacks,
@@ -110,11 +112,21 @@ impl HistoryPage {
             export_directory,
             time_format: RefCell::new(time_format),
             focused: RefCell::new(None),
+            stale: Cell::new(false),
             rows: RefCell::new(BTreeMap::new()),
             title_entries: RefCell::new(BTreeMap::new()),
             callbacks,
         });
         owner.refresh()?;
+        let weak = Rc::downgrade(&owner);
+        owner.widget.connect_map(move |_| {
+            let weak = weak.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(owner) = weak.upgrade().filter(|o| o.stale.get()) {
+                    let _ = owner.refresh();
+                }
+            });
+        });
         Ok(owner)
     }
     pub fn set_time_format(&self, value: String) {
@@ -139,7 +151,17 @@ impl HistoryPage {
         }
         Ok(())
     }
+    /// Refreshes now if the archive is on screen, else when it is next shown. Rebuilding a full
+    /// archive holds the interface for over a second, which a finished dictation must not wait for.
+    pub fn refresh_when_shown(self: &Rc<Self>) -> StoreResult<()> {
+        if self.widget.is_mapped() {
+            return self.refresh();
+        }
+        self.stale.set(true);
+        Ok(())
+    }
     pub fn refresh(self: &Rc<Self>) -> StoreResult<()> {
+        self.stale.set(false);
         let expanded: BTreeSet<_> = self
             .rows
             .borrow()
@@ -240,6 +262,7 @@ impl HistoryPage {
             .unwrap_or_else(|_| entry.created_at.clone());
         let mode = text::title(&entry.mode);
         let row = adw::ExpanderRow::builder()
+            .use_markup(false)
             .title(title)
             .subtitle(format!(
                 "{mode} · {}{} · {created}",
@@ -382,6 +405,7 @@ impl HistoryPage {
             None => store.source_text(entry, false)?,
         };
         let row = adw::ExpanderRow::builder()
+            .use_markup(false)
             .title(first.title())
             .subtitle(format!("Dictation · {} recordings", segments.len() + 1))
             .build();

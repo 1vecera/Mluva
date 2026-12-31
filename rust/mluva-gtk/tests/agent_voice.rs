@@ -875,6 +875,12 @@ fn toggle_route_cancel_edit_replace_and_uncertain_delivery_in_the_real_applicati
         owner.capture.phase().is_none(),
         "A missing target must not silently choose another session"
     );
+    assert!(
+        owner.agent_voice.wheel.window.is_visible(),
+        "The wheel stays open to choose another session"
+    );
+    owner.agent_voice.wheel.cancel.emit_clicked();
+    settle(60);
     assert_eq!(
         owner.agent_voice.settings().selected.unwrap().locator(),
         "w1:p27"
@@ -927,6 +933,9 @@ fn toggle_route_cancel_edit_replace_and_uncertain_delivery_in_the_real_applicati
         RoutePhase::Grace { .. }
     ));
     screenshot(&owner, &root, "agent-countdown-laptop.png", 1100);
+    // Rebuilding a long History held the interface for more than a second here, and the message
+    // was dropped as if the computer had slept.
+    thread::sleep(Duration::from_millis(1250));
     until(|| {
         owner
             .agent_voice

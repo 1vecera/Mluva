@@ -126,6 +126,32 @@ fn release_finalization_grace_and_acceptance_have_distinct_boundaries() {
 }
 
 #[test]
+fn a_countdown_the_screen_could_not_show_is_given_back_and_still_sends() {
+    let mut route = VoiceRoute::default();
+    let id = route.begin(recipient(), 0).unwrap();
+    route.release(100);
+    route.recognized(&id, "kept", None, 1_000);
+    // The screen was busy from 1 000 to 4 500, past the deadline at 3 000.
+    route.extend_grace(3_400, 4_500);
+    assert!(route.take_submission(4_500).is_none(), "cancel still works");
+    assert!(route.take_submission(6_399).is_none());
+    assert_eq!(route.take_submission(6_400).unwrap().text, "kept");
+    // Never more than one full window, and never revived once cancelled.
+    let mut route = VoiceRoute::default();
+    let id = route.begin(recipient(), 0).unwrap();
+    route.release(100);
+    route.recognized(&id, "kept", None, 1_000);
+    route.extend_grace(60_000, 1_500);
+    assert_eq!(
+        route.attempt.as_ref().unwrap().phase,
+        RoutePhase::Grace { deadline_ms: 3_500 }
+    );
+    route.disarm(DraftReason::Cancelled);
+    route.extend_grace(1_000, 2_000);
+    assert!(route.take_submission(9_000).is_none());
+}
+
+#[test]
 fn cancellation_and_draft_actions_win_before_network_dispatch() {
     for phase in 0..3 {
         for reason in [
