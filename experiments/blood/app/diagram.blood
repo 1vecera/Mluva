@@ -1,0 +1,131 @@
+/// Pictures of the Mermaid diagrams in a conversation, shown under its text.
+/// Blood's `mermaid` lays them out; here they become strokes, areas and words of the window.
+namespace mluva.diagram
+
+/// Typing has to pause this long before the pictures change.
+priv const PAUSE_NS: u64 = 450_000_000
+/// A canvas takes at most 256 strokes and 128 triangles.
+priv const STROKES: u64 = 256
+priv const TRIANGLES: u64 = 128
+
+pub struct State {
+    /// The text the pictures belong to, by the editor's revision.
+    revision: Option<u64> = .None
+    due_ns: u64 = 0
+    dark: bool = false
+    scenes: Vec<mermaid.Scene> = []
+    /// Why one of them has no picture.
+    trouble: str = ""
+}
+
+priv fn rgba(c: ui.Color) -> color.Rgba { color.Rgba { r: c.r, g: c.g, b: c.b, a: c.a } }
+priv fn ink(c: color.Rgba) -> ui.Color { ui.Color { r: c.r, g: c.g, b: c.b, a: c.a } }
+
+/// The window's own colours, and a face in which every character is 0.6 wide, as `mermaid` expects.
+priv fn style(l: mluva.look.Look) -> mermaid.Style {
+    mermaid.Style {
+        text: rgba(l.c.ink), muted: rgba(l.c.ink_muted), surface: rgba(l.c.canvas), surface_border: rgba(l.c.outline)
+        node_fill: rgba(l.c.surface), node_border: rgba(l.c.action), line: rgba(l.c.ink_secondary)
+        cluster_fill: rgba(l.c.surface_subtle), cluster_border: rgba(l.c.outline), label_bg: rgba(l.c.canvas), max_width: 860.0
+    }
+}
+
+/// Follows the text once the typing has paused.
+pub fn State.follow(mut s: State, text: str, revision: u64, typing: bool, l: mluva.look.Look, now_ns: u64) {
+    if s.revision == .Some(revision) && s.dark == l.c.dark { return }
+    if typing && s.due_ns == 0 { s.due_ns = now_ns + PAUSE_NS }
+    if typing && now_ns < s.due_ns { return }
+    s.revision = .Some(revision)
+    s.dark = l.c.dark
+    s.due_ns = 0
+    s.scenes = []
+    s.trouble = ""
+    if !text.lower().contains("mermaid") { return }
+    for block in words.markdown_blocks(text) {
+        if !(block.kind is .Mermaid) { continue }
+        let source = std.text.join(block.runs.map({ r => r.text.clone() }), "")
+        let made: Result<mermaid.Scene, mermaid.Error> = try { mermaid.layout(mermaid.parse(source)?, style(l))? }
+        match move made {
+            .Ok(scene) => s.scenes.push(move scene)
+            .Err(_) => s.trouble = "A diagram could not be drawn. Its source is kept above."
+        }
+    }
+}
+
+/// Forgets the pictures of the text that was open.
+pub fn State.clear(mut s: State) { s.revision = .None; s.due_ns = 0 }
+
+/// The pictures, at most `width` wide, in a part of the page that scrolls.
+pub fn draw<Msg>(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, width: f32, height: f32) {
+    if s.scenes.is_empty() && s.trouble.is_empty() { return }
+    let tall: f32 = 0.0
+    for scene in s.scenes { tall += scene.height * scale(scene, width) + 12.0 }
+    if !s.trouble.is_empty() { tall += 24.0 }
+    v.scroll("diagrams", ui.Box { h: .Fixed(std.num.min(tall, height)), gap: 12.0 }) { mut v =>
+        for i in 0..s.scenes.len() { picture(mut v, "diagram-$i", s.scenes[i], scale(s.scenes[i], width)) }
+        if !s.trouble.is_empty() { mluva.look.text(mut v, l, "trouble", s.trouble, .Small) }
+    }
+}
+
+priv fn scale(scene: mermaid.Scene, width: f32) -> f32 { if scene.width > width { width / scene.width } else { 1.0 } }
+
+priv fn picture<Msg>(mut v: ui.View<Msg>, key: str, scene: mermaid.Scene, k: f32) {
+    let size = ui.Size { w: scene.width * k, h: scene.height * k }
+    v.stack(key, ui.Box.fixed(size.w, size.h)) { mut v =>
+        // From the frames at the back to what lies over the nodes.
+        for layer in 0u8..4u8 {
+            for f in scene.fills {
+                match f {
+                    .Rect { x, y, w, h, radius, corners, color, layer: on } => if on == layer {
+                        let round = match corners { .Rounded => radius * k, .Sharp => 0.0, _ => std.num.min(w, h) * k / 2.0 }
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x * k, y: y * k, w: w * k, h: h * k }, fill: ink(color), radius: round })
+                    }
+                    .Tris { from, len, color, layer: on } => if on == layer {
+                        let at = from.to_u64()
+                        let end = at + len.to_u64()
+                        while at < end {
+                            let stop = std.num.min(at + TRIANGLES, end)
+                            v.canvas("areas-$at", size) { mut c, _t =>
+                                for i in at..stop {
+                                    let t = scene.tris[i]
+                                    c.tri_solid(spot(t.a, k), spot(t.b, k), spot(t.c, k), ink(color), t.sharp_bits)
+                                }
+                            }
+                            at = stop
+                        }
+                    }
+                }
+            }
+            let lines = scene.strokes.filter({ s => s.layer == layer })
+            let at: u64 = 0
+            while at < lines.len() {
+                let stop = std.num.min(at + STROKES, lines.len())
+                v.canvas("lines-$layer-$at", size) { mut c, _t => for i in at..stop { stroke(mut c, lines[i], k) } }
+                at = stop
+            }
+        }
+        for i in 0..scene.labels.len() { label(mut v, "label-$i", scene.labels[i], k) }
+    }
+}
+
+priv fn spot(p: mermaid.Pt, k: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(p.x * k, p.y * k) }
+
+priv fn stroke(mut c: ui.canvas.Ctx, s: mermaid.Stroke, k: f32) {
+    let caps = (if s.round_cap { ui.CAP_ROUND } else { 0u32 }) | (if s.dash_period > 0.0 { ui.CAP_DASH } else { 0u32 })
+    let st = ui.canvas.StrokeStyle { width: s.width * k, ink: ink(s.color), dash_period: s.dash_period * k, dash_duty: if s.dash_period > 0.0 { s.dash_duty } else { 1.0 }, caps }
+    match s.kind {
+        .Line => c.line(spot(s.p0, k), spot(s.p1, k), st)
+        .QuadBezier => c.quad_bezier(spot(s.p0, k), spot(s.ctrl, k), spot(s.p1, k), st)
+        // An arc keeps its angles in `ctrl` and its radius in `p1.x`.
+        .Arc => c.arc(spot(s.p0, k), s.p1.x * k, s.ctrl.x, s.ctrl.y, st)
+    }
+}
+
+priv fn label<Msg>(mut v: ui.View<Msg>, key: str, t: mermaid.Label, k: f32) {
+    let face = if t.font.weight >= 600 { mluva.look.BOLD } else { mluva.look.REGULAR }
+    let align = match t.align { .Left => ui.TextAlign.Left, .Center => ui.TextAlign.Center, .Right => ui.TextAlign.Right }
+    let st = v.style(ui.Style { color: .Some(ink(t.color)), font: ui.Font { align, ..mluva.look.font(t.font.size_pt * k, face) }, ..ui.Style.plain() })
+    v.col(key, ui.Box { w: .Hug, pad: ui.Insets { left: std.num.max(t.x * k, 0.0), top: std.num.max(t.y * k, 0.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.text_box("words", t.text, .Fixed(t.w * k + 1.0), .Hug, st)
+    }
+}

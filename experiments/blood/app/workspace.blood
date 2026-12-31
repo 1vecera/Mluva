@@ -17,6 +17,7 @@ pub struct State {
     pub merging: Option<str> = .None
     pub targets: Vec<mluva.desk.Row> = []
     pub deleting: bool = false
+    pub pictures: mluva.diagram.State = mluva.diagram.State {}
 }
 
 pub enum Msg {
@@ -73,6 +74,7 @@ pub fn State.show(mut s: State, move c: mluva.desk.Conversation) {
     s.actions = false
     s.merging = .None
     s.deleting = false
+    s.pictures.clear()
 }
 
 priv fn heading(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
@@ -171,6 +173,7 @@ pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, live: mluva.engin
         } else {
             heading(mut v, l, s)
             v.scope("editor", .Edit) { mut v => mluva.editor.draw(mut v, l, s.editor, "This conversation has no text.") }
+            mluva.diagram.draw(mut v, l, s.pictures, s.editor.width(), 360.0)
         }
         let told = if incognito && (s.open.id.is_empty() || !(live.phase is .Idle)) { "Incognito: this dictation is not saved." } else if s.open.id.len() > 0 && live.phase is .Idle { "Edits save automatically." } else { "Text is delivered automatically when you stop." }
         mluva.look.text(mut v, l, "notice", told, .Small)

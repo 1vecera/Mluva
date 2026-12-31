@@ -1,4 +1,4 @@
 /// Mluva in Blood: the app, its speech client, and the pinned `ui` source that `tools/setup` copies in.
 Workspace {
-    members: ["account", "agents", "annotate", "app", "desktop", "install", "local", "meeting", "phone", "speech", "store", "words", "vendor/abi", "vendor/color", "vendor/gpu", "vendor/motion", "vendor/svg", "vendor/verify", "vendor/xml", "vendor/ui", "vendor/ui/app", "vendor/ui/authority", "vendor/ui/doc", "vendor/ui/handoff", "vendor/ui/render_plan", "vendor/ui/tokens"]
+    members: ["account", "agents", "annotate", "app", "desktop", "install", "local", "meeting", "phone", "speech", "store", "words", "vendor/abi", "vendor/color", "vendor/gpu", "vendor/mermaid", "vendor/motion", "vendor/svg", "vendor/verify", "vendor/xml", "vendor/ui", "vendor/ui/app", "vendor/ui/authority", "vendor/ui/doc", "vendor/ui/handoff", "vendor/ui/render_plan", "vendor/ui/tokens"]
 }

@@ -9,6 +9,7 @@ rows = [
     (None, "Tell the landlord the kitchen tap drips again and ask when somebody can come by.", "pasted", None),
     ("Talk outline", "# Opening\n\nStart with the question nobody asks. Then show `one` example.\n\n1. The problem\n2. The way out\n\n> Keep it under ten minutes.", "pasted", None),
     (None, "", "recognition-failed", "recordings/lost.wav"),
+    ("How a dictation travels", "The words take one road:\n\n```mermaid\nflowchart LR\n  key[Press the key] --> hear(Record)\n  hear --> words{Any words?}\n  words -- yes --> paste[Paste]\n  words -. no .-> rest((Wait))\n```\n\n```mermaid\nsequenceDiagram\n  Phone->>Computer: sound\n  Computer-->>Phone: text\n```", "copied", None),
     (None, "Přidej do kalendáře zkoušku ve čtvrtek v šest večer a připomeň mi noty.", "copied", None),
 ]
 with sqlite3.connect(folder / "history.sqlite3") as db:

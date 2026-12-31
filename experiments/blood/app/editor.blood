@@ -105,6 +105,8 @@ pub fn State.open(mut s: State, text: str) {
 pub fn State.words(s: State) -> str { s.doc.to_str() }
 
 /// Grows with every change of the text, whoever made it.
+/// How wide the editor was last seen.
+pub fn State.width(s: State) -> f32 { std.num.max(s.place.w, 200.0) }
 pub fn State.revision(s: State) -> u64 { s.doc.rev() }
 
 /// Text that copy or cut wants on the clipboard; it is handed out once.

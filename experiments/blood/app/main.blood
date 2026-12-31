@@ -397,6 +397,10 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                 }
                 a.window.settings.tick(t, mut a.window.asks)
                 a.window.tick()
+                let typed = a.window.workspace.editor.revision()
+                let still_typing = a.window.workspace.changed_ns > 0
+                let shown_text = a.window.workspace.editor.words()
+                a.window.workspace.pictures.follow(shown_text, typed, still_typing, a.window.look, t)
                 let open_note = a.window.workspace.open.id.clone()
                 let typing = a.window.workspace.changed_ns > 0
                 a.window.settings.account.tick(accounts, t, a.window.settings.config.incognito_mode, a.window.live, open_note, typing)
