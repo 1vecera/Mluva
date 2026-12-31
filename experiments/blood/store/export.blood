@@ -1,0 +1,105 @@
+/// Files made from a conversation: the note that follows it on disk, and the exports a person asks for.
+namespace store
+
+/// The note of a conversation, in `notes` beside the database.
+pub fn History.note_path(h: History, identifier: str) -> str needs { std.sys.Fs } fails { Error } {
+    let canonical = (try std.Uuid.parse(identifier)) is .Ok(id) && id.text() == identifier
+    require(canonical, "Invalid conversation identifier.")?
+    let folder = sibling(h, "notes")
+    let path = std.path.join(folder, "$identifier.md")
+    require(!is_link(folder) && !is_link(path), "The note path must stay in Mluva's private directory.")?
+    path
+}
+
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } {
+    let found = try std.sys.Fs.lstat(path)
+    found is .Ok(stat) && stat.kind == .Symlink
+}
+
+priv fn remove_note(h: History, identifier: str) needs { std.sys.Fs } fails { Error } {
+    remove_file(h.note_path(identifier)?)?
+}
+
+/// Writes the note of a conversation as it is now and returns its path.
+pub fn History.write_note(mut h: History, identifier: str) -> str needs { std.sys.Fs } fails { Error } {
+    let entry = h.find(identifier)?
+    let path = h.note_path(identifier)?
+    let title = (entry.title ?? "Dictation").replace("\n", " ").replace("\r", " ")
+    let note = "# $title\n\nNote: `$identifier`\n\n## Dictation\n\n${h.working_text(entry)?}\n"
+    note.push("\n## Original recognition\n\n${entry.raw_text}\n")
+    for segment in h.continuations(identifier)? {
+        note.push("\n### Recording `${segment.identifier}`\n\n${segment.raw_text}\n")
+    }
+    for reply in h.replies(identifier)? { note.push("\n## Saved reply\n\n${reply.text}\n") }
+    write_private(path, note, true)?
+    path
+}
+
+/// The file format of an export.
+@derive(Copy, Eq, Show)
+pub enum ExportFormat { Markdown, Json }
+
+/// Everything about one conversation, as the JSON export has it.
+@derive(std.Json)
+priv struct Export {
+    @std.Json(flatten) entry: Entry,
+    working_source: str,
+    rewrites: Vec<Reply>,
+    recording_segments: Vec<Entry>,
+}
+
+/// Writes the conversation with its edited text, replies and added recordings into `folder` and
+/// returns the new file's path.
+pub fn History.export(mut h: History, identifier: str, folder: str, format: ExportFormat) -> str needs { std.sys.Fs } fails { Error } {
+    let entry = h.find(identifier)?
+    let document = Export {
+        working_source: h.working_text(entry)?, rewrites: h.replies(identifier)?,
+        recording_segments: h.continuations(identifier)?, entry,
+    }
+    let moment = document.entry.created_at.clone()
+    let start = moment[0..moment.floor_char_boundary(19)].clone()
+    let (extension, content) = match format {
+        .Json => ("json", pretty(document))
+        .Markdown => ("md", markdown(document))
+    }
+    let path = std.path.join(folder, "mluva-${start.replace(":", "")}-${identifier[0..8]}.$extension")
+    write_private(path, content, false)?
+    path
+}
+
+priv fn markdown(document: Export) -> str {
+    let entry = document.entry
+    let sources = std.text.join(entry.enhancement_context_sources, ", ")
+    let result = "# ${known(entry.title, "Mluva transcript")}\n\n"
+    for (label, value) in [
+        ("Created", entry.created_at.clone()),
+        ("Mode", entry.mode.clone()),
+        ("Language", entry.language_code.clone()),
+        ("Delivery", entry.delivery_outcome.clone()),
+        ("Recognition", known(entry.recognition_route, "Legacy/unknown")),
+        ("Recognition fallback", known(entry.recognition_fallback_reason, "None")),
+        ("Enhancement provider", known(entry.enhancement_provider_id, "None")),
+        ("Enhancement model", known(entry.enhancement_model_identifier, "None")),
+        ("Enhancement context", known(.Some(sources), "None")),
+        ("Enhancement outcome", known(entry.enhancement_outcome, "None")),
+        ("Recognition latency", latency(entry.recognition_ms)),
+        ("Enhancement latency", latency(entry.enhancement_ms)),
+        ("Delivery latency", latency(entry.delivery_ms)),
+        ("Application", known(entry.application_identifier, "Not captured")),
+    ] { result.push("- $label: $value\n") }
+    result.push("\n## Delivered text\n\n${entry.delivered_text}\n\n## Raw transcript\n\n${entry.raw_text}\n")
+    if document.working_source != entry.raw_text { result.push("\n## Edited source\n\n${document.working_source}\n") }
+    for segment in document.recording_segments {
+        result.push("\n## Continued recording · ${segment.created_at}\n\n${segment.raw_text}\n")
+    }
+    for reply in document.rewrites {
+        result.push("\n## Rewrite · ${reply.created_at}\n\n### Instruction\n\n${reply.instruction}\n\n### Result\n\n${reply.text}\n\nModel: ${reply.model}\n")
+    }
+    result
+}
+
+priv fn known(value: Option<str>, otherwise: str) -> str {
+    match value { .Some(text) if !text.is_empty() => text.clone(), _ => otherwise.clone() }
+}
+
+priv fn latency(value: Option<i64>) -> str { match value { .Some(ms) => "$ms ms", .None => "Not recorded" } }

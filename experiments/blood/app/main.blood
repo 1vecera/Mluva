@@ -49,7 +49,7 @@ priv fn App.command(mut a: App, place: mluva.control.Place) {
     }
 }
 
-priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, speech.Socket, ui.WindowHost, LayerHost } {
+priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, speech.Socket, words.LocalTime, ui.WindowHost, LayerHost } {
     let path = mluva.control.path()
     if (try std.os.unix_connect(path)) is .Ok(fd) {
         std.os.close_quiet(move fd)
@@ -62,15 +62,24 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
     let .Ok((bell_in, bell_out)) = (try std.os.unix_pair_nonblocking()) else { return 1 }
     defer std.os.close_quiet(move bell_in)
     defer std.os.close_quiet(move bell_out)
-    let settings = mluva.engine.Settings {
-        endpoint: std.sys.Env.var("MLUVA_BLOOD_ENDPOINT") ?? "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
-        language: std.sys.Env.var("MLUVA_BLOOD_LANGUAGE") ?? "auto"
-        microphone: std.sys.Env.var("MLUVA_BLOOD_MICROPHONE") ?? ""
+    let paths = store.Paths.current() catch { e => {
+        std.sys.Stdio.eprintln(e.text())
+        return 1
+    } }
+    let trouble = ""
+    let config = store.load(paths.settings_file()) catch { e => {
+        trouble = e.text()
+        store.Config {}
+    } }
+    let shared = mluva.engine.Shared {
+        orders: std.sync.Channel.unbounded<mluva.engine.Order>()
+        desk: std.sync.Channel.unbounded<mluva.desk.Ask>()
+        shown: std.sync.Mutex.new(mluva.engine.Shown {})
+        config: std.sync.Mutex.new(config.clone())
+        keys: speech.Keys.read()
+        recordings: std.path.join(paths.data, "recordings")
     }
-    // Read here because the environment may only be read on the main thread. It stays in memory only.
-    let key = try speech.key()
-    let commands = std.sync.Channel.unbounded<mluva.control.Command>()
-    let shared = std.sync.Mutex.new(mluva.engine.Shown {})
+    let news = std.sync.Channel.unbounded<mluva.desk.News>()
     let shows = std.sync.Channel.unbounded<mluva.control.Place>()
     let colors = mluva.theme.load()
     let app = App {
@@ -79,9 +88,11 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         visible
     }
     app.window.start()
+    if !trouble.is_empty() { app.window.say(trouble) }
     scope {
-        let ears = fork { mluva.control.serve(listener, commands, shows, bell_out) }
-        let worker = fork { mluva.engine.run(settings, key, commands, shared, bell_out) }
+        let ears = fork { mluva.control.serve(listener, shared.orders, shows, bell_out) }
+        let worker = fork { mluva.engine.run(shared, bell_out) }
+        let desk = fork { mluva.desk.run(paths, shared.desk, news, shared.config, bell_out) }
         // Bottom centre, 48 points above the edge, over every window and never focused.
         LayerHost.stage([Layer { layer: 3, anchors: 2, top: 0, right: 0, bottom: 48, left: 0, zone: 0, keyboard: 0, output: std.u32.MAX }])
         let r = ui.app.Runner.open<Win, Msg>()
@@ -115,7 +126,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                     .Bell => {
                         let drop: [u8; 256] = [0; 256]
                         let _ = try bell_in.read(mut drop)
-                        shared.with { mut now =>
+                        shared.shown.with { mut now =>
                             a.overlay.phase = now.phase
                             a.overlay.preview = now.preview.clone()
                             a.overlay.level = now.level
@@ -124,6 +135,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                             quit = now.quit
                         }
                         while shows.try_recv() is .Ok(c) { a.command(c) }
+                        while news.try_recv() is .Ok(n) { a.window.hear(n) }
                     }
                     .Second => ()
                     .Hide => a.visible = false
@@ -135,9 +147,10 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                 if a.window.notice.len() > 0 && t > a.window.notice_until { a.window.notice = "" }
                 while (try a.window.asks.remove(0)) is .Ok(ask) {
                     match move ask {
-                        .Toggle => { let _ = commands.send(.Toggle) }
-                        .Copy(text) => a.window.say(if mluva.platform.copy(text) { "Copied. Paste in the target application." } else { "The text could not be copied." })
-                        .Library(_) => ()
+                        .Toggle => { let _ = shared.orders.send(.Toggle { paste: false }) }
+                        .Continue(id) => { let _ = shared.orders.send(.Continue(id)) }
+                        .Copy { text, said } => a.window.say(if mluva.platform.copy(text) { said } else { "Could not copy text to the desktop clipboard." })
+                        .Library(q) => { let _ = shared.desk.send(move q) }
                     }
                 }
             },
@@ -148,20 +161,23 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                 let _ = r.send(mut app, .Main, .Second, { mut _a, move _m, mut c => c.focus(id) })
             }
         }
-        commands.close()
+        let _ = shared.orders.send(.Quit)
         let _ = try mluva.control.send("quit")
         std.tasks.Task.join_ok(move worker)
         std.tasks.Task.join_ok(move ears)
+        // Last, because the worker may still have handed it a recording.
+        shared.desk.close()
+        std.tasks.Task.join_ok(move desk)
     }
-    std.sync.Channel.release(move commands)
     std.sync.Channel.release(move shows)
-    let _ = std.sync.Mutex.into_inner(move shared)
+    std.sync.Channel.release(move news)
+    mluva.engine.Shared.release(move shared)
     let _ = try std.sys.Fs.remove(path)
     0
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, speech.Socket, ui.WindowHost, LayerHost } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, speech.Socket, words.LocalTime, ui.WindowHost, LayerHost } {
         std.sys.Process.ignore_sigpipe()
         let args = std.os.args()
         if args.len() == 0 { return run_app(true) }

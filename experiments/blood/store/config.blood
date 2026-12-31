@@ -1,0 +1,262 @@
+/// Settings: the same JSON, defaults, limits and migrations as the installed Mluva. No secrets.
+namespace store
+
+/// Every value `transcription_model` accepts for ElevenLabs, the default first.
+pub const ELEVENLABS_MODELS: [str; 2] = ["scribe_v3", "scribe_v2"]
+pub const LOCAL_MODELS: [str; 3] = ["whisper-tiny", "parakeet-v3", "qwen3-1.7b"]
+/// Every value `transcription_provider` accepts.
+pub const TRANSCRIPTION_PROVIDERS: [str; 6] = ["elevenlabs", "microsoft", "xai", "mistral", "litellm", "local"]
+/// The providers that upload audio to a vendor's cloud and offer both modes.
+pub const CLOUD_PROVIDERS: [str; 4] = ["elevenlabs", "microsoft", "xai", "mistral"]
+pub const TRANSCRIPTION_MODES: [str; 2] = ["realtime", "batch"]
+pub const WIDGET_POSITIONS: [str; 3] = ["bottom-left", "bottom-center", "bottom-right"]
+
+/// The name people read for a `transcription_model` value.
+pub fn scribe_display_name(model: str) -> str { if model == "scribe_v2" { "Scribe v2" } else { "Scribe v3" } }
+
+/// Which recordings stay on disk.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum AudioRetention { Never, Failures, Always }
+
+pub fn AudioRetention.should_retain(policy: AudioRetention, delivery_succeeded: bool) -> bool {
+    policy == .Always || policy == .Failures && !delivery_succeeded
+}
+
+/// All settings. Change fields freely; `save` checks them.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Config {
+    pub language_code: str = "eng",
+    @std.Json(omit_empty) pub transcription_model: str = "scribe_v3",
+    pub transcription_provider: str = "elevenlabs",
+    pub transcription_base_url: str = "http://localhost:4000/v1",
+    pub transcription_api_key_env: str = "LITELLM_API_KEY",
+    pub transcription_remote_model: Option<str> = .Some("whisper"),
+    /// Cloud providers only: `realtime` streams while recording, `batch` sends the finished recording.
+    @std.Json(omit_empty) pub transcription_mode: str = "realtime",
+    /// Region of the Azure Speech resource used by the Microsoft provider; empty until entered.
+    @std.Json(omit_empty) pub microsoft_region: str = "",
+    pub local_model: str = "qwen3-1.7b",
+    pub local_device: str = "cpu",
+    pub transcription_chunk_seconds: i64 = 8,
+    pub widget_position: str = "bottom-center",
+    pub widget_lines: i64 = 5,
+    pub widget_opacity: i64 = 82,
+    pub history_sidebar_visible: bool = false,
+    pub welcome_completed: bool = false,
+    pub time_format: str = "24h",
+    pub microphone_target: Option<str> = .None,
+    pub system_audio_target: Option<str> = .None,
+    pub global_recording_key: str = "F9",
+    pub spoken_commands_enabled: bool = true,
+    pub audio_retention_policy: AudioRetention = .Failures,
+    pub incognito_mode: bool = false,
+    /// Any non-negative whole number, however large; 0 keeps everything.
+    pub history_retention_days: std.json.Number = std.json.Number { text: "0" },
+}
+
+/// Whether this route uploads audio to a vendor's cloud and offers the realtime/batch choice.
+pub fn Config.is_cloud_provider(c: Config) -> bool { one_of(c.transcription_provider, CLOUD_PROVIDERS) }
+
+/// The person chose to send each finished recording instead of streaming it.
+pub fn Config.prefers_batch(c: Config) -> bool { c.is_cloud_provider() && c.transcription_mode == "batch" }
+
+/// The retention time as `History.prune` takes it.
+pub fn Config.retention_days(c: Config) -> i64 fails { Error } {
+    std.num.parse_i64(c.history_retention_days.text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail invalid(RETENTION_TOO_LARGE)
+    }
+}
+
+priv const RETENTION_TOO_LARGE: str = "History retention interval is too large"
+
+priv fn one_of(value: str, choices: [str]) -> bool { choices.any({ choice => choice == value }) }
+
+priv fn require(condition: bool, message: str) fails { Error } { if !condition { fail invalid(message) } }
+
+/// Fails with the sentence for the first setting that is not acceptable.
+pub fn Config.validate(c: Config) fails { Error } {
+    let language = c.language_code.len()
+    require(c.language_code == "auto" || language >= 2 && language <= 3 && all_bytes(c.language_code, { b => lower(b) }),
+        "language_code must be 'auto' or a lowercase ISO-639-1/3 code")?
+    require(one_of(c.transcription_model, ELEVENLABS_MODELS), "transcription_model must be 'scribe_v3' or 'scribe_v2'")?
+    require(valid_identifier(c.transcription_remote_model, 200), "Speech model must be a bounded single-line model identifier")?
+    require(one_of(c.transcription_provider, TRANSCRIPTION_PROVIDERS),
+        "transcription_provider must be elevenlabs, microsoft, xai, mistral, litellm or local")?
+    require(one_of(c.transcription_mode, TRANSCRIPTION_MODES), "transcription_mode must be realtime or batch")?
+    require(c.microsoft_region.is_empty() || valid_azure_region(c.microsoft_region),
+        "microsoft_region must be an Azure region name such as swedencentral")?
+    require(one_of(c.local_device, ["cpu", "cuda"]), "local_device must be cpu or cuda")?
+    require(one_of(c.local_model, LOCAL_MODELS), "Choose a supported local speech model")?
+    validate_provider_url(c.transcription_base_url)?
+    require(valid_variable_name(c.transcription_api_key_env),
+        "API key settings must name an environment variable, never contain a key")?
+    require(c.widget_lines >= 1 && c.widget_lines <= 10, "widget_lines must be an integer from 1 to 10")?
+    require(c.widget_opacity >= 10 && c.widget_opacity <= 100, "widget_opacity must be an integer from 10 to 100")?
+    require(c.transcription_chunk_seconds >= 3 && c.transcription_chunk_seconds <= 30,
+        "transcription_chunk_seconds must be an integer from 3 to 30")?
+    require(one_of(c.widget_position, WIDGET_POSITIONS), "Unsupported widget position")?
+    require(one_of(c.time_format, ["24h", "12h"]), "Unsupported time format")?
+    require(valid_identifier(c.microphone_target, 512), "microphone_target must be a bounded single-line PipeWire node name")?
+    require(valid_identifier(c.system_audio_target, 512), "system_audio_target must be a bounded single-line PipeWire node name")?
+    require(valid_function_key(c.global_recording_key),
+        "global_recording_key must be one of F1 through F24")?
+    let days = c.history_retention_days.text
+    require(!days.is_empty() && all_bytes(days, { b => digit(b) }), "history_retention_days must be a non-negative integer")?
+}
+
+priv fn lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn all_bytes(text: str, accept: u8 -> bool) -> bool {
+    for at in 0..text.len() { if !accept(text.byte(at)) { return false } }
+    true
+}
+
+/// Azure region names are lowercase letters and digits. The value becomes part of a host name, so
+/// anything else is refused rather than escaped.
+pub fn valid_azure_region(name: str) -> bool {
+    name.len() >= 3 && name.len() <= 30 && all_bytes(name, { b => lower(b) || digit(b) })
+}
+
+priv fn valid_function_key(key: str) -> bool {
+    for number in 1..=24 { if key == "F$number" { return true } }
+    false
+}
+
+priv fn valid_variable_name(name: str) -> bool {
+    !name.is_empty() && name.len() <= 128 && !digit(name.byte(0))
+        && all_bytes(name, { b => lower(b | 32) || digit(b) || b == '_' })
+}
+
+/// A missing value is fine; one that is given must be a single trimmed line of at most `maximum` characters.
+priv fn valid_identifier(value: Option<str>, maximum: u64) -> bool {
+    match value {
+        .Some(text) => !text.is_empty() && single_line(text) && characters(text) <= maximum
+        .None => true
+    }
+}
+
+/// No whitespace around it and no control characters in it.
+priv fn single_line(text: str) -> bool { words.trim(text) == text && all_bytes(text, { b => b >= ' ' }) }
+
+/// How many Unicode characters `text` has.
+priv fn characters(text: str) -> u64 {
+    let count: u64 = 0
+    for at in 0..text.len() { if text.byte(at) & 0xC0 != 0x80 { count += 1 } }
+    count
+}
+
+/// Accepts HTTPS, or plain HTTP to this computer, without credentials, query or fragment.
+pub fn validate_provider_url(value: str) fails { Error } {
+    let plain = "Provider URL must be a plain HTTP(S) base URL"
+    require(single_line(value), plain)?
+    let url = std.url.parse(value) catch { std.Malformed { .. } => fail invalid(plain) }
+    require(!url.scheme.is_empty(), plain)?
+    // The host as written: parsers accept other spellings of an address, and only these three are local.
+    let authority = authority_of(value)
+    let host = if authority.starts_with("[") { before(authority[1..], "]") } else { before(authority, ":") }
+    let local = one_of(std.text.ascii_lower_str(host), ["localhost", "127.0.0.1", "::1"])
+    let scheme = std.text.ascii_lower_str(url.scheme)
+    require(!host.is_empty() && !authority.contains("@")
+        && (scheme == "https" || scheme == "http" && local)
+        && (url.query ?? "").is_empty() && (url.fragment ?? "").is_empty(),
+        "Use HTTPS (or loopback HTTP) without credentials, query parameters or fragments")?
+}
+
+/// The part of `text` in front of `mark`, or all of it.
+priv fn before(text: str, mark: str) -> str { text[0..text.find(mark) ?? text.len()].clone() }
+
+/// What stands between `://` and the path; empty without it.
+priv fn authority_of(url: str) -> str {
+    let start = (url.find("://") ?? url.len()) + 3
+    if start > url.len() { return "" }
+    let end = start
+    while end < url.len() && !(url.byte(end) is '/' | '?' | '#') { end += 1 }
+    url[start..end].clone()
+}
+
+/// Settings of earlier releases that no longer do anything.
+priv const RETIRED: [str; 28] = [
+    "voxtype_model", "codex_model", "rewrite_model", "rewrite_fast_mode", "rewrite_reasoning_effort",
+    "litellm_reasoning_effort", "rewrite_provider", "litellm_base_url", "litellm_model", "litellm_api_key_env",
+    "auto_copy_dictation", "auto_copy_rewrite", "show_copy_action", "show_save_action", "review_timeout_seconds",
+    "smooth_scrolling", "scroll_duration_ms", "scroll_lookahead_lines", "live_rewrite_enabled",
+    "live_rewrite_continuous", "live_rewrite_template", "live_rewrite_custom_instructions",
+    "live_rewrite_min_characters", "live_rewrite_interval_seconds", "default_mode", "auto_paste",
+    "automatic_titles", "remember_per_application",
+]
+
+/// Reads an existing file's content, bringing older settings up to date without rewriting the file.
+pub fn Config.from_json(bytes: [u8]) -> Config fails { Error } {
+    let document = std.json.Value.parse_bytes(bytes) catch { std.json.Bad { .. } => fail invalid("Mluva config is not valid JSON") }
+    let .Object { keys, values } = document else { fail invalid("Mluva config must be a JSON object") }
+    let fields = Map.new<str, std.json.Value>()
+    // A file without the flag belongs to someone who already uses Mluva.
+    fields.insert("welcome_completed", .Bool(true))
+    for at in 0..keys.len() { if !one_of(keys[at], RETIRED) { fields.insert(keys[at].clone(), values[at].clone()) } }
+    if holds(fields, "transcription_provider", ["voxtype"]) { replace_choice(mut fields, "transcription_provider", "local") }
+    if holds(fields, "local_model", ["whisper-base", "whisper-small", "whisper-turbo"]) {
+        replace_choice(mut fields, "local_model", "qwen3-1.7b")
+    }
+    if fields.shift_remove("retain_audio_on_failure") is .Some(legacy) {
+        if !legacy.is_null() && !fields.contains("audio_retention_policy") {
+            fields.insert("audio_retention_policy", .Str(if truthy(legacy) { "failures" } else { "never" }))
+        }
+    }
+    let current = std.json.object()
+    fields.for_each({ name, value => current.push(name, value) })
+    let config = std.json.decode<Config>(current.finish().encode()) catch {
+        std.json.Bad { .. } => fail invalid("Mluva config contains unknown or incorrectly typed settings")
+    }
+    if config.history_retention_days.text == "-0" { config.history_retention_days.text = "0" }
+    config.validate()?
+    config
+}
+
+priv fn holds(fields: Map<str, std.json.Value>, name: str, choices: [str]) -> bool {
+    match fields.get_view(name) { .Some(value) => one_of(value.as_str() ?? "", choices), .None => false }
+}
+
+/// Replaces a choice that no longer exists and brings the welcome page back, because the person has to look at it.
+priv fn replace_choice(mut fields: Map<str, std.json.Value>, name: str, value: str) {
+    fields.insert(name.clone(), .Str(value.clone()))
+    fields.insert("welcome_completed", .Bool(false))
+}
+
+priv fn truthy(value: std.json.Value) -> bool {
+    match value {
+        .Null => false
+        .Bool(flag) => flag
+        .Number(_) => value.as_f64() != .Some(0.0)
+        .Str(text) => !text.is_empty()
+        .List { .. } | .Object { .. } => value.len() > 0
+    }
+}
+
+/// The settings in `path`, or the defaults when there is no file yet. A damaged file is a failure,
+/// so that nobody's choices are lost.
+pub fn load(path: str) -> Config needs { std.sys.Fs } fails { Error } {
+    let bytes = std.sys.Fs.read(path) catch { e => if e.kind == .NotFound { return Config {} } else { fail io(e) } }
+    Config.from_json(bytes)?
+}
+
+/// Saves checked settings in one step. It refuses to replace a file that needs repair.
+pub fn save(path: str, config: Config) needs { std.sys.Fs } fails { Error } {
+    config.validate()?
+    if (try load(path)).is_err() { fail invalid("config.json needs repair; refusing to overwrite it") }
+    // Left out while they are the defaults, so that a release from before these settings can read the file.
+    let document = config.clone()
+    let defaults = Config {}
+    if document.transcription_mode == defaults.transcription_mode { document.transcription_mode = "" }
+    if document.transcription_model == defaults.transcription_model { document.transcription_model = "" }
+    write_private(path, pretty(document), false)?
+}
+
+/// `value` as indented JSON with a last line break.
+priv fn pretty<T: std.Json>(value: T) -> str {
+    let text = std.json.encode_pretty(value)
+    text.push("\n")
+    text
+}

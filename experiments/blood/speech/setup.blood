@@ -1,0 +1,48 @@
+/// One way in for every speech service: what to use, live words, and a finished recording.
+namespace speech
+
+/// Which service recognises the speech, and with what.
+pub struct Setup {
+    /// `elevenlabs`, `microsoft`, `xai`, `mistral`, `litellm` or `local`.
+    pub provider: str = "elevenlabs"
+    /// The model for a finished recording; the live model follows from it.
+    pub model: str = "scribe_v3"
+    pub language: str = "auto"
+    /// Empty for the service's own address; tests and compatible servers give another.
+    pub endpoint: str = ""
+    /// The Azure region of the Microsoft service.
+    pub azure_region: str = ""
+    pub remote_model: Option<str> = .None
+    pub key: Result<str, Error> = .Ok("")
+    /// Words the service should expect.
+    pub vocabulary: Vec<str> = []
+}
+
+/// What a service made of a finished recording.
+pub struct Heard {
+    pub text: str = ""
+    pub language: str = ""
+    pub id: Option<str> = .None
+}
+
+priv fn Setup.open_key(s: Setup) -> str fails { Error } {
+    match s.key {
+        .Ok(k) => k.clone()
+        .Err(e) => fail e.clone()
+    }
+}
+
+/// Whether the service can give words while the person still speaks.
+pub fn Setup.live(s: Setup) -> bool { s.provider == "elevenlabs" }
+
+/// Opens a live session. Ask `live` first.
+pub fn listen(s: Setup) -> Session needs { Socket } fails { Error } {
+    let endpoint = if s.endpoint.is_empty() { REALTIME_ENDPOINT.clone() } else { s.endpoint.clone() }
+    open(realtime_url(endpoint, s.language, realtime_model(s.model)), s.open_key()?)?
+}
+
+/// Recognises a finished recording: 16 kHz, 16-bit mono samples.
+pub fn transcribe(s: Setup, _pcm: [u8]) -> Heard fails { Error } {
+    let _ = s.open_key()?
+    fail Error { message: "This speech service cannot recognise a finished recording yet." }
+}

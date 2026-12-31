@@ -1,0 +1,426 @@
+/// The history database against the cases of the Rust `persistence_contracts.rs` and
+/// `storage_lifecycle.rs`, on the databases and observed results of the released app.
+namespace store
+
+priv const FIRST: str = "00000000-0000-4000-8000-000000000001"
+priv const SECOND: str = "00000000-0000-4000-8000-000000000002"
+priv const THIRD: str = "00000000-0000-4000-8000-000000000003"
+
+@derive(Eq, Show, std.Json)
+priv struct Owner { identifier: str, history_identifier: Option<str>, capture_identifier: Option<str> }
+
+/// Everything a change could have touched.
+@derive(Eq, Show, std.Json)
+priv struct State {
+    entries: Vec<Entry>,
+    sources: Map<str, str>,
+    replies: Map<str, Vec<Reply>>,
+    screenshot_owners: Vec<Owner>,
+    title_revisions: Map<str, i64>,
+    searches: Map<str, Vec<str>>,
+}
+
+@derive(std.Json)
+priv struct Baseline {
+    migrated_entries: Vec<Entry>,
+    correction_states: Vec<Entry>,
+    continued_output: str,
+    continued: State,
+    merged: State,
+    merged_markdown: str,
+}
+
+priv fn baseline() -> Baseline needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
+    std.json.decode<Baseline>(fixture("store-baseline.json")?)?
+}
+
+/// A database in `root` with the rows of an earlier release, opened by this package.
+priv fn released(root: str, dump: str) -> History needs { std.sys.Fs } fails { Error } {
+    let path = "$root/history.sqlite3"
+    let db = open_database(path)?
+    let written = try script(mut db, dump)
+    bsqlite.Database.close(move db)
+    if written is .Err(e) { fail e }
+    History.open(path)?
+}
+
+priv fn identifiers(entries: Vec<Entry>) -> Vec<str> { entries.map({ entry => entry.identifier.clone() }) }
+
+priv fn count(mut h: History, table: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    number_or_null(query(mut h.db, "SELECT COUNT(*) FROM $table", [])?, 0, 0) ?? -1
+}
+
+priv fn state(mut h: History) -> State needs { std.sys.Fs } fails { Error } {
+    let result = State {
+        entries: h.recent(100)?, sources: Map.new<str, str>(), replies: Map.new<str, Vec<Reply>>(), screenshot_owners: [],
+        title_revisions: Map.new<str, i64>(), searches: Map.new<str, Vec<str>>(),
+    }
+    let revisions = query(mut h.db, "SELECT identifier, title_revision FROM transcription_history ORDER BY identifier", [])?
+    for row in 0..revisions.len() {
+        let identifier = text_at(revisions, row, 0)
+        result.title_revisions.insert(identifier.clone(), number_or_null(revisions, row, 1) ?? -1)
+        let entry = h.find(identifier)?
+        result.sources.insert(identifier.clone(), h.working_text(entry)?)
+        let replies = h.replies(identifier)?
+        for reply in mut replies { if reply.model == MERGE_MODEL { reply.created_at = "<generated>" } }
+        result.replies.insert(identifier, replies)
+    }
+    let owners = query(mut h.db, "SELECT identifier, history_identifier, capture_identifier FROM conversation_screenshots ORDER BY identifier", [])?
+    for row in 0..owners.len() {
+        result.screenshot_owners.push(Owner {
+            identifier: text_at(owners, row, 0), history_identifier: text_or_null(owners, row, 1), capture_identifier: text_or_null(owners, row, 2),
+        })
+    }
+    for wanted in ["", "PŘÍLIŠ", "STRASSE", "25%", "_tag", "%", "_", "\\"] {
+        result.searches.insert(wanted.clone(), identifiers(h.search(wanted, 80, .None)?))
+    }
+    result
+}
+
+priv fn check_state(actual: State, expected: State) {
+    assert actual.entries == expected.entries
+    assert actual.screenshot_owners == expected.screenshot_owners
+    assert actual.sources.len() == 4 && expected.sources.len() == 4 && expected.searches.len() == 8
+    for name in expected.sources.keys() { assert actual.sources.lookup(name) == expected.sources.lookup(name) }
+    for name in expected.replies.keys() { assert actual.replies.lookup(name) == expected.replies.lookup(name) }
+    for name in expected.title_revisions.keys() { assert actual.title_revisions.lookup(name) == expected.title_revisions.lookup(name) }
+    for name in expected.searches.keys() { assert actual.searches.lookup(name) == expected.searches.lookup(name) }
+}
+
+test "the tables are the installed app's" {
+    provide { std.sys.Host } { assert SCHEMA.trim() == rust_core("src/schema.sql")?.trim() }
+}
+
+test "opening the oldest database keeps its rows and adds every later column" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let root = folder.path().clone()
+        let expected = baseline()?.migrated_entries
+        let h = released(root, fixture("history-foundation.sql")?)?
+        let first = try h.recent(100)
+        History.close(move h)
+        assert first == .Ok(expected.clone())
+        let again = History.open("$root/history.sqlite3")?
+        defer History.close(move again)
+        assert again.recent(100)? == expected
+        assert mode_of("$root/history.sqlite3")? == 0o600
+    }
+}
+
+test "corrections, reprocessing and restoring match the release" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let h = released(folder.path(), fixture("released-data.sql")?)?
+        defer History.close(move h)
+        let steps: Vec<Entry> = []
+        steps.push(h.correct(FIRST, " First corrected. ")?)
+        steps.push(h.correct(FIRST, "Second corrected.")?)
+        steps.push(h.reprocess(FIRST, "Fresh deterministic text.", 109)?)
+        steps.push(h.restore_raw(FIRST)?)
+        assert steps == baseline()?.correction_states
+        assert (try h.correct(FIRST, "  ")) == .Err(invalid("Corrected text cannot be empty"))
+    }
+}
+
+test "a continued recording matches the release and keeps the original segment" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let h = released(folder.path(), fixture("released-data.sql")?)?
+        defer History.close(move h)
+        let expected = baseline()?
+        let segment = h.find(THIRD)?
+        assert h.append_recording(FIRST, segment)? == expected.continued_output
+        assert h.find(THIRD)? == segment
+        assert h.conversation_of(THIRD)?.identifier == FIRST
+        check_state(state(mut h)?, expected.continued)
+        assert (try h.append_recording(FIRST, segment)) == .Err(invalid("This recording has already been appended."))
+        let other = h.find(SECOND)?
+        assert (try h.append_recording(THIRD, other)) == .Err(invalid("Continue the original conversation, not an individual recording segment."))
+    }
+}
+
+test "a merge matches the release, and so does its Markdown export" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let root = folder.path().clone()
+        let h = released(root, fixture("released-data.sql")?)?
+        defer History.close(move h)
+        let expected = baseline()?
+        let _ = h.merge(FIRST, SECOND)?
+        check_state(state(mut h)?, expected.merged)
+        let markdown = std.sys.Fs.read_text(h.export(FIRST, "$root/exports", .Markdown)?)?
+        for reply in h.replies(FIRST)? {
+            if reply.model == MERGE_MODEL { markdown = markdown.replace(reply.created_at, "<generated>") }
+        }
+        assert markdown == expected.merged_markdown
+    }
+}
+
+@derive(std.Json)
+priv struct ProvenanceCase { input: std.json.Value, accepted: bool, expected: std.json.Value = .Null }
+
+test "a recording is stored only with provenance and timings the release accepts" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let h = History.open("${folder.path()}/history.sqlite3")?
+        defer History.close(move h)
+        let cases = std.json.decode<Vec<ProvenanceCase>>(fixture("provenance-cases.json")?)?
+        assert cases.len() > 50
+        let stored: i64 = 0
+        for case in cases {
+            let input = try std.json.decode<NewEntry>(case.input.encode())
+            if input is .Ok(given) {
+                let result = try h.add(given)
+                assert result.is_ok() == case.accepted
+                if result is .Ok(entry) {
+                    stored += 1
+                    let fields = std.json.object()
+                    fields.push("identifier", .Str(entry.identifier.clone()))
+                    fields.push("created_at", .Str(entry.created_at.clone()))
+                    if case.expected is .Object { keys, values } { for at in 0..keys.len() { fields.push(keys[at], values[at]) } }
+                    assert entry == std.json.decode<Entry>(fields.finish().encode())?
+                }
+            } else { assert !case.accepted }
+        }
+        assert stored > 10 && count(mut h, "transcription_history")? == stored
+    }
+}
+
+priv fn dictation(raw: str, delivered: str) -> NewEntry { NewEntry { raw_text: raw.clone(), delivered_text: delivered.clone(), ..NewEntry {} } }
+
+priv fn set_created(mut h: History, identifier: str, moment: str) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut h.db, "UPDATE transcription_history SET created_at = ? WHERE identifier = ?", [text(moment), text(identifier)])?
+}
+
+test "search looks through everything before it cuts, and wildcards are plain characters" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let h = History.open("${folder.path()}/history.sqlite3")?
+        defer History.close(move h)
+        let old = h.add(dictation("old original", "old original"))?
+        let _ = h.add_reply(old.identifier, "Structure", "Ship the 25% improvement.", "fixture-model")?
+        set_created(mut h, old.identifier, "2000-01-01T00:00:00+00:00")?
+        for number in 0..90 { let _ = h.add(dictation("New $number", "New $number"))? }
+        assert h.search("", 80, .None)?.len() == 80
+        for wanted in ["25%", "old original", "OLD ORIGINAL", "structure"] { assert identifiers(h.search(wanted, 80, .None)?) == [old.identifier.clone()] }
+        assert h.search("_", 80, .None)?.is_empty()
+    }
+}
+
+test "a failed merge changes nothing" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let h = History.open("${folder.path()}/history.sqlite3")?
+        defer History.close(move h)
+        let first = h.add(dictation("First raw", "First prepared"))?
+        let second = h.add(dictation("Second raw", "Second prepared"))?
+        let reply = h.add_reply(second.identifier, "Polish", "Saved reply", "synthetic-model")?
+        script(mut h.db, "CREATE TRIGGER fail_merge BEFORE INSERT ON recording_continuations BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;")?
+        assert (try h.merge(first.identifier, second.identifier)).is_err()
+        assert h.working_text(first)? == "First raw" && h.working_text(second)? == "Second raw"
+        assert h.replies(first.identifier)?.is_empty() && h.replies(second.identifier)? == [reply.clone()]
+        assert h.set_title(first.identifier, .Some("First title"))?.title == .Some("First title")
+    }
+}
+
+test "a deleted conversation cannot come back through a late result" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let h = History.open("${folder.path()}/history.sqlite3")?
+        defer History.close(move h)
+        let entry = h.add(dictation("Original", "Prepared"))?
+        h.save_text(entry.identifier, "Manually edited", .None)?
+        let reply = h.add_reply(entry.identifier, "Polish", "Saved reply", "synthetic-model")?
+        h.save_text(entry.identifier, "Edited reply", .Some(reply.identifier))?
+        assert h.replies(entry.identifier)?[0].text == "Edited reply"
+        let note = h.note_path(entry.identifier)?
+        let text = std.sys.Fs.read_text(note)?
+        assert text == "# Dictation\n\nNote: `${entry.identifier}`\n\n## Dictation\n\nManually edited\n\n## Original recognition\n\nOriginal\n\n## Saved reply\n\nEdited reply\n"
+        assert mode_of(note)? == 0o600
+        h.delete(entry.identifier)?
+        assert !std.sys.Fs.exists(note)?
+        assert (try h.add_reply(entry.identifier, "Late", "Cannot resurrect", "synthetic-model")).is_err()
+        assert (try h.save_text(entry.identifier, "Cannot resurrect", .None)).is_err()
+        assert (try h.save_text(entry.identifier, "Cannot resurrect", .Some(reply.identifier))) == .Err(Error.NotFound)
+        assert (try h.find(entry.identifier)) == .Err(Error.NotFound)
+        assert count(mut h, "conversation_sources")? == 0 && count(mut h, "conversation_rewrites")? == 0
+    }
+}
+
+test "a full conversation refuses more and stays whole" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let h = History.open("${folder.path()}/history.sqlite3")?
+        defer History.close(move h)
+        let first = h.add(dictation("First", "First prepared"))?
+        let second = h.add(dictation("Second", "Second prepared"))?
+        let full = ""
+        for _ in 0..MAX_CONVERSATION_CHARACTERS { full.push("🙂") }
+        h.save_text(first.identifier, full, .None)?
+        full.push("🙂")
+        assert (try h.save_text(first.identifier, full, .None)) == .Err(invalid("A document must fit within 120,000 characters."))
+        assert (try h.merge(first.identifier, second.identifier)) == .Err(invalid("The combined conversation exceeds 120,000 characters. Both chats are unchanged."))
+        assert (try h.append_recording(first.identifier, second)) == .Err(invalid("This conversation is full. The new recording remains in History."))
+        assert h.continuations(first.identifier)?.is_empty()
+        assert h.search("", 80, .Some(first.identifier.clone()))? == [second.clone()]
+        h.save_text(first.identifier, "First edited", .None)?
+        let _ = h.merge(first.identifier, second.identifier)?
+        assert (try h.merge(first.identifier, second.identifier)).is_err() && (try h.merge(second.identifier, first.identifier)).is_err()
+        assert h.search("", 80, .None)?.len() == 1 && h.find(second.identifier)? == second
+        h.delete(first.identifier)?
+        for table in ["transcription_history", "conversation_sources", "conversation_rewrites", "recording_continuations"] { assert count(mut h, table)? == 0 }
+    }
+}
+
+test "retained sound follows the choice made for it" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let root = std.sys.Fs.resolve(folder.path())?
+        let h = History.open("$root/history.sqlite3")?
+        defer History.close(move h)
+        std.sys.Fs.create_dir("$root/recordings")?
+        let audio = "$root/recordings/capture.wav"
+        std.sys.write_text(audio, "synthetic recovery bytes")?
+        let entry = h.add(NewEntry { retained_audio_path: .Some(audio.clone()), audio_retention_policy: .Some("always"), ..dictation("", "") })?
+        assert h.retained_audio(entry.identifier)? == audio
+        let retry = h.mark_retry_ready(entry.identifier, Retry {
+            raw_text: "Recovered recognition", delivered_text: "Recovered text", language_code: "eng",
+            transcription_id: .Some("synthetic-retry"), retain_audio: true, recognition_ms: .Some(43), recognition_route: "managed-local-retry",
+        })?
+        assert retry.delivery_outcome == "retry-ready" && retry.recognition_ms == .Some(43) && retry.raw_text == "Recovered recognition"
+        let _ = h.mark_delivered(entry.identifier, "Accepted", "copied", true, .Some(8))?
+        assert std.sys.Fs.exists(audio)?
+        let delivered = h.mark_delivered(entry.identifier, "Accepted", "copied", false, .None)?
+        assert !std.sys.Fs.exists(audio)?
+        assert delivered.retained_audio_path == .None && delivered.delivery_ms == .Some(8)
+        assert (try h.retained_audio(entry.identifier)) == .Err(invalid("History entry has no retained audio"))
+    }
+}
+
+test "a stored path outside the managed folder never reaches another file" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let root = folder.path().clone()
+        let h = History.open("$root/private/history.sqlite3")?
+        defer History.close(move h)
+        let outside = "$root/unrelated.wav"
+        std.sys.write_text(outside, "unrelated private bytes")?
+        std.sys.Fs.create_dir("$root/private/recordings")?
+        std.sys.Fs.symlink(outside, "$root/private/recordings/linked.wav")?
+        for path in [outside.clone(), "$root/private/recordings/linked.wav", "$root/private/recordings/../../unrelated.wav", ""] {
+            let entry = h.add(NewEntry { retained_audio_path: .Some(path.clone()), ..dictation("Raw", "Prepared") })?
+            let refused = invalid("Refusing to access history audio outside the managed recordings directory")
+            assert (try h.retained_audio(entry.identifier)) == .Err(refused)
+            assert (try h.delete(entry.identifier)).is_err()
+            assert h.find(entry.identifier)? == entry
+            assert std.sys.Fs.read_text(outside)? == "unrelated private bytes"
+        }
+    }
+}
+
+test "clean-up goes by the newest recording and leaves active conversations alone" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let h = History.open("${folder.path()}/history.sqlite3")?
+        defer History.close(move h)
+        let parent = h.add(dictation("Old conversation", "Old conversation"))?.identifier
+        let segment = h.add(dictation("New segment", "New segment"))?
+        let _ = h.append_recording(parent, segment)?
+        let _ = h.add_reply(parent, "Polish", "Saved reply", "synthetic-model")?
+        // Releases before the offset was written stored plain UTC.
+        set_created(mut h, parent, "2026-09-01T10:00:00")?
+        set_created(mut h, segment.identifier, "2026-09-29T10:00:00+00:00")?
+        let now = std.time.parse_rfc3339("2026-09-30T12:00:00Z")?
+        assert h.prune(7, [], now)? == 0
+        set_created(mut h, segment.identifier, "2026-09-02T10:00:00+00:00")?
+        assert h.prune(0, [], now)? == 0
+        assert h.prune(7, [segment.identifier.clone()], now)? == 0
+        assert (try h.prune(std.i64.MAX, [], now)) == .Err(invalid("History retention interval is too large"))
+        assert h.prune(7, [], now)? == 2
+        assert h.recent(100)?.is_empty() && count(mut h, "conversation_sources")? == 0 && count(mut h, "conversation_rewrites")? == 0
+    }
+}
+
+test "the JSON export has the provenance and only the owner can read it" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let root = folder.path().clone()
+        let h = History.open("$root/history.sqlite3")?
+        defer History.close(move h)
+        let entry = h.add(NewEntry {
+            recognition_route: .Some("scribe-v2-batch"), recognition_fallback_reason: .Some("realtime-stream-failed"),
+            recognition_ms: .Some(123), delivery_ms: .Some(7), ..dictation("Raw český text", "Delivered český text")
+        })?
+        h.save_text(entry.identifier, "Working text", .None)?
+        let reply = h.add_reply(entry.identifier, "Polish", "Reply", "synthetic-model")?
+        let path = h.export(entry.identifier, "$root/exports", .Json)?
+        let text = std.sys.Fs.read_text(path)?
+        assert std.json.decode<Entry>(text)? == entry
+        let document = std.json.Value.parse(text)?
+        assert document.get("working_source")?.as_str() == .Some("Working text")
+        assert std.json.decode<Reply>(document.get("rewrites")?.at(0)?.encode())? == reply
+        assert document.get("recording_segments")?.len() == 0
+        assert document.get("title")?.is_null()
+        assert mode_of(path)? == 0o600 && mode_of("$root/exports")? == 0o700
+        assert path.starts_with("$root/exports/mluva-20") && path.ends_with("-${entry.identifier[0..8]}.json")
+    }
+}
+
+/// Runs Python's own SQLite on `path` and returns what the script prints.
+priv fn python(path: str, code: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("python3")
+    command.args = ["-c", "import sqlite3, sys\ndb = sqlite3.connect(sys.argv[1])\n$code\ndb.commit()", path.clone()]
+    std.sys.Process.run(command)?.stdout
+}
+
+test "the present app's SQLite and this package read each other's files" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let path = "${folder.path()}/history.sqlite3"
+        let h = History.open(path)?
+        let entry = try h.add(dictation("Příliš žluťoučký", "Hotovo"))
+        History.close(move h)
+        let identifier = entry?.identifier
+        assert python(path, "print(db.execute('PRAGMA integrity_check').fetchone()[0], db.execute('PRAGMA foreign_key_check').fetchall(), *db.execute('SELECT identifier, raw_text FROM transcription_history').fetchone())")?
+            == "ok [] $identifier Příliš žluťoučký\n"
+        let _ = python(path, "db.execute(\"UPDATE transcription_history SET title = 'From SQLite'\")\ndb.execute(\"INSERT INTO conversation_sources VALUES (?, 'edited elsewhere')\", ('$identifier',))")?
+        let again = History.open(path)?
+        defer History.close(move again)
+        let changed = again.find(identifier)?
+        assert changed.title == .Some("From SQLite") && again.working_text(changed)? == "edited elsewhere"
+    }
+}
+
+test "a worker thread can own the database" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let path = "${folder.path()}/history.sqlite3"
+        let worker = scope {
+            let task = fork { store_one(path)? }
+            std.tasks.Task.join(move task)
+        }
+        assert worker == .Ok("Spoken on a worker")
+    }
+}
+
+priv fn store_one(path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let h = History.open(path)?
+    defer History.close(move h)
+    let entry = h.add(dictation("Spoken on a worker", "Done"))?
+    h.find(entry.identifier)?.raw_text
+}

@@ -1,0 +1,78 @@
+/// The few calls through which the rest of the package reaches SQLite.
+namespace store
+
+/// Opens or creates an owner-only database that waits five seconds for another user of the file.
+priv fn open_database(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { Error } {
+    private_folder(folder_of(path))?
+    // Made here rather than by the engine, so that nobody else can read it even for a moment.
+    set_mode(path, .ReadWriteCreate, 0o600)?
+    let db = bsqlite.Database.open_rw(path) catch { e => fail database(e) }
+    db.set_busy_timeout(std.time.seconds(5))
+    db
+}
+
+priv fn database(e: bsqlite.Error) -> Error { .Database(bsqlite.error_text(e)) }
+
+/// Runs one statement and returns how many rows it changed.
+priv fn run(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { Error } {
+    db.exec_params(sql, params) catch { e => fail database(e) }
+}
+
+/// Runs statements that take no values.
+priv fn script(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec(sql) catch { e => fail database(e) }
+}
+
+priv fn query(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+    db.query_params(sql, params) catch { e => fail database(e) }
+}
+
+/// The first column of the first row, when there is one.
+priv fn one_text(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    text_or_null(query(mut db, sql, params)?, 0, 0)
+}
+
+/// Rows of two texts, the first of which names the second.
+priv fn text_pairs(mut db: bsqlite.Database, sql: str) -> Map<str, str> needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut db, sql, [])?
+    let result = Map.new<str, str>()
+    for row in 0..rows.len() { result.insert(text_at(rows, row, 0), text_at(rows, row, 1)) }
+    result
+}
+
+/// The column names of a table.
+priv fn columns_of(mut db: bsqlite.Database, table: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut db, "PRAGMA table_info($table)", [])?
+    let names: Vec<str> = []
+    for row in 0..rows.len() { names.push(text_at(rows, row, 1)) }
+    names
+}
+
+/// Starts a change of several statements; `finish` ends it.
+priv fn begin(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } { script(mut db, "BEGIN IMMEDIATE")? }
+
+/// Keeps the change when `outcome` is good and undoes all of it otherwise.
+priv fn finish<T>(mut db: bsqlite.Database, move outcome: Result<T, Error>) -> T needs { std.sys.Fs } fails { Error } {
+    match move outcome {
+        .Ok(value) => {
+            script(mut db, "COMMIT")?
+            value
+        }
+        .Err(e) => {
+            let _ = try db.exec("ROLLBACK")
+            fail e
+        }
+    }
+}
+
+priv fn text(value: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(value) }
+priv fn maybe(value: Option<str>) -> bsqlite.OwnedVal { match value { .Some(found) => text(found), .None => .Null } }
+priv fn number(value: Option<i64>) -> bsqlite.OwnedVal { match value { .Some(found) => .Int(found), .None => .Null } }
+
+priv fn text_or_null(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> {
+    match rows.cell(row, column) { .Some(cell) => cell.as_str(), .None => .None }
+}
+priv fn text_at(rows: bsqlite.RowSet, row: u64, column: u64) -> str { text_or_null(rows, row, column) ?? "" }
+priv fn number_or_null(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<i64> {
+    match rows.cell(row, column) { .Some(cell) => cell.as_i64(), .None => .None }
+}

@@ -1,18 +1,856 @@
-/// Placeholder for the text editor: shows the text.
-namespace mluva.editor
+/// The text editor: Markdown source with its styles shown in place. Text and undo live in a `ui.doc.Document`;
+/// `rows.blood`-like wrapping is done here in whole character cells, because the font is monospaced. A wide
+/// it wraps in whole character cells, because the font is monospaced. A wide character takes two cells,
+/// as in a terminal, so wrapping and clicks need no text measuring.
 
-pub struct State { text: str = "" }
+priv const SIZE: f32 = 14.6
+const LINE: f32 = 20.0
+const LEFT: f32 = 2.0
+/// Holds the scroll bar, so text never runs under it.
+const RIGHT: f32 = 16.0
+const ABOVE: f32 = 4.0
+const BELOW: f32 = 12.0
+/// The present app shows a document with more styled stretches than this as plain text.
+priv const MAX_SPANS: u64 = 2_048
+priv const HISTORY: ui.doc.HistoryLimit = ui.doc.HistoryLimit { edits: 4_096, bytes: 16_777_216 }
+/// The caret stops blinking after this many half-seconds without input.
+priv const MAX_BEATS: u64 = 20
 
-pub enum Msg { Nothing }
+// How a character looks, one bit each.
+const SYNTAX: u32 = 1
+const HEADING: u32 = 2
+const STRONG: u32 = 4
+const SLANTED: u32 = 8
+const CODE: u32 = 16
+const CHANGED: u32 = 32
+const FRESH: u32 = 64
 
-pub fn State.of(text: str) -> State { State { text: text.clone() } }
+/// A stretch of bytes and what is special about it.
+@derive(Copy, Eq, Show)
+pub struct Mark { start: u64, end: u64, look: u32 }
 
-pub fn State.words(s: State) -> str { s.text.clone() }
+/// Edits of the same kind in a row are undone together.
+@derive(Copy, Eq)
+enum Run { Other, Typing, Erasing }
 
-pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, hint: str) {
-    v.scroll("editor", ui.Box.fill()) { mut v =>
-        if s.text.len() == 0 { mluva.look.text(mut v, l, "hint", hint, .Quiet) } else { mluva.look.text(mut v, l, "text", s.text, .Body) }
+/// What one drag of the mouse selects.
+@derive(Copy, Eq)
+enum Unit { Letter, Word, Line }
+
+/// What the pressed mouse button holds.
+@derive(Copy, Eq)
+enum Hold { Nothing, Text { unit: Unit, from: u64, to: u64 }, Thumb { grab: f32 } }
+
+@derive(Copy, Eq, Show)
+enum Step { Left, Right, WordLeft, WordRight, Up, Down, PageUp, PageDown, RowStart, RowEnd, Start, End }
+
+@derive(Copy, Eq, Show)
+enum Act { Go { step: Step, extend: bool }, Erase(Step), Enter, Space, All, Copy, Cut, Paste, Undo, Redo }
+
+pub struct State {
+    doc: ui.doc.Document = ui.doc.Document.new("", HISTORY)
+    /// Where each shown row starts, in bytes of `source`.
+    rows: Vec<u64> = [0]
+    marks: Vec<Mark> = []
+    anchor: u64 = 0
+    caret: u64 = 0
+    /// The caret stands at the end of a wrapped row, not at the start of the next one.
+    upstream: bool = false
+    /// The column that Up and Down try to keep.
+    goal: Option<f32> = .None
+    top: f32 = 0.0
+    /// Where the editor was last seen in the window. The first picture has to guess.
+    place: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 700.0, h: 600.0 }
+    cell: f32 = 8.76
+    /// Unfinished input from a dead key or an input method, and the text with it in place.
+    pending: str = ""
+    pending_caret: u64 = 0
+    shown: str = ""
+    focused: bool = false
+    lit: bool = true
+    still: bool = false
+    beats: u64 = 0
+    hold: Hold = .Nothing
+    run: Run = .Other
+    /// How many document edits each undo and each redo takes back.
+    undos: Vec<u64> = []
+    redos: Vec<u64> = []
+    fades: Vec<Mark> = []
+    fade_round: u64 = 0
+    copied: Option<str> = .None
+    paste_wanted: bool = false
+}
+
+pub enum Msg {
+    Input { event: ui.InputEvent, cell: f32 }
+    /// Half a second passed; send it while `State.blinks` holds.
+    Blink
+}
+
+pub fn State.of(text: str) -> State {
+    let s = State {}
+    s.open(text)
+    s
+}
+
+/// Shows another text from its start, with an empty history, in the same place of the window.
+pub fn State.open(mut s: State, text: str) {
+    s = State { place: s.place, cell: s.cell, focused: s.focused, fade_round: s.fade_round, doc: ui.doc.Document.new(text.clone(), HISTORY) }
+    s.rows = wrap(text, 0, s.columns())
+    s.restyle()
+}
+
+pub fn State.words(s: State) -> str { s.doc.to_str() }
+
+/// Grows with every change of the text, whoever made it.
+pub fn State.revision(s: State) -> u64 { s.doc.rev() }
+
+/// Text that copy or cut wants on the clipboard; it is handed out once.
+pub fn State.take_copy(mut s: State) -> Option<str> { std.mem.replace(mut s.copied, .None) }
+
+/// Whether paste was pressed since the last call. Answer with `State.paste`.
+pub fn State.take_paste(mut s: State) -> bool { std.mem.replace(mut s.paste_wanted, false) }
+
+/// Whether the caret needs `Msg.Blink` every half second.
+pub fn State.blinks(s: State) -> bool { s.focused && s.beats < MAX_BEATS }
+
+/// Where the caret is in the window while the editor has the keyboard, for an input method's own window.
+pub fn State.caret_area(s: State) -> Option<ui.Rect> {
+    if !s.focused { return .None }
+    let at = s.caret + s.pending_caret
+    let row = s.row_of(at)
+    .Some(ui.Rect { x: s.place.x + LEFT + s.column(row, at).to_f32() * s.cell, y: s.place.y + s.row_y(row), w: 1.5, h: LINE })
+}
+
+/// Where the last frame of window `win` put the node `id`.
+pub fn find<Win: std.Eq, M>(mut r: ui.app.Runner<Win, M>, win: Win, id: ui.Id) -> Option<ui.Rect> {
+    let slot = r.find_slot(win)?
+    let .Some(w) = r.take_slot(slot) else { return .None }
+    let place = w.session.scene.rect_of(id)
+    r.restore_slot(slot, move w)
+    place
+}
+
+/// Tells the editor where it is in the window. True when it has to be drawn again.
+pub fn State.resize(mut s: State, place: ui.Rect) -> bool { s.fit(place, s.cell) }
+
+fn State.fit(mut s: State, place: ui.Rect, cell: f32) -> bool {
+    if (place == s.place && cell == s.cell) || place.w <= 0.0 || cell <= 0.0 { return false }
+    let columns = s.columns()
+    let seen = s.first_seen()
+    let changed = place.w != s.place.w || place.h != s.place.h || cell != s.cell
+    s.place = place
+    s.cell = cell
+    if s.columns() != columns { s.rows = wrap(s.source(), 0, s.columns()) }
+    s.scroll_back(seen)
+    changed
+}
+
+// ---- Rows ----
+
+/// The end of the character at `at` and how many cells it takes. A character here is all that one arrow key passes.
+fn character(text: str, at: u64) -> (u64, u64) {
+    let b = text.byte(at)
+    if b < 128 && b != 13 && (at + 1 == text.len() || text.byte(at + 1) < 128) {
+        return (at + 1, if b >= 32 { 1 } else if b == 9 { 4 } else { 0 })
+    }
+    let next = std.text.next_grapheme(text, at)
+    (next, if b < 32 { 0 } else { std.text.str_width_range(text, at, next) })
+}
+
+fn before(text: str, at: u64) -> u64 { if at == 0 { 0 } else { std.text.prev_grapheme(text, at) } }
+
+fn after(text: str, at: u64) -> u64 { if at >= text.len() { text.len() } else { std.text.next_grapheme(text, at) } }
+
+/// Where the row after the one that starts at `from` starts, or the end of the text. A row breaks after spaces
+/// and hyphens and beside wide characters; a word longer than a row is cut. Spaces may hang over the edge.
+fn row_end(text: str, from: u64, columns: u64) -> u64 {
+    let at = from
+    let used: u64 = 0
+    let cut = from
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == 10 { return at + 1 }
+        let (next, cells) = character(text, at)
+        if b == 13 && text.byte(next - 1) == 10 { return next }
+        let blank = b == 32 || b == 9
+        if !blank && used + cells > columns && at > from { return if cells == 2 || cut == from { at } else { cut } }
+        used += cells
+        if blank || cells == 2 || (b == 45 && next - from > 1) { cut = next }
+        at = next
+    }
+    at
+}
+
+priv fn ends_line(text: str, at: u64) -> bool { at > 0 && text.byte(at - 1) == 10 }
+
+/// The starts of all rows from the row start `from` on.
+fn wrap(text: str, from: u64, columns: u64) -> Vec<u64> {
+    let rows: Vec<u64> = [from]
+    let at = from
+    while at < text.len() {
+        at = row_end(text, at, columns)
+        if at < text.len() || ends_line(text, at) { rows.push(at) }
+    }
+    rows
+}
+
+fn State.columns(s: State) -> u64 { std.num.max(((s.place.w - LEFT - RIGHT) / s.cell).to_u64(), 4) }
+
+/// The text as it is shown, with unfinished input in it.
+fn State.source(s: State) -> view str from { s } { if s.pending.is_empty() { s.doc.text() } else { s.shown } }
+
+/// Wraps again after `inserted` bytes replaced `deleted` bytes at `at`; it stops where the old rows fit again.
+fn State.reflow(mut s: State, at: u64, deleted: u64, inserted: u64) {
+    let old = std.mem.take(mut s.rows)
+    let text = s.source()
+    let columns = s.columns()
+    let first = std.slice.partition_point(old, { start => start <= at }) - 1
+    // A shorter first word may fit the row above, so start above the word that changed.
+    while first > 0 && !ends_line(text, old[first]) {
+        first -= 1
+        if std.bytes.count_byte(text[old[first]..std.num.min(at, old[first + 1])], 32) > 0 { break }
+    }
+    let rows = old.view_of()[0..first + 1].to_vec()
+    let from = old[first]
+    let rest = first + 1
+    while from < text.len() {
+        from = row_end(text, from, columns)
+        if from == text.len() && !ends_line(text, from) { break }
+        while rest < old.len() && (old[rest] < at + deleted || old[rest] - deleted + inserted < from) { rest += 1 }
+        if from >= at + inserted && rest < old.len() && old[rest] - deleted + inserted == from {
+            for i in rest..old.len() { rows.push(old[i] - deleted + inserted) }
+            break
+        }
+        rows.push(from)
+    }
+    s.rows = move rows
+}
+
+/// Whether `row` follows a wrap and not a line end.
+fn State.wrapped(s: State, row: u64) -> bool { row > 0 && !ends_line(s.source(), s.rows[row]) }
+
+fn State.row_of(s: State, at: u64) -> u64 {
+    let row = std.slice.partition_point(s.rows, { start => start <= at }) - 1
+    if s.upstream && s.rows[row] == at && s.wrapped(row) { row - 1 } else { row }
+}
+
+/// Where the text of `row` ends, before its line end.
+fn State.row_stop(s: State, row: u64) -> u64 {
+    if row + 1 >= s.rows.len() { return s.source().len() }
+    let end = s.rows[row + 1]
+    if !ends_line(s.source(), end) { return end }
+    if end >= s.rows[row] + 2 && s.source().byte(end - 2) == 13 { end - 2 } else { end - 1 }
+}
+
+/// How many cells stand before `at` in `row`.
+fn State.column(s: State, row: u64, at: u64) -> u64 {
+    let cells: u64 = 0
+    let i = s.rows[row]
+    while i < at {
+        let (next, wide) = character(s.source(), i)
+        cells += wide
+        i = next
+    }
+    cells
+}
+
+/// The place between two characters of `row` nearest to `column`.
+fn State.nearest(s: State, row: u64, column: f32) -> u64 {
+    let stop = s.row_stop(row)
+    let at = s.rows[row]
+    let left: f32 = 0.0
+    while at < stop {
+        let (next, cells) = character(s.source(), at)
+        let wide = cells.to_f32()
+        if column < left + wide / 2.0 { return at }
+        left += wide
+        at = next
+    }
+    at
+}
+
+// ---- Scrolling ----
+
+fn State.row_y(s: State, row: u64) -> f32 { ABOVE + row.to_f32() * LINE - s.top }
+
+fn State.height(s: State) -> f32 { ABOVE + s.rows.len().to_f32() * LINE + BELOW }
+
+fn State.lowest(s: State) -> f32 { std.num.max(s.height() - s.place.h, 0.0) }
+
+fn State.scroll(mut s: State, top: f32) { s.top = std.num.clamp(top, 0.0, s.lowest()) }
+
+/// The first row in sight as a place in the text, and how far it is scrolled past the edge.
+fn State.first_seen(s: State) -> (u64, f32) {
+    let row = std.num.min((s.top / LINE).to_u64(), s.rows.len() - 1)
+    (s.rows[row], s.top - row.to_f32() * LINE)
+}
+
+fn State.scroll_back(mut s: State, seen: (u64, f32)) {
+    let row = std.slice.partition_point(s.rows, { start => start <= seen.0 }) - 1
+    s.scroll(row.to_f32() * LINE + seen.1)
+}
+
+/// Scrolls just far enough to show the caret.
+fn State.reveal(mut s: State) {
+    let row = s.row_of(s.caret + s.pending_caret)
+    let y = ABOVE + row.to_f32() * LINE
+    if y - ABOVE < s.top { s.scroll(y - ABOVE) } else if y + LINE + BELOW > s.top + s.place.h { s.scroll(y + LINE + BELOW - s.place.h) } else { s.scroll(s.top) }
+}
+
+/// The scroll bar's thumb: its top and height, when there is something to scroll.
+fn State.thumb(s: State) -> Option<(f32, f32)> {
+    let lowest = s.lowest()
+    if lowest < 1.0 { return .None }
+    let tall = std.num.min(std.num.max(s.place.h * s.place.h / s.height(), 28.0), s.place.h)
+    .Some((s.top / lowest * (s.place.h - tall), tall))
+}
+
+// ---- Words ----
+
+@derive(Copy, Eq)
+priv enum Class { Blank, Word, Mark }
+
+priv fn code_at(text: str, at: u64) -> u32 { std.text.decode_char(text, at).ch }
+
+priv fn plain_class(text: str, at: u64) -> Class {
+    let code = code_at(text, at)
+    if words.whitespace(code) { .Blank } else if words.word_character(code) { .Word } else { .Mark }
+}
+
+/// An apostrophe between letters belongs to the word.
+priv fn class_at(text: str, at: u64) -> Class {
+    let code = code_at(text, at)
+    if (code == 39 || code == 0x2019) && at > 0 && after(text, at) < text.len()
+        && plain_class(text, before(text, at)) is .Word && plain_class(text, after(text, at)) is .Word { return .Word }
+    plain_class(text, at)
+}
+
+/// The end of the word at or after `at`.
+fn word_right(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && !(class_at(text, i) is .Word) { i = after(text, i) }
+    while i < text.len() && class_at(text, i) is .Word { i = after(text, i) }
+    i
+}
+
+/// The start of the word before `at`.
+fn word_left(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && !(class_at(text, before(text, i)) is .Word) { i = before(text, i) }
+    while i > 0 && class_at(text, before(text, i)) is .Word { i = before(text, i) }
+    i
+}
+
+/// What a double click at `at` selects: the word, the spaces or the signs there, within the line.
+fn word_around(text: str, at: u64) -> (u64, u64) {
+    let from = if at < text.len() && text.byte(at) != 10 { at } else { before(text, at) }
+    if from >= text.len() || text.byte(from) == 10 { return (at, at) }
+    let class = class_at(text, from)
+    let start = from
+    while start > 0 && !ends_line(text, start) && class_at(text, before(text, start)) == class { start = before(text, start) }
+    let end = after(text, from)
+    while end < text.len() && !(text.byte(end) is 10 | 13) && class_at(text, end) == class { end = after(text, end) }
+    (start, end)
+}
+
+/// What a triple click selects: the line with its line end.
+fn line_around(text: str, at: u64) -> (u64, u64) {
+    let start = at
+    while start > 0 && !ends_line(text, start) { start -= 1 }
+    (start, (try text.find_from("\n", at)).ok().map({ found => found + 1 }) ?? text.len())
+}
+
+// ---- Editing ----
+
+fn State.from(s: State) -> u64 { std.num.min(s.anchor, s.caret) }
+
+fn State.to(s: State) -> u64 { std.num.max(s.anchor, s.caret) }
+
+/// Makes the caret's new place known: it is lit, and the next typing starts a new undo step.
+fn State.put(mut s: State, at: u64, extend: bool) {
+    s.caret = at
+    if !extend { s.anchor = at }
+    s.upstream = false
+    s.goal = .None
+    s.run = .Other
+}
+
+fn State.restyle(mut s: State) {
+    s.marks = styles(s.source())
+}
+
+/// The Markdown styles of `text`, in bytes.
+fn styles(text: str) -> Vec<Mark> {
+    let spans = words.markdown_spans(text)
+    if spans.is_empty() || spans.len() > MAX_SPANS { return [] }
+    let bytes: Vec<u64> = []
+    if !std.text.is_ascii(text) {
+        for at in 0..text.len() { if text.is_char_boundary(at) { bytes.push(at) } }
+        bytes.push(text.len())
+    }
+    let marks: Vec<Mark> = []
+    for span in spans {
+        let look = match span.style {
+            .Syntax => SYNTAX
+            .Heading { .. } => HEADING
+            .Strong => STRONG
+            .Em | .Quote => SLANTED
+            .Code => CODE
+            .List => 0
+        }
+        if look == 0 || span.start >= span.end { continue }
+        marks.push(if bytes.is_empty() { Mark { start: span.start, end: span.end, look } } else { Mark { start: bytes[span.start], end: bytes[span.end], look } })
+    }
+    marks
+}
+
+/// Applies one edit to the text and its rows; styles follow at the end of the whole action.
+priv fn State.apply(mut s: State, edit: ui.doc.Edit) -> Option<ui.doc.EditDelta> {
+    let base = s.doc.rev()
+    let delta = s.doc.apply(base, edit)?
+    s.reflow(delta.at, delta.deleted_len, delta.inserted_len)
+    .Some(delta)
+}
+
+/// Puts `text` in place of `start..end` as the user's own edit.
+fn State.replace(mut s: State, start: u64, end: u64, text: str, run: Run) {
+    let joins = run != .Other && run == s.run && !s.undos.is_empty() && !(run is .Typing && starts_word(s.doc.text(), start, text))
+    if s.apply(.Replace { selection: ui.doc.Selection { anchor: start, caret: end }, text: text.clone() }) is .Some(delta) {
+        s.redos.clear()
+        if joins { s.undos[s.undos.len() - 1] += 1 } else { s.undos.push(1) }
+        s.put(s.doc.last_caret() ?? delta.at + delta.inserted_len, false)
+        s.restyle()
+    } else {
+        s.put(end, false)
+    }
+    s.run = run
+    s.reveal()
+}
+
+/// Whether typing `text` at `at` begins a word, so that undo takes back a word at a time.
+priv fn starts_word(old: str, at: u64, text: str) -> bool {
+    at > 0 && old.byte(at - 1) is 32 | 10 && !text.is_empty() && !(text.byte(0) is 32 | 10)
+}
+
+priv fn State.insert(mut s: State, text: str, run: Run) {
+    s.compose("", 0)
+    s.replace(s.from(), s.to(), text, run)
+}
+
+/// Puts clipboard text at the caret, with plain line ends.
+pub fn State.paste(mut s: State, text: str) {
+    if text.is_empty() { return }
+    s.fades.clear()
+    s.insert(text.replace("\r\n", "\n"), .Other)
+}
+
+priv fn State.travel(mut s: State, back: bool) {
+    let taken = if back { s.undos.try_pop() } else { s.redos.try_pop() }
+    let count = taken ?? return
+    for _i in 0..count {
+        if s.apply(if back { .Undo } else { .Redo }) is .None { break }
+        s.put(s.doc.last_caret() ?? s.caret, false)
+    }
+    if back { s.redos.push(count) } else { s.undos.push(count) }
+    s.restyle()
+    s.reveal()
+}
+
+/// Shows unfinished input at the caret; an empty `text` takes it away again.
+fn State.compose(mut s: State, text: str, caret: u64) {
+    if s.pending.is_empty() && text.is_empty() { return }
+    if !text.is_empty() && s.anchor != s.caret { s.replace(s.from(), s.to(), "", .Other) }
+    let old = s.pending.len()
+    s.pending = text.clone()
+    s.pending_caret = text.floor_char_boundary(std.num.min(caret, text.len()))
+    s.shown = if text.is_empty() { "" } else { "${s.doc.text()[0..s.caret]}$text${s.doc.text()[s.caret..s.doc.len()]}" }
+    s.reflow(s.caret, old, text.len())
+    s.restyle()
+}
+
+/// Replaces the text with a newer recognition. The caret, the selection and the lines in sight stay with their words,
+/// unless the end was in sight after scrolling; then it stays in sight. Only words that differ fade in.
+pub fn State.follow(mut s: State, text: str) {
+    s.compose("", 0)
+    if s.doc.text() == text { return }
+    let at_end = s.top > 0.0 && s.top >= s.lowest() - 24.0
+    let seen = s.first_seen()
+    let changes = words.changes(s.doc.text(), text)
+    let before = s.doc.rev()
+    for back in 0..changes.len() {
+        let c = changes[changes.len() - 1 - back]
+        s.move_with(c.old_start, c.old_end, text[c.new_start..c.new_end], mut seen)
+    }
+    // A change next to a combining mark takes the whole letter with it; then the texts can still differ.
+    if s.doc.text() != text { s.move_with(0, s.doc.len(), text, mut seen) }
+    s.redos.clear()
+    s.undos.push(s.doc.rev() - before)
+    s.fades.clear()
+    s.fade_round += 1
+    for c in changes { if c.new_start < c.new_end { s.fades.push(Mark { start: c.new_start, end: c.new_end, look: if c.old_start == c.old_end { FRESH } else { CHANGED } }) } }
+    s.hold = .Nothing
+    s.upstream = false
+    s.goal = .None
+    s.run = .Other
+    s.restyle()
+    if at_end { s.scroll(s.lowest()) } else { s.scroll_back(seen) }
+}
+
+priv fn State.move_with(mut s: State, start: u64, end: u64, text: str, mut seen: (u64, f32)) {
+    let .Some(delta) = s.apply(.Replace { selection: ui.doc.Selection { anchor: start, caret: end }, text: text.clone() }) else { return }
+    s.anchor = ui.doc.snap(s.doc.text(), ui.doc.map_offset_biased(s.anchor, delta, .Before), .Before)
+    s.caret = ui.doc.snap(s.doc.text(), ui.doc.map_offset_biased(s.caret, delta, .Before), .Before)
+    seen.0 = ui.doc.map_offset_biased(seen.0, delta, .Before)
+}
+
+// ---- Keyboard ----
+
+/// What a key does here. Other keys stay with the window. `cmd` is Ctrl on Linux and Command on a Mac.
+fn act(key: ui.KeyIn, mods: ui.Mods) -> Option<Act> {
+    let word = mods.cmd || mods.opt
+    let extend = mods.shift
+    let step: Step = match key {
+        .Left => if word { .WordLeft } else { .Left }
+        .Right => if word { .WordRight } else { .Right }
+        .Up => .Up
+        .Down => .Down
+        .PageUp => .PageUp
+        .PageDown => .PageDown
+        .Home => if mods.cmd { .Start } else { .RowStart }
+        .End => if mods.cmd { .End } else { .RowEnd }
+        .Backspace => return .Some(.Erase(if word { .WordLeft } else { .Left }))
+        .Delete => return .Some(if extend { .Cut } else { .Erase(if word { .WordRight } else { .Right }) })
+        .Insert => return if mods.cmd { .Some(.Copy) } else if extend { .Some(.Paste) } else { .None }
+        .Enter => return if word { .None } else { .Some(.Enter) }
+        .Space => return if word { .None } else { .Some(.Space) }
+        .Char { ch } => return letter(ch, mods)
+        _ => return .None
+    }
+    .Some(.Go { step, extend })
+}
+
+priv fn letter(ch: u32, mods: ui.Mods) -> Option<Act> {
+    if !mods.cmd || mods.opt { return .None }
+    if mods.shift { return if ch is 'z' | 'Z' { .Some(.Redo) } else { .None } }
+    match ch {
+        'a' | 'A' => .Some(.All)
+        'c' | 'C' => .Some(.Copy)
+        'x' | 'X' => .Some(.Cut)
+        'v' | 'V' => .Some(.Paste)
+        'z' | 'Z' => .Some(.Undo)
+        'y' | 'Y' => .Some(.Redo)
+        _ => .None
     }
 }
 
-pub fn update(mut _s: State, move _m: Msg) {}
+fn State.do(mut s: State, a: Act) {
+    s.compose("", 0)
+    match a {
+        .Go { step, extend } => s.go(step, extend)
+        .Erase(step) => {
+            let from = s.from()
+            let to = s.to()
+            if from == to { if step is .Left | .WordLeft { from = s.target(step) } else { to = s.target(step) } }
+            if from < to { s.replace(from, to, "", if step is .Left { .Erasing } else { .Other }) }
+        }
+        .Enter => s.insert("\n", .Typing)
+        .Space => s.insert(" ", .Typing)
+        .All => {
+            s.put(s.doc.len(), false)
+            s.anchor = 0
+        }
+        .Copy | .Cut => {
+            if s.anchor == s.caret { return }
+            s.copied = .Some(s.doc.text()[s.from()..s.to()].clone())
+            if a is .Cut { s.replace(s.from(), s.to(), "", .Other) }
+        }
+        .Paste => s.paste_wanted = true
+        .Undo => s.travel(true)
+        .Redo => s.travel(false)
+    }
+}
+
+/// Where a sideways step or a jump from the caret ends.
+priv fn State.target(s: State, step: Step) -> u64 {
+    let text = s.doc.text()
+    match step {
+        .Left => before(text, s.caret)
+        .Right => after(text, s.caret)
+        .WordLeft => word_left(text, s.caret)
+        .WordRight => word_right(text, s.caret)
+        .RowStart => s.rows[s.row_of(s.caret)]
+        .RowEnd => s.row_stop(s.row_of(s.caret))
+        .Start => 0
+        _ => text.len()
+    }
+}
+
+fn State.go(mut s: State, step: Step, extend: bool) {
+    let page = std.num.max((s.place.h / LINE).to_i64() - 1, 1)
+    match step {
+        .Up => s.climb(-1, extend)
+        .Down => s.climb(1, extend)
+        .PageUp => s.climb(-page, extend)
+        .PageDown => s.climb(page, extend)
+        _ => {
+            let leaves = !extend && s.anchor != s.caret
+            let at = if leaves && step is .Left { s.from() } else if leaves && step is .Right { s.to() } else { s.target(step) }
+            s.put(at, extend)
+            s.upstream = step is .RowEnd
+        }
+    }
+    s.reveal()
+}
+
+/// Moves the caret by rows and keeps its column; past the first or last row it goes to the end of the text.
+priv fn State.climb(mut s: State, by: i64, extend: bool) {
+    let row = s.row_of(s.caret)
+    let goal = s.goal ?? s.column(row, s.caret).to_f32()
+    let to = row.to_i64() + by
+    let last = s.rows.len().to_i64() - 1
+    if (to < 0 && row == 0) || (to > last && row.to_i64() == last) {
+        s.put(if by < 0 { 0 } else { s.doc.len() }, extend)
+        return
+    }
+    s.stand(std.num.clamp(to, 0, last).to_u64(), goal, extend)
+    s.goal = .Some(goal)
+}
+
+/// Puts the caret in `row` near `column`. The end of a wrapped row belongs to that row.
+priv fn State.stand(mut s: State, row: u64, column: f32, extend: bool) {
+    let at = s.nearest(row, column)
+    s.put(at, extend)
+    s.upstream = row + 1 < s.rows.len() && s.rows[row + 1] == at && s.wrapped(row + 1)
+}
+
+// ---- Mouse ----
+
+priv fn State.row_at(s: State, y: f32) -> u64 { std.num.clamp(((y + s.top - ABOVE) / LINE).to_i64(), 0, s.rows.len().to_i64() - 1).to_u64() }
+
+fn State.press(mut s: State, x: f32, y: f32, clicks: u32, extend: bool) {
+    s.compose("", 0)
+    if x > s.place.w - RIGHT + 4.0 && s.thumb() is .Some((at, tall)) {
+        s.hold = .Thumb { grab: if y >= at && y < at + tall { y - at } else { tall / 2.0 } }
+        s.drag(x, y)
+        return
+    }
+    let column = (x - LEFT) / s.cell
+    let row = s.row_at(y)
+    s.stand(row, column, extend)
+    if extend || clicks <= 1 {
+        s.hold = .Text { unit: .Letter, from: s.anchor, to: s.anchor }
+        return
+    }
+    let text = s.doc.text()
+    let unit: Unit = if clicks == 2 { .Word } else { .Line }
+    let (from, to) = around(text, unit, s.under(row, column))
+    s.hold = .Text { unit, from, to }
+    s.anchor = from
+    s.caret = to
+    s.upstream = false
+}
+
+/// The character under the mouse, not the nearest gap.
+priv fn State.under(s: State, row: u64, column: f32) -> u64 { s.nearest(row, std.num.max(column - 0.5, 0.0)) }
+
+priv fn around(text: str, unit: Unit, at: u64) -> (u64, u64) {
+    match unit { .Letter => (at, at), .Word => word_around(text, at), .Line => line_around(text, at) }
+}
+
+fn State.drag(mut s: State, x: f32, y: f32) {
+    let hold = s.hold
+    match hold {
+        .Nothing => ()
+        .Thumb { grab } => if s.thumb() is .Some((_, tall)) { s.scroll((y - grab) / std.num.max(s.place.h - tall, 1.0) * s.lowest()) }
+        .Text { unit, from, to } => {
+            let row = s.row_at(y)
+            s.stand(row, (x - LEFT) / s.cell, true)
+            if unit != .Letter {
+                // Whole words or lines, always with the one that was clicked first.
+                let (start, end) = around(s.doc.text(), unit, s.under(row, (x - LEFT) / s.cell))
+                s.anchor = if start < from { to } else { from }
+                s.caret = if start < from { start } else { std.num.max(end, to) }
+                s.upstream = false
+            }
+            s.reveal()
+        }
+    }
+}
+
+// ---- Input ----
+
+/// Whether the editor takes this event; the window gets the others, such as its own shortcuts.
+fn State.wants(s: State, e: ui.InputEvent) -> bool {
+    match e.kind {
+        .Down { button, .. } => button is .Left
+        .Move | .Up { .. } | .Cancel => !(s.hold is .Nothing)
+        .Wheel { dy, .. } => dy != 0.0 && s.lowest() > 0.0
+        .Key { key, .. } => act(key, e.mods).is_some()
+        .Text { text } => !text.is_empty()
+        .Composing { .. } | .Focus | .Blur => true
+        _ => false
+    }
+}
+
+pub fn update(mut s: State, move m: Msg) {
+    match move m {
+        .Blink => {
+            if s.still { s.still = false } else { s.lit = !s.lit }
+            s.beats += 1
+            if s.beats >= MAX_BEATS { s.lit = true }
+        }
+        .Input { event, cell } => {
+            let _ = s.fit(event.rect, cell)
+            s.take(event)
+        }
+    }
+}
+
+fn State.take(mut s: State, e: ui.InputEvent) {
+    // What faded in is ordinary text from now on, so it does not fade again when it is scrolled into view.
+    s.fades.clear()
+    if e.kind is .Wheel { dy, .. } {
+        s.scroll(s.top + dy)
+        return
+    }
+    s.lit = true
+    s.still = true
+    s.beats = 0
+    match e.kind {
+        .Down { clicks, .. } => s.press(e.x, e.y, clicks, e.mods.shift)
+        .Move => s.drag(e.x, e.y)
+        .Up { .. } | .Cancel => s.hold = .Nothing
+        .Key { key, .. } => if act(key, e.mods) is .Some(a) { s.do(a) }
+        .Text { text } => s.insert(text, .Typing)
+        .Composing { text, caret } => {
+            s.compose(text, caret)
+            s.reveal()
+        }
+        .Focus => s.focused = true
+        .Blur => {
+            s.focused = false
+            s.hold = .Nothing
+            s.compose("", 0)
+        }
+        _ => ()
+    }
+}
+
+// ---- Drawing ----
+
+pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, hint: str) {
+    let ten = v.measure_text("MMMMMMMMMM", mluva.look.font(SIZE, mluva.look.REGULAR))
+    let cell = if ten > 0.0 { ten / 10.0 } else { s.cell }
+    let first = std.num.min((s.top / LINE).to_u64(), s.rows.len() - 1)
+    let end = std.num.min(first + (s.place.h / LINE).to_u64() + 2, s.rows.len())
+    let looks = s.looks(first, end)
+    let frame = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
+    v.stack("text", ui.Box { h: .Fill, style: frame }) { mut v =>
+        paint_marks(mut v, l, s, cell, first, end)
+        paint_rows(mut v, l, s, cell, first, end, looks, 0)
+        fade(mut v, l, s, cell, first, end, looks, "changed", CHANGED, 0.12)
+        fade(mut v, l, s, cell, first, end, looks, "fresh", FRESH, 0.22)
+        if s.source().is_empty() {
+            v.col("hint", ui.Box { pad: ui.Insets { left: LEFT, top: ABOVE, right: RIGHT, bottom: 0.0 } }) { mut v => mluva.look.text(mut v, l, "words", hint, .Quiet) }
+        }
+    }
+    v.on_input { move e => if s.wants(e) { .Send(.Input { event: move e, cell }) } else { .Pass } }
+}
+
+/// The look of every byte in the rows `first..end`.
+fn State.looks(s: State, first: u64, end: u64) -> Vec<u32> {
+    let from = s.rows[first]
+    let to = if end < s.rows.len() { s.rows[end] } else { s.source().len() }
+    let looks = Vec.filled<u32>(to - from, 0)
+    for marks in [s.marks.view_of(), s.fades.view_of()] {
+        for m in marks { for at in std.num.max(m.start, from)..std.num.max(std.num.min(m.end, to), std.num.max(m.start, from)) { looks[at - from] = looks[at - from] | m.look } }
+    }
+    looks
+}
+
+/// Fades one kind of new words in. A new round is a new node, and only a new node fades.
+priv fn fade(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, cell: f32, first: u64, end: u64, looks: [u32], name: str, kind: u32, seconds: f32) {
+    if !(s.fades.any({ m => m.look == kind })) { return }
+    let st = v.style(ui.Style { fade_enter: true, transition: .Curve(motion.Spring { duration: seconds, bounce: 0.0 }), ..ui.Style.plain() })
+    v.stack_at(name, s.fade_round, ui.Box { h: .Fill, style: st }) { mut v => paint_rows(mut v, l, s, cell, first, end, looks, kind) }
+}
+
+/// The selection, the caret, the line under unfinished input and the scroll bar.
+priv fn paint_marks(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, cell: f32, first: u64, end: u64) {
+    let paint = { mut v: ui.View<Msg>, row: u64, from: u64, to: u64, down: f32, tall: f32, more: f32, ink: ui.Color =>
+        let x = LEFT + s.column(row, from).to_f32() * cell
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: s.row_y(row) + down, w: LEFT + s.column(row, to).to_f32() * cell - x + more, h: tall }, fill: ink })
+    }
+    for row in first..end {
+        let start = s.rows[row]
+        let stop = s.row_stop(row)
+        if s.pending.is_empty() && s.anchor != s.caret && s.from() <= stop && s.to() > start {
+            // A selected line end shows as half a cell.
+            let more: f32 = if s.to() > stop && row + 1 < s.rows.len() && !s.wrapped(row + 1) { cell / 2.0 } else { 0.0 }
+            paint(mut v, row, std.num.max(s.from(), start), std.num.min(s.to(), stop), 0.0, LINE, more, l.c.action.with_alpha(if s.focused { 0.3 } else { 0.16 }))
+        }
+        let from = std.num.max(s.caret, start)
+        let to = std.num.min(s.caret + s.pending.len(), stop)
+        if from < to { paint(mut v, row, from, to, LINE - 2.0, 1.0, 0.0, l.c.ink) }
+    }
+    if s.focused && s.lit {
+        let at = s.caret + s.pending_caret
+        let row = s.row_of(at)
+        let x = std.num.min(LEFT + s.column(row, at).to_f32() * cell, s.place.w - RIGHT + 2.0)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x - 0.75, y: s.row_y(row) + 1.0, w: 1.5, h: LINE - 2.0 }, fill: l.c.action })
+    }
+    if s.thumb() is .Some((y, tall)) {
+        let held = s.hold is .Thumb { .. }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: s.place.w - 8.0, y: y + 2.0, w: 5.0, h: tall - 4.0 }, fill: l.wash(if held { 0.4 } else { 0.2 }), radius: 2.5 })
+    }
+}
+
+/// Letters that the font has in one cell, so a run of them can be painted at once.
+priv fn regular(text: str, at: u64, next: u64) -> bool {
+    let code = code_at(text, at)
+    if next - at > 3 || (next - at > 1 && at + std.text.from_scalar(code).len() != next) { return false }
+    (code >= 32 && code < 0x250) || (code >= 0x370 && code < 0x530) || (code >= 0x1e00 && code < 0x1f00) || (code >= 0x2010 && code < 0x2028)
+}
+
+/// Paints the text of the rows whose fade is `kind`; 0 is the text that does not fade.
+priv fn paint_rows(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, cell: f32, first: u64, end: u64, looks: [u32], kind: u32) {
+    let text = s.source()
+    let base = s.rows[first]
+    for row in first..end {
+        let at = s.rows[row]
+        let stop = s.row_stop(row)
+        let column: u64 = 0
+        while at < stop {
+            let look = looks[at - base]
+            let (to, cells) = character(text, at)
+            let whole = regular(text, at, to)
+            while whole && to < stop && looks[to - base] == look {
+                let (next, more) = character(text, to)
+                if more != 1 || !regular(text, to, next) { break }
+                to = next
+                cells += more
+            }
+            let faded = look & (CHANGED | FRESH)
+            if cells > 0 && text.byte(at) >= 32 && faded == kind {
+                paint_run(mut v, l, text[at..to], ui.Rect { x: LEFT + column.to_f32() * cell, y: s.row_y(row), w: cells.to_f32() * cell, h: LINE }, look, whole)
+            }
+            column += cells
+            at = to
+        }
+    }
+}
+
+/// Paints characters of one look in `at`. A character from another font is made to fit its cells.
+priv fn paint_run(mut v: ui.View<Msg>, l: mluva.look.Look, run: str, at: ui.Rect, look: u32, whole: bool) {
+    if look & CODE != 0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { y: at.y + 1.0, h: at.h - 2.0, ..at }, fill: l.wash(0.075) }) }
+    let face = if look & (HEADING | STRONG) != 0 { mluva.look.BOLD } else if look & SLANTED != 0 { mluva.look.ITALIC } else { mluva.look.REGULAR }
+    let color = if look & SYNTAX != 0 { l.c.ink_secondary.with_alpha(0.7) } else if look & HEADING != 0 { l.c.action } else { l.c.ink }
+    let font = mluva.look.font(SIZE, face)
+    if !whole {
+        let wide = v.measure_text(run, font)
+        if wide > at.w { font = mluva.look.font(SIZE * at.w / wide, face) }
+        font.align = .Center
+    }
+    let _ = v.paint_text(run, ui.PaintText { at, color, font })
+}

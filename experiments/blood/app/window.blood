@@ -8,7 +8,8 @@ pub enum Page { Workspace, History, Settings }
 pub enum Ask {
     Toggle
     Library(mluva.desk.Ask)
-    Copy(str)
+    Continue(str)
+    Copy { text: str, said: str }
 }
 
 pub enum Msg {
@@ -72,8 +73,10 @@ pub fn State.hear(mut s: State, move n: mluva.desk.News) {
             s.workspace.show(move c)
             s.page = .Workspace
         }
-        .Saved(_) => s.refresh()
-        .Failed(why) => s.say(why)
+        .Changed => s.refresh()
+        .Configured(_) => ()
+        .Said(what) => s.say(what)
+        .CopyThis { text, said } => s.asks.push(.Copy { text, said })
     }
 }
 

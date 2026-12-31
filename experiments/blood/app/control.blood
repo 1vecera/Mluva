@@ -36,8 +36,19 @@ pub fn send(word: str) needs { std.sys.Env, std.os.Libc } fails { std.os.Errno }
     std.os.write_all(fd, std.bytes.of_str(word))?
 }
 
+/// A key records for the field in front, so its words may be pasted there.
+priv fn order(c: Command) -> mluva.engine.Order {
+    match c {
+        .Press => .Press { paste: true }
+        .Release => .Release
+        .Toggle => .Toggle { paste: true }
+        .Cancel => .Cancel
+        .Quit => .Quit
+    }
+}
+
 /// Receives commands until `Quit`: recording commands go to `out`, window commands to `window`, which `bell` wakes.
-pub fn serve(listener: std.os.Fd, out: std.sync.Channel<Command>, window: std.sync.Channel<Place>, bell: std.os.Fd) needs { std.os.Libc } {
+pub fn serve(listener: std.os.Fd, out: std.sync.Channel<mluva.engine.Order>, window: std.sync.Channel<Place>, bell: std.os.Fd) needs { std.os.Libc } {
     loop {
         let .Ok(fd) = (try std.os.unix_accept(listener)) else { break }
         let buf: [u8; 16] = [0; 16]
@@ -50,11 +61,10 @@ pub fn serve(listener: std.os.Fd, out: std.sync.Channel<Command>, window: std.sy
                 let _ = try std.os.write_all(bell, [1])
             }
             .Some(.Record(c)) => {
-                let _ = out.send(c)
+                let _ = out.send(order(c))
                 if c is .Quit { break }
             }
             .None => ()
         }
     }
-    out.close()
 }

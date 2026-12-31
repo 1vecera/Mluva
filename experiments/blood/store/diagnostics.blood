@@ -1,0 +1,190 @@
+/// The timing ledger: how long each step took and how it ended. It holds no text, titles or keys.
+namespace store
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Stage { CaptureReady, Capture, Recognition, Enhancement, Delivery }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Provider {
+    Pipewire, ElevenlabsScribeV2, ElevenlabsScribeV3, MicrosoftMai, XaiGrok, MistralVoxtral, CodexAppServer,
+    Desktop, Local, Litellm,
+}
+
+/// The ElevenLabs entry for the configured `transcription_model`.
+pub fn Provider.scribe(model: str) -> Provider { if model == "scribe_v2" { .ElevenlabsScribeV2 } else { .ElevenlabsScribeV3 } }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Outcome { Completed, Failed, RawFallback, SafeFallback, Deferred, Cancelled }
+
+/// Which path a recording for an agent took.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Route { Wheel, GuardedAgent, QueuedAgent, PrefilledAgent, Transcript }
+
+/// One step of a recording for an agent.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum RouteEvent {
+    WheelOpened, WheelClosed, CaptureStarted, CaptureStopped, CountdownStarted,
+    SendAccepted, SendRejected, SendUnconfirmed,
+    /// The session holds the message until the person approves it there.
+    SendHeld,
+    /// The agent took a queued message into a turn.
+    QueueTaken,
+    DraftKept, DraftEdited, DraftRecipientChanged, DraftUnavailable, DraftCancelled, DraftInterrupted,
+    DraftEmpty, DraftTooLong,
+    /// The session was busy or not open; the message was withdrawn unsent.
+    DraftBusy,
+}
+
+priv fn RouteEvent.outcome(event: RouteEvent) -> Outcome {
+    match event {
+        .SendRejected | .SendUnconfirmed | .DraftUnavailable => .Failed
+        .DraftCancelled => .Cancelled
+        .DraftKept | .DraftEdited | .DraftRecipientChanged | .DraftInterrupted | .DraftEmpty | .DraftTooLong
+            | .DraftBusy | .SendHeld => .Deferred
+        _ => .Completed
+    }
+}
+
+/// The stored name of a choice, such as `capture-ready`.
+priv fn name_of<T: std.Json>(choice: T) -> str {
+    let quoted = std.json.encode(choice)
+    quoted[1..quoted.len() - 1].clone()
+}
+
+/// One stored step.
+@derive(Eq, Show, std.Json)
+pub struct TimingEvent {
+    pub created_at: str,
+    pub session_identifier: str,
+    pub mode: str,
+    pub stage: str,
+    pub provider: str,
+    pub outcome: str,
+    pub duration_ms: i64,
+}
+
+priv const LEDGER_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS diagnostic_events (
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL, session_identifier TEXT NOT NULL,
+    mode TEXT NOT NULL, stage TEXT NOT NULL, provider TEXT NOT NULL,
+    outcome TEXT NOT NULL, duration_ms INTEGER NOT NULL
+);
+"""
+
+/// The open ledger, which keeps only its newest events. One thread owns it.
+pub linear struct Ledger { priv db: bsqlite.Database, priv maximum: i64 }
+
+/// Opens or creates the ledger at `path`, which keeps the newest `maximum` events.
+pub fn Ledger.open(path: str, maximum: i64) -> Ledger needs { std.sys.Fs } fails { Error } {
+    require(maximum > 0, "maximum_events must be positive")?
+    let db = open_database(path)?
+    errdefer bsqlite.Database.close(move db)
+    script(mut db, LEDGER_SCHEMA)?
+    Ledger { db: move db, maximum }
+}
+
+pub fn Ledger.close(move l: Ledger) needs { std.sys.Fs } {
+    let Ledger { db, .. } = move l
+    bsqlite.Database.close(move db)
+}
+
+/// Stores how long one step of the session `session` took.
+pub fn Ledger.record(mut l: Ledger, session: str, mode: str, stage: Stage, provider: Provider, outcome: Outcome, seconds: f64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    l.insert(session, mode, name_of(stage), name_of(provider), outcome, seconds)?
+}
+
+/// Stores one step of a recording for an agent.
+pub fn Ledger.record_route(mut l: Ledger, session: str, event: RouteEvent, route: Route, seconds: f64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    l.insert(session, "agent-voice", "route-${name_of(event)}", name_of(route), event.outcome(), seconds)?
+}
+
+priv fn Ledger.insert(mut l: Ledger, session: str, mode: str, stage: str, provider: str, outcome: Outcome, seconds: f64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    require((try std.Uuid.parse(session)).is_ok(), "Invalid diagnostic session identifier")?
+    require(one_of(mode, ["dictation", "command", "scratchpad", "meeting", "agent-voice"]), "Unsupported diagnostic mode: $mode")?
+    require(seconds >= 0.0 && seconds <= 86_400.0, "Diagnostic duration must be between zero and 24 hours")?
+    let values = [
+        text(timestamp()), text(session), text(mode), text(stage), text(provider), text(name_of(outcome)),
+        bsqlite.OwnedVal.Int(std.f64.round_ties_even(seconds * 1000.0).to_i64()),
+    ]
+    begin(mut l.db)?
+    finish(mut l.db, try insert_event(mut l.db, values, l.maximum))?
+}
+
+priv fn insert_event(mut db: bsqlite.Database, values: [bsqlite.OwnedVal], maximum: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut db, "INSERT INTO diagnostic_events (created_at, session_identifier, mode, stage, provider, outcome, duration_ms) VALUES (?, ?, ?, ?, ?, ?, ?)", values)?
+    let _ = run(mut db, "DELETE FROM diagnostic_events WHERE sequence NOT IN (SELECT sequence FROM diagnostic_events ORDER BY sequence DESC LIMIT ?)", [.Int(maximum)])?
+}
+
+/// The newest `limit` events, newest first.
+pub fn Ledger.recent(mut l: Ledger, limit: i64) -> Vec<TimingEvent> needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut l.db, "SELECT created_at, session_identifier, mode, stage, provider, outcome, duration_ms FROM diagnostic_events ORDER BY sequence DESC LIMIT ?",
+        [.Int(std.num.clamp(limit, 0, l.maximum))])?
+    let events: Vec<TimingEvent> = []
+    for row in 0..rows.len() {
+        events.push(TimingEvent {
+            created_at: text_at(rows, row, 0), session_identifier: text_at(rows, row, 1), mode: text_at(rows, row, 2),
+            stage: text_at(rows, row, 3), provider: text_at(rows, row, 4), outcome: text_at(rows, row, 5),
+            duration_ms: number_or_null(rows, row, 6) ?? 0,
+        })
+    }
+    events
+}
+
+/// The settings that help to read the timings, without anything personal.
+@derive(std.Json)
+priv struct ReportedSettings {
+    language_code: str,
+    transcription_model: str,
+    microphone_target_configured: bool,
+    system_audio_target_configured: bool,
+    global_recording_key: str,
+    spoken_commands_enabled: bool,
+    audio_retention_policy: AudioRetention,
+    incognito_mode: bool,
+    history_retention_days: std.json.Number,
+}
+
+@derive(std.Json)
+priv struct Report {
+    schema: str,
+    generated_at: str,
+    configuration: ReportedSettings,
+    events: Vec<TimingEvent>,
+    excluded: Vec<str>,
+}
+
+/// Writes the newest thousand events, oldest first, into `folder` and returns the new file's path.
+pub fn Ledger.export(mut l: Ledger, folder: str, config: Config) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.wall()
+    let utc = std.time.utc(now)
+    let events = l.recent(1000)?
+    events.reverse()
+    let report = Report {
+        schema: "mluva-diagnostics-v1", generated_at: stamp(now), configuration: reported(config), events,
+        excluded: ["audio", "audio paths", "transcript text", "selected text", "clipboard content", "application identity", "window titles", "credentials", "raw exception messages"],
+    }
+    let path = std.path.join(folder, "mluva-diagnostics-${std.time.format_civil(utc, "%Y%m%dT%H%M%S")}${microseconds(utc)}Z.json")
+    write_private(path, pretty(report), false)?
+    path
+}
+
+priv fn reported(config: Config) -> ReportedSettings {
+    // A checked language code is `auto` or two to three letters; only the letters say which language.
+    ReportedSettings {
+        language_code: if config.language_code.len() <= 3 { config.language_code.clone() } else { "custom" },
+        transcription_model: if one_of(config.transcription_model, ELEVENLABS_MODELS) { config.transcription_model.clone() } else { "custom" },
+        microphone_target_configured: config.microphone_target.is_some(),
+        system_audio_target_configured: config.system_audio_target.is_some(),
+        global_recording_key: config.global_recording_key.clone(),
+        spoken_commands_enabled: config.spoken_commands_enabled,
+        audio_retention_policy: config.audio_retention_policy,
+        incognito_mode: config.incognito_mode,
+        history_retention_days: config.history_retention_days.clone(),
+    }
+}

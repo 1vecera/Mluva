@@ -1,0 +1,373 @@
+/// The history database: every recording, what became of it, and its cleanup.
+///
+/// One thread opens a `History`, uses it for every operation and closes it.
+namespace store
+
+priv const RECOGNITION_ROUTES: [str; 21] = [
+    "scribe-v3-realtime", "scribe-v3-batch", "scribe-v3-batch-retry",
+    "scribe-v2-realtime", "scribe-v2-batch", "scribe-v2-batch-retry",
+    "mai-realtime", "mai-batch", "mai-batch-retry",
+    "grok-realtime", "grok-batch", "grok-batch-retry",
+    "mistral-realtime", "mistral-batch", "mistral-batch-retry",
+    "litellm-batch", "litellm-batch-retry",
+    "managed-local", "managed-local-retry", "voxtype-local", "voxtype-local-retry",
+]
+/// Batch routes a realtime fallback can land on, one per cloud model.
+priv const FALLBACK_BATCH_ROUTES: [str; 5] = ["scribe-v3-batch", "scribe-v2-batch", "mai-batch", "grok-batch", "mistral-batch"]
+priv const RECOGNITION_FALLBACKS: [str; 3] = ["realtime-unavailable", "realtime-startup-failed", "realtime-stream-failed"]
+priv const ENHANCEMENT_CONTEXTS: [str; 3] = ["selected-text", "style-instructions", "screenshots"]
+priv const ENHANCEMENT_OUTCOMES: [str; 4] = ["completed", "raw-fallback", "safe-fallback", "failed"]
+
+/// One stored recording.
+@derive(Eq, Show, std.Json)
+pub struct Entry {
+    pub identifier: str,
+    pub created_at: str,
+    /// What the recogniser returned. Only a retry of the recognition replaces it.
+    pub raw_text: str,
+    pub delivered_text: str,
+    pub mode: str,
+    pub language_code: str,
+    pub transcription_id: Option<str>,
+    pub delivery_outcome: str,
+    pub title: Option<str>,
+    pub retained_audio_path: Option<str>,
+    pub audio_retention_policy: Option<str>,
+    pub application_identifier: Option<str>,
+    pub correction_source_text: Option<str>,
+    pub recognition_route: Option<str>,
+    pub recognition_fallback_reason: Option<str>,
+    pub enhancement_provider_id: Option<str>,
+    pub enhancement_model_identifier: Option<str>,
+    pub enhancement_context_sources: Vec<str>,
+    pub enhancement_outcome: Option<str>,
+    pub recognition_ms: Option<i64>,
+    pub enhancement_ms: Option<i64>,
+    pub delivery_ms: Option<i64>,
+}
+
+/// A recording to store.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NewEntry {
+    pub raw_text: str = "",
+    pub delivered_text: str = "",
+    pub mode: str = "dictation",
+    pub language_code: str = "eng",
+    pub transcription_id: Option<str> = .None,
+    pub delivery_outcome: str = "copied",
+    pub retained_audio_path: Option<str> = .None,
+    pub audio_retention_policy: Option<str> = .None,
+    pub application_identifier: Option<str> = .None,
+    pub recognition_route: Option<str> = .None,
+    pub recognition_fallback_reason: Option<str> = .None,
+    pub enhancement_provider_id: Option<str> = .None,
+    pub enhancement_model_identifier: Option<str> = .None,
+    pub enhancement_context_sources: Vec<str> = [],
+    pub enhancement_outcome: Option<str> = .None,
+    pub recognition_ms: Option<i64> = .None,
+    pub enhancement_ms: Option<i64> = .None,
+    pub delivery_ms: Option<i64> = .None,
+}
+
+/// A second recognition of a retained recording.
+pub struct Retry {
+    pub raw_text: str,
+    pub delivered_text: str,
+    pub language_code: str,
+    pub transcription_id: Option<str> = .None,
+    pub retain_audio: bool,
+    pub recognition_ms: Option<i64> = .None,
+    pub recognition_route: str,
+}
+
+priv const ENTRY_COLUMNS: str = "h.identifier, h.created_at, h.raw_text, h.delivered_text, h.mode, h.language_code, h.transcription_id, h.delivery_outcome, h.title, h.retained_audio_path, h.audio_retention_policy, h.application_identifier, h.correction_source_text, h.recognition_route, h.recognition_fallback_reason, h.enhancement_provider_id, h.enhancement_model_identifier, h.enhancement_context_sources, h.enhancement_outcome, h.recognition_ms, h.enhancement_ms, h.delivery_ms"
+
+priv fn entry_at(rows: bsqlite.RowSet, row: u64) -> Entry {
+    let sources = text_or_null(rows, row, 17) ?? ""
+    Entry {
+        identifier: text_at(rows, row, 0), created_at: text_at(rows, row, 1),
+        raw_text: text_at(rows, row, 2), delivered_text: text_at(rows, row, 3),
+        mode: text_at(rows, row, 4), language_code: text_at(rows, row, 5),
+        transcription_id: text_or_null(rows, row, 6), delivery_outcome: text_at(rows, row, 7),
+        title: text_or_null(rows, row, 8), retained_audio_path: text_or_null(rows, row, 9),
+        audio_retention_policy: text_or_null(rows, row, 10), application_identifier: text_or_null(rows, row, 11),
+        correction_source_text: text_or_null(rows, row, 12), recognition_route: text_or_null(rows, row, 13),
+        recognition_fallback_reason: text_or_null(rows, row, 14), enhancement_provider_id: text_or_null(rows, row, 15),
+        enhancement_model_identifier: text_or_null(rows, row, 16),
+        enhancement_context_sources: if sources.is_empty() { [] } else { sources.split(",") },
+        enhancement_outcome: text_or_null(rows, row, 18), recognition_ms: number_or_null(rows, row, 19),
+        enhancement_ms: number_or_null(rows, row, 20), delivery_ms: number_or_null(rows, row, 21),
+    }
+}
+
+/// The open history database. Only the thread that opened it may use it.
+pub linear struct History { priv db: bsqlite.Database, priv path: str }
+
+/// Opens or creates the database at `path` and adds whatever an older release left out.
+pub fn History.open(path: str) -> History needs { std.sys.Fs } fails { Error } {
+    let db = open_database(path)?
+    errdefer bsqlite.Database.close(move db)
+    let _ = run(mut db, "PRAGMA foreign_keys = ON", [])?
+    begin(mut db)?
+    finish(mut db, try create_tables(mut db))?
+    History { db: move db, path: path.clone() }
+}
+
+pub fn History.close(move h: History) needs { std.sys.Fs } {
+    let History { db, .. } = move h
+    bsqlite.Database.close(move db)
+}
+
+priv fn create_tables(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    script(mut db, SCHEMA)?
+    for (table, column, kind) in ADDED_COLUMNS {
+        if !one_of(column, columns_of(mut db, table)?) { script(mut db, "ALTER TABLE $table ADD COLUMN $column $kind")? }
+    }
+}
+
+/// Stores a finished recording under a new identifier.
+pub fn History.add(mut h: History, input: NewEntry) -> Entry needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    input.validate()?
+    let identifier = new_identifier()?
+    let sources = std.text.join(input.enhancement_context_sources, ",")
+    let _ = run(mut h.db, "INSERT INTO transcription_history (identifier, created_at, raw_text, delivered_text, mode, language_code, transcription_id, delivery_outcome, retained_audio_path, audio_retention_policy, application_identifier, recognition_route, recognition_fallback_reason, enhancement_provider_id, enhancement_model_identifier, enhancement_context_sources, enhancement_outcome, recognition_ms, enhancement_ms, delivery_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        text(identifier), text(timestamp()), text(input.raw_text), text(input.delivered_text), text(input.mode),
+        text(input.language_code), maybe(input.transcription_id), text(input.delivery_outcome),
+        maybe(input.retained_audio_path), maybe(input.audio_retention_policy), maybe(input.application_identifier),
+        maybe(input.recognition_route), maybe(input.recognition_fallback_reason), maybe(input.enhancement_provider_id),
+        maybe(input.enhancement_model_identifier), if sources.is_empty() { .Null } else { text(sources) },
+        maybe(input.enhancement_outcome), number(input.recognition_ms), number(input.enhancement_ms), number(input.delivery_ms),
+    ])?
+    h.find(identifier)?
+}
+
+priv fn NewEntry.validate(input: NewEntry) fails { Error } {
+    require(allowed(input.recognition_route, RECOGNITION_ROUTES), "Unsupported recognition route")?
+    require(allowed(input.recognition_fallback_reason, RECOGNITION_FALLBACKS), "Unsupported recognition fallback reason")?
+    require(input.recognition_fallback_reason.is_none() || one_of(input.recognition_route ?? "", FALLBACK_BATCH_ROUTES),
+        "A realtime fallback reason requires a cloud batch route")?
+    if input.enhancement_provider_id is .Some(provider) {
+        require(one_of(provider, ["codex-app-server", "litellm"]), "Unsupported enhancement provider")?
+        require(input.enhancement_model_identifier.is_some() && valid_identifier(input.enhancement_model_identifier, 200),
+            "Enhancement model must be one bounded concrete identifier")?
+        let sources = Set.new<str>()
+        for source in input.enhancement_context_sources {
+            require(one_of(source, ENHANCEMENT_CONTEXTS) && sources.insert(source.clone()),
+                "Enhancement context sources must be unique reviewed values")?
+        }
+        require(one_of(input.enhancement_outcome ?? "", ENHANCEMENT_OUTCOMES),
+            "Enhancement outcome must be one reviewed terminal value")?
+    } else {
+        require(input.enhancement_model_identifier.is_none() && input.enhancement_context_sources.is_empty()
+            && input.enhancement_outcome.is_none(), "Enhancement metadata requires a provider ID")?
+    }
+    check_timing("recognition_ms", input.recognition_ms)?
+    check_timing("enhancement_ms", input.enhancement_ms)?
+    check_timing("delivery_ms", input.delivery_ms)?
+}
+
+priv fn allowed(value: Option<str>, choices: [str]) -> bool {
+    match value { .Some(name) => one_of(name, choices), .None => true }
+}
+
+priv fn check_timing(label: str, value: Option<i64>) fails { Error } {
+    let milliseconds = value ?? 0
+    require(milliseconds >= 0 && milliseconds <= 86_400_000, "$label must be an integer from zero through 24 hours")?
+}
+
+/// The newest `limit` recordings.
+pub fn History.recent(mut h: History, limit: i64) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+    entries(mut h.db, "SELECT $ENTRY_COLUMNS FROM transcription_history h ORDER BY h.created_at DESC LIMIT ?", [.Int(limit)])?
+}
+
+pub fn History.find(mut h: History, identifier: str) -> Entry needs { std.sys.Fs } fails { Error } {
+    find_entry(mut h.db, identifier)?
+}
+
+priv fn find_entry(mut db: bsqlite.Database, identifier: str) -> Entry needs { std.sys.Fs } fails { Error } {
+    let found = entries(mut db, "SELECT $ENTRY_COLUMNS FROM transcription_history h WHERE h.identifier = ?", [text(identifier)])?
+    found.pop() catch { std.NotFound { .. } => fail Error.NotFound }
+}
+
+priv fn entries(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut db, sql, params)?
+    let result = Vec.with_capacity<Entry>(rows.len())
+    for row in 0..rows.len() { result.push(entry_at(rows, row)) }
+    result
+}
+
+/// Gives a conversation a title, or none.
+pub fn History.set_title(mut h: History, identifier: str, title: Option<str>) -> Entry needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut h.db, "UPDATE transcription_history SET title = ?, title_revision = title_revision + 1 WHERE identifier = ?",
+        [maybe(title), text(identifier)])?
+    let _ = h.write_note(identifier)?
+    h.find(identifier)?
+}
+
+/// Makes the recogniser's own words the text again.
+pub fn History.restore_raw(mut h: History, identifier: str) -> Entry needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut h.db, "UPDATE transcription_history SET delivered_text = raw_text, correction_source_text = NULL, delivery_outcome = 'restored-raw', enhancement_provider_id = NULL, enhancement_model_identifier = NULL, enhancement_context_sources = NULL, enhancement_outcome = NULL, enhancement_ms = NULL, delivery_ms = NULL WHERE identifier = ?",
+        [text(identifier)])?
+    h.find(identifier)?
+}
+
+/// Stores text prepared again from the raw words.
+pub fn History.reprocess(mut h: History, identifier: str, delivered: str, elapsed_ms: i64) -> Entry needs { std.sys.Fs } fails { Error } {
+    let prepared = words.trim(delivered)
+    require(!prepared.is_empty(), "Reprocessed text cannot be empty")?
+    check_timing("enhancement_ms", .Some(elapsed_ms))?
+    let _ = run(mut h.db, "UPDATE transcription_history SET delivered_text = ?, correction_source_text = NULL, delivery_outcome = 'pending-preview', enhancement_provider_id = NULL, enhancement_model_identifier = NULL, enhancement_context_sources = NULL, enhancement_outcome = NULL, enhancement_ms = ?, delivery_ms = NULL WHERE identifier = ?",
+        [text(prepared), .Int(elapsed_ms), text(identifier)])?
+    h.find(identifier)?
+}
+
+/// Stores the person's correction and keeps the text from before the first one.
+pub fn History.correct(mut h: History, identifier: str, delivered: str) -> Entry needs { std.sys.Fs } fails { Error } {
+    let corrected = words.trim(delivered)
+    require(!corrected.is_empty(), "Corrected text cannot be empty")?
+    let entry = h.find(identifier)?
+    if corrected == entry.delivered_text { return entry }
+    let earlier = entry.correction_source_text ?? ""
+    let original = if earlier.is_empty() { entry.delivered_text } else { earlier }
+    let _ = run(mut h.db, "UPDATE transcription_history SET delivered_text = ?, correction_source_text = ?, delivery_outcome = 'pending-preview' WHERE identifier = ?",
+        [text(corrected), text(original), text(identifier)])?
+    h.find(identifier)?
+}
+
+/// Records that `delivered` left Mluva, and erases the recording unless `retain_audio`.
+pub fn History.mark_delivered(mut h: History, identifier: str, delivered: str, outcome: str, retain_audio: bool, delivery_ms: Option<i64>) -> Entry needs { std.sys.Fs } fails { Error } {
+    let entry = h.find(identifier)?
+    check_timing("delivery_ms", delivery_ms)?
+    if !retain_audio { h.erase_audio(entry)? }
+    let _ = run(mut h.db, "UPDATE transcription_history SET delivered_text = ?, delivery_outcome = ?, retained_audio_path = CASE WHEN ? THEN retained_audio_path ELSE NULL END, delivery_ms = COALESCE(?, delivery_ms) WHERE identifier = ?",
+        [text(delivered), text(outcome), bsqlite.OwnedVal.bool(retain_audio), number(delivery_ms), text(identifier)])?
+    h.find(identifier)?
+}
+
+/// Replaces the words with those of a second recognition.
+pub fn History.mark_retry_ready(mut h: History, identifier: str, retry: Retry) -> Entry needs { std.sys.Fs } fails { Error } {
+    let entry = h.find(identifier)?
+    check_timing("recognition_ms", retry.recognition_ms)?
+    let _ = run(mut h.db, "UPDATE transcription_history SET raw_text = ?, delivered_text = ?, language_code = ?, transcription_id = ?, correction_source_text = NULL, recognition_route = ?, recognition_fallback_reason = NULL, enhancement_provider_id = NULL, enhancement_model_identifier = NULL, enhancement_context_sources = NULL, enhancement_outcome = NULL, recognition_ms = ?, enhancement_ms = NULL, delivery_ms = NULL, delivery_outcome = 'retry-ready' WHERE identifier = ?", [
+        text(retry.raw_text), text(retry.delivered_text), text(retry.language_code), maybe(retry.transcription_id),
+        text(retry.recognition_route), number(retry.recognition_ms), text(identifier),
+    ])?
+    if !retry.retain_audio {
+        h.erase_audio(entry)?
+        let _ = run(mut h.db, "UPDATE transcription_history SET retained_audio_path = NULL WHERE identifier = ?", [text(identifier)])?
+    }
+    h.find(identifier)?
+}
+
+/// The file of a retained recording, for a retry.
+pub fn History.retained_audio(mut h: History, identifier: str) -> str needs { std.sys.Fs } fails { Error } {
+    let .Some(stored) = h.find(identifier)?.retained_audio_path else { fail invalid("History entry has no retained audio") }
+    let path = h.managed_audio(stored)?
+    let found = try std.sys.Fs.lstat(path)
+    if !(found is .Ok(stat) && stat.kind == .File) { fail Error.Io { message: "Retained audio no longer exists" } }
+    path
+}
+
+/// The conversation that `identifier` was recorded into, or the recording itself.
+pub fn History.conversation_of(mut h: History, identifier: str) -> Entry needs { std.sys.Fs } fails { Error } {
+    let parent = one_text(mut h.db, "SELECT history_identifier FROM recording_continuations WHERE segment_identifier = ?", [text(identifier)])?
+    h.find(parent ?? identifier)?
+}
+
+/// The recordings that were added to a conversation, oldest first.
+pub fn History.continuations(mut h: History, identifier: str) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+    entries(mut h.db, "SELECT $ENTRY_COLUMNS FROM recording_continuations c JOIN transcription_history h ON h.identifier = c.segment_identifier WHERE c.history_identifier = ? ORDER BY h.created_at", [text(identifier)])?
+}
+
+/// Deletes a conversation with its added recordings, their sound and its note.
+pub fn History.delete(mut h: History, identifier: str) needs { std.sys.Fs } fails { Error } {
+    let group = h.continuations(identifier)?
+    group.push(h.find(identifier)?)
+    for entry in group {
+        h.erase_audio(entry)?
+        remove_note(h, entry.identifier)?
+        delete_row(mut h.db, entry.identifier)?
+    }
+}
+
+priv fn delete_row(mut db: bsqlite.Database, identifier: str) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut db, "DELETE FROM transcription_history WHERE identifier = ?", [text(identifier)])?
+}
+
+/// Deletes conversations whose newest recording is older than `days`, except those that hold an
+/// `excluded` recording. Returns how many recordings went.
+pub fn History.prune(mut h: History, days: i64, excluded: [str], now: std.time.Timestamp) -> u64 needs { std.sys.Fs } fails { Error } {
+    if days <= 0 { return 0 }
+    require(days <= 90_000_000, RETENTION_TOO_LARGE)?
+    let cutoff = now.ns / 1000 - days * 86_400_000_000
+    let removed: u64 = 0
+    for group in conversations(mut h)? {
+        if group.entries.any({ entry => one_of(entry.identifier, excluded) }) { continue }
+        let kept = false
+        for entry in group.entries { if created_microseconds(entry)? >= cutoff { kept = true } }
+        if kept { continue }
+        for entry in group.entries {
+            remove_note(h, entry.identifier)?
+            // A path outside the managed folder is not ours to erase, and must not keep the row either.
+            let erased = try h.erase_audio(entry)
+            if erased is .Err(e) && !(e is .Invalid { .. }) { fail e }
+        }
+        begin(mut h.db)?
+        finish(mut h.db, try delete_rows(mut h.db, group.entries))?
+        removed += group.entries.len()
+    }
+    removed
+}
+
+priv fn delete_rows(mut db: bsqlite.Database, group: [Entry]) needs { std.sys.Fs } fails { Error } {
+    for entry in group { delete_row(mut db, entry.identifier)? }
+}
+
+/// A conversation: the recording it started with and all that belong to it.
+priv struct Group { owner: str, entries: Vec<Entry> }
+
+priv fn conversations(mut h: History) -> Vec<Group> needs { std.sys.Fs } fails { Error } {
+    let parents = text_pairs(mut h.db, "SELECT segment_identifier, history_identifier FROM recording_continuations")?
+    let places = Map.new<str, u64>()
+    let groups: Vec<Group> = []
+    for entry in move h.recent(std.i64.MAX)? {
+        let owner = parents.lookup(entry.identifier) ?? entry.identifier.clone()
+        if places.lookup(owner) is .Some(place) { groups[place].entries.push(entry) } else {
+            places.insert(owner.clone(), groups.len())
+            groups.push(Group { owner, entries: [entry] })
+        }
+    }
+    groups
+}
+
+/// Microseconds since 1970. The first releases wrote UTC without saying so.
+priv fn created_microseconds(entry: Entry) -> i64 fails { Error } {
+    let moment = std.time.parse_rfc3339(entry.created_at) catch { std.Malformed { .. } => {
+        std.time.parse_rfc3339("${entry.created_at}Z") catch { std.Malformed { .. } => fail invalid("History contains an invalid timestamp") }
+    } }
+    moment.ns / 1000
+}
+
+priv fn History.erase_audio(h: History, entry: Entry) needs { std.sys.Fs } fails { Error } {
+    if entry.retained_audio_path is .Some(stored) { remove_file(h.managed_audio(stored)?)? }
+}
+
+/// The real location of a stored recording. Links are followed first, so a path cannot lead out of the managed folder.
+priv fn History.managed_audio(h: History, stored: str) -> str needs { std.sys.Fs } fails { Error } {
+    let inside: Result<Option<str>, std.sys.IoError> = try {
+        let audio = std.sys.Fs.resolve(stored)?
+        let folder = std.sys.Fs.resolve(sibling(h, "recordings"))?
+        if std.path.is_under_in(std.path.host_flavor(), audio, folder) { .Some(audio) } else { .None }
+    }
+    if inside is .Ok(.Some(audio)) { return audio.clone() }
+    fail invalid("Refusing to access history audio outside the managed recordings directory")
+}
+
+/// A folder beside the database.
+priv fn sibling(h: History, name: str) -> str { std.path.join(folder_of(h.path), name) }
+
+priv fn new_identifier() -> str needs { std.sys.Random } fails { Error } {
+    let identifier = std.Uuid.v4() catch { std.os.Errno { .. } => fail Error.Io { message: "The system gave no random numbers" } }
+    identifier.text()
+}

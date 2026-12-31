@@ -1,0 +1,188 @@
+/// Edited text, saved replies, continued recordings, merges and search. The recognised words stay
+/// as they were; edits live beside them.
+namespace store
+
+pub const MAX_CONVERSATION_CHARACTERS: u64 = 120_000
+/// The model name of the reply that a merge writes.
+pub const MERGE_MODEL: str = "local-merge"
+
+/// A saved reply of a conversation.
+@derive(Eq, Show, std.Json)
+pub struct Reply {
+    pub identifier: i64,
+    pub history_identifier: str,
+    pub instruction: str,
+    pub text: str,
+    pub model: str,
+    pub created_at: str,
+}
+
+priv const SAVE_SOURCE: str = "INSERT INTO conversation_sources(history_identifier, text) VALUES (?, ?) ON CONFLICT(history_identifier) DO UPDATE SET text = excluded.text"
+priv const ADD_REPLY: str = "INSERT INTO conversation_rewrites(history_identifier, instruction, text, model, created_at) VALUES (?, ?, ?, ?, ?)"
+
+/// The text the person works on; the recognised words until it is edited.
+pub fn History.working_text(mut h: History, entry: Entry) -> str needs { std.sys.Fs } fails { Error } {
+    edited_text(mut h.db, entry.identifier)? ?? entry.raw_text.clone()
+}
+
+priv fn edited_text(mut db: bsqlite.Database, identifier: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    one_text(mut db, "SELECT text FROM conversation_sources WHERE history_identifier = ?", [text(identifier)])?
+}
+
+/// Saves the working text, or the text of one saved reply.
+pub fn History.save_text(mut h: History, identifier: str, content: str, reply: Option<i64>) needs { std.sys.Fs } fails { Error } {
+    require(characters(content) <= MAX_CONVERSATION_CHARACTERS, "A document must fit within 120,000 characters.")?
+    if reply is .Some(number) {
+        let changed = run(mut h.db, "UPDATE conversation_rewrites SET text = ? WHERE identifier = ? AND history_identifier = ?",
+            [text(content), .Int(number), text(identifier)])?
+        if changed != 1 { fail Error.NotFound }
+    } else {
+        let _ = run(mut h.db, SAVE_SOURCE, [text(identifier), text(content)])?
+    }
+    let _ = h.write_note(identifier)?
+}
+
+/// The saved replies of a conversation, oldest first.
+pub fn History.replies(mut h: History, identifier: str) -> Vec<Reply> needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut h.db, "SELECT identifier, history_identifier, instruction, text, model, created_at FROM conversation_rewrites WHERE history_identifier = ? ORDER BY identifier", [text(identifier)])?
+    let result: Vec<Reply> = []
+    for row in 0..rows.len() {
+        result.push(Reply {
+            identifier: number_or_null(rows, row, 0) ?? 0, history_identifier: text_at(rows, row, 1),
+            instruction: text_at(rows, row, 2), text: text_at(rows, row, 3),
+            model: text_at(rows, row, 4), created_at: text_at(rows, row, 5),
+        })
+    }
+    result
+}
+
+/// Saves a complete reply.
+pub fn History.add_reply(mut h: History, identifier: str, instruction: str, content: str, model: str) -> Reply needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    require(!words.trim(instruction).is_empty() && !words.trim(content).is_empty(), "A rewrite needs an instruction and a complete result.")?
+    let created = timestamp()
+    let _ = run(mut h.db, ADD_REPLY, [text(identifier), text(instruction), text(content), text(model), text(created)])?
+    Reply {
+        identifier: h.db.last_insert_rowid(), history_identifier: identifier.clone(), instruction: instruction.clone(),
+        text: content.clone(), model: model.clone(), created_at: created,
+    }
+}
+
+/// Adds a separate recording to the end of a conversation and returns the conversation's text.
+pub fn History.append_recording(mut h: History, identifier: str, segment: Entry) -> str needs { std.sys.Fs } fails { Error } {
+    let entry = h.find(identifier)?
+    require(entry.mode == "dictation" && segment.mode == "dictation" && identifier != segment.identifier,
+        "Continue recording requires a separate completed dictation.")?
+    begin(mut h.db)?
+    let output = finish(mut h.db, try append_rows(mut h.db, entry, segment))?
+    let _ = h.write_note(identifier)?
+    output
+}
+
+priv fn append_rows(mut db: bsqlite.Database, entry: Entry, segment: Entry) -> str needs { std.sys.Fs } fails { Error } {
+    require(!is_segment(mut db, segment.identifier)?, "This recording has already been appended.")?
+    let has_segments = query(mut db, "SELECT 1 FROM recording_continuations WHERE history_identifier = ?", [text(segment.identifier)])?
+    require(has_segments.is_empty() && !is_segment(mut db, entry.identifier)?,
+        "Continue the original conversation, not an individual recording segment.")?
+    let combined = continued(edited_text(mut db, entry.identifier)? ?? entry.raw_text.clone(), segment.raw_text)
+    let reply = query(mut db, "SELECT text, identifier FROM conversation_rewrites WHERE history_identifier = ? ORDER BY identifier DESC LIMIT 1", [text(entry.identifier)])?
+    let output = if reply.is_empty() { combined.clone() } else { continued(text_at(reply, 0, 0), segment.delivered_text) }
+    require(fits(combined) && fits(output), "This conversation is full. The new recording remains in History.")?
+    own_segment(mut db, segment.identifier, entry.identifier)?
+    let _ = run(mut db, SAVE_SOURCE, [text(entry.identifier), text(combined)])?
+    let _ = run(mut db, "UPDATE conversation_rewrites SET text = ? WHERE identifier = ?", [text(output), number(number_or_null(reply, 0, 1))])?
+    output
+}
+
+/// `addition` as a new paragraph after `earlier`.
+priv fn continued(earlier: str, addition: str) -> str {
+    // Trimming behind a visible mark takes only the whitespace at the end.
+    let kept = words.trim("|$earlier")
+    "${kept[1..]}\n\n${words.trim(addition)}"
+}
+
+priv fn fits(content: str) -> bool { characters(content) <= MAX_CONVERSATION_CHARACTERS }
+
+priv fn is_segment(mut db: bsqlite.Database, identifier: str) -> bool needs { std.sys.Fs } fails { Error } {
+    one_text(mut db, "SELECT history_identifier FROM recording_continuations WHERE segment_identifier = ?", [text(identifier)])?.is_some()
+}
+
+priv fn own_segment(mut db: bsqlite.Database, segment: str, conversation: str) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut db, "INSERT INTO recording_continuations(segment_identifier, history_identifier) VALUES (?, ?)", [text(segment), text(conversation)])?
+}
+
+/// Moves everything of the conversation `source` into `target`. A failure leaves both as they were.
+pub fn History.merge(mut h: History, target: str, source: str) -> Entry needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    require(target != source, "Choose a different conversation to merge with.")?
+    begin(mut h.db)?
+    finish(mut h.db, try merge_rows(mut h.db, target, source))?
+    let _ = h.write_note(target)?
+    remove_note(h, source)?
+    h.find(target)?
+}
+
+priv fn merge_rows(mut db: bsqlite.Database, target: str, source: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let sources: Vec<str> = []
+    let outputs: Vec<str> = []
+    let has_replies = false
+    for identifier in [target.clone(), source.clone()] {
+        let entry = find_entry(mut db, identifier)?
+        require(entry.mode == "dictation" && !is_segment(mut db, identifier)?, "Choose two separate dictation conversations.")?
+        let edited = edited_text(mut db, identifier)?
+        let reply = one_text(mut db, "SELECT text FROM conversation_rewrites WHERE history_identifier = ? ORDER BY identifier DESC LIMIT 1", [text(identifier)])?
+        if reply.is_some() { has_replies = true }
+        let delivered = if entry.delivered_text.is_empty() { entry.raw_text.clone() } else { entry.delivered_text.clone() }
+        outputs.push(reply ?? (edited.clone() ?? delivered))
+        sources.push(edited ?? entry.raw_text)
+    }
+    let combined = std.text.join(sources, "\n\n")
+    let output = std.text.join(outputs, "\n\n")
+    require(fits(combined) && fits(output), "The combined conversation exceeds 120,000 characters. Both chats are unchanged.")?
+    let _ = run(mut db, SAVE_SOURCE, [text(target), text(combined)])?
+    for table in ["conversation_rewrites", "recording_continuations", "conversation_screenshots", "conversation_annotations"] {
+        let _ = run(mut db, "UPDATE $table SET history_identifier = ? WHERE history_identifier = ?", [text(target), text(source)])?
+    }
+    if has_replies || output != combined {
+        let _ = run(mut db, ADD_REPLY, [text(target), text("Merged conversations"), text(output), text(MERGE_MODEL), text(timestamp())])?
+    }
+    own_segment(mut db, source, target)?
+    let _ = run(mut db, "UPDATE transcription_history SET title_revision = title_revision + 1 WHERE identifier IN (?, ?)", [text(target), text(source)])?
+}
+
+/// A conversation that a search found, and when it was last added to.
+priv struct Hit { entry: Entry, newest: str }
+
+/// Conversations that contain `wanted` in any case, the most recently used first. With
+/// `merge_target_for`, only those that conversation could be merged with.
+pub fn History.search(mut h: History, wanted: str, limit: i64, merge_target_for: Option<str>) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
+    let needle = words.fold(words.trim(wanted))
+    let edited = edits_containing(mut h.db, needle)?
+    let hits: Vec<Hit> = []
+    for group in move conversations(mut h)? {
+        let .Some(entry) = group.entries.find({ entry => entry.identifier == group.owner }) else { continue }
+        if merge_target_for is .Some(target) && (entry.identifier == target || entry.mode != "dictation") { continue }
+        if !edited.contains(group.owner) && !group.entries.any({ entry => entry.contains(needle) }) { continue }
+        let newest = entry.created_at.clone()
+        for part in group.entries { if part.created_at > newest { newest = part.created_at.clone() } }
+        hits.push(Hit { entry, newest })
+    }
+    hits.sort_by({ (a: Hit, b: Hit) -> Ordering => b.newest.cmp(a.newest) })
+    if limit >= 0 { hits.truncate(std.num.min(limit.to_u64(), hits.len())) }
+    hits.map({ hit => hit.entry.clone() })
+}
+
+priv fn Entry.contains(entry: Entry, needle: str) -> bool {
+    needle.is_empty() || words.fold(entry.title ?? "").contains(needle) || words.fold(entry.raw_text).contains(needle)
+        || words.fold(entry.delivered_text).contains(needle)
+}
+
+/// The conversations whose edited text or saved replies contain `needle`.
+priv fn edits_containing(mut db: bsqlite.Database, needle: str) -> Set<str> needs { std.sys.Fs } fails { Error } {
+    let rows = query(mut db, "SELECT history_identifier, text, '' FROM conversation_sources UNION ALL SELECT history_identifier, text, instruction FROM conversation_rewrites", [])?
+    let owners = Set.new<str>()
+    for row in 0..rows.len() {
+        if words.fold(text_at(rows, row, 1)).contains(needle) || words.fold(text_at(rows, row, 2)).contains(needle) {
+            let _ = owners.insert(text_at(rows, row, 0))
+        }
+    }
+    owners
+}

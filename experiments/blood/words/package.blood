@@ -5,7 +5,7 @@ Package {
     caps: [.Fs, .Random]
     test_caps: [.Env]
     ffi: Ffi {
-        symbols: ["mluva_words_now"]
+        symbols: ["mluva_words_moment"]
         common: Link {
             c_sources: ["now.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]

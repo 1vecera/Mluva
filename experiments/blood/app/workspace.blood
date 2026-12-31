@@ -93,7 +93,8 @@ pub fn update(mut s: State, move m: Msg, mut asks: Vec<mluva.window.Ask>) {
             }
             s.title = .None
         }
-        .Copy => asks.push(.Copy(s.editor.words()))
-        .Continue | .CopyPath => ()
+        .Copy => asks.push(.Copy { text: s.editor.words(), said: "Copied. Paste in the target application." })
+        .Continue => asks.push(.Continue(s.open.id.clone()))
+        .CopyPath => asks.push(.Library(.NotePath(s.open.id.clone())))
     }
 }

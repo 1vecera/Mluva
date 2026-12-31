@@ -7,4 +7,6 @@ ws="$here/tmp/$name/ws"; mkdir -p "$ws/tests" "$ws/build"; cd "$here"
 rsync -a --delete "$@" vendor tools "$ws/"
 members=; for p in "$@"; do members="$members\"$p\", "; done
 sed -E "s#(members: \[).*(\"vendor/abi\")#\1$members\2#" workspace.blood > "$ws/workspace.blood"
+cp package.lock "$ws/" 2>/dev/null || :
+cd "$ws" && tools/blood pkg lock >/dev/null 2>&1 || :
 echo "$ws"

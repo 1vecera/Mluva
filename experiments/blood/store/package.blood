@@ -1,0 +1,13 @@
+/// What Mluva keeps on disk: settings, the history database and the timing ledger, in files only
+/// the owner can read. No window, no sound and no network.
+Package {
+    name: "store"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    test_caps: [.Env, .Process, .Scheduler]
+    deps: [
+        // Blood's own SQLite engine: the same file format, held open by one owner. `sql.sqlite` adds a
+        // connection pool and write-ahead files on top, which one worker thread does not need.
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "words", caps: [.Fs, .Random], allow_ffi: true }
+    ]
+}
