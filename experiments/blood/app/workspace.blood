@@ -82,6 +82,10 @@ priv fn heading(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
             v.key(.Enter, ui.Mods {}, .TitleDone(true))
             v.key(.Escape, ui.Mods {}, .TitleDone(false))
             mluva.look.icon_button(mut v, l, "title-close", mluva.icon.CLOSE, "Close title editor", false, .TitleDone(false))
+        } else if s.open.id.is_empty() {
+            mluva.look.heading(mut v, l, "title", s.open.title, .Strong)
+            v.space()
+            mluva.look.button(mut v, l, "copy", "Copy", .Plain, .Copy)
         } else {
             let st = v.style(ui.Style {
                 bg: .Some(ui.Color.clear()), color: .Some(l.c.ink), hover_bg: .Some(l.wash(0.065)), radius: mluva.look.RADIUS, pad: ui.Insets.xy(8.0, 4.0)
@@ -158,17 +162,18 @@ priv fn listening(mut v: ui.View<Msg>, l: mluva.look.Look, live: mluva.engine.Sh
     }
 }
 
-pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, live: mluva.engine.Shown, now_ns: u64) {
+pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, live: mluva.engine.Shown, incognito: bool, now_ns: u64) {
     v.col("workspace", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
         if !(live.phase is .Idle) {
             listening(mut v, l, live, now_ns)
-        } else if s.open.id.len() == 0 {
+        } else if s.open.id.is_empty() && s.editor.words().is_empty() {
             welcome(mut v, l)
         } else {
             heading(mut v, l, s)
             v.scope("editor", .Edit) { mut v => mluva.editor.draw(mut v, l, s.editor, "This conversation has no text.") }
         }
-        mluva.look.text(mut v, l, "notice", if s.open.id.len() > 0 && live.phase is .Idle { "Edits save automatically." } else { "Text is delivered automatically when you stop." }, .Small)
+        let told = if incognito && (s.open.id.is_empty() || !(live.phase is .Idle)) { "Incognito: this dictation is not saved." } else if s.open.id.len() > 0 && live.phase is .Idle { "Edits save automatically." } else { "Text is delivered automatically when you stop." }
+        mluva.look.text(mut v, l, "notice", told, .Small)
     }
 }
 

@@ -1,0 +1,256 @@
+/// Qwen3-ASR in llama.cpp's server: started for this app only, on this computer's own address, behind a random token.
+namespace local
+
+priv const FAILED: str = "Qwen transcription failed. Try CPU or a smaller model."
+priv const START_FAILED: str = "Qwen could not start. Try CPU or download the runtime again."
+priv const TIME_LIMIT: str = "Local transcription timed out or returned too much data."
+priv const LONGEST_START_NS: u64 = 90_000_000_000
+priv const LONGEST_LINE: u64 = 65_536
+priv const LONGEST_TEXT: u64 = 100_000
+/// Far more than any answer that is allowed.
+priv const LARGEST_ANSWER: u64 = 64_000_000
+/// The model hears 25 seconds at a time.
+priv const PIECE_BYTES: u64 = 800_000
+/// What the model writes between the name of the language and the text.
+priv const TEXT_MARK: str = "<asr_text>"
+
+/// How the model names the languages, in the order of `speech.languages`.
+priv const LANGUAGE_NAMES: [str; 30] = [
+    "English", "Chinese", "Cantonese", "Arabic", "German", "French", "Spanish", "Portuguese", "Indonesian", "Italian"
+    "Korean", "Russian", "Thai", "Vietnamese", "Japanese", "Turkish", "Hindi", "Malay", "Dutch", "Swedish"
+    "Danish", "Finnish", "Polish", "Czech", "Filipino", "Persian", "Greek", "Hungarian", "Macedonian", "Romanian"
+]
+
+priv fn qwen_preflight(o: Options, m: Model, language: str) needs { std.sys.Fs } fails { speech.Error } {
+    if !speech.supports(QWEN, language) { fail failure("This language is not supported by Qwen. Choose another local model.") }
+    if !model_ready(o.data, m) || !runtime_ready(o.data, o.device) { fail failure("Download Qwen and its runtime in Settings → Providers first.") }
+}
+
+/// The server program with nothing but the environment it needs.
+priv fn server_command(o: Options, token: str) -> std.sys.Command needs { std.sys.Fs } fails { speech.Error } {
+    let program = runtime_program(o.data, o.device)
+    if o.stand_in.is_empty() && !native_program(program) { fail failure(FAILED) }
+    let command = bound_to_us(if o.stand_in.is_empty() { program } else { o.stand_in[0].clone() })
+    for at in 1..std.num.max(o.stand_in.len(), 1) { command.args.push(o.stand_in[at].clone()) }
+    let cache = "${o.data}/qwen-cache"
+    private_folder(cache)?
+    let environ = o.environ.clone()
+    for line in ["HF_HUB_OFFLINE=1", "XDG_CACHE_HOME=$cache", "__GL_SHADER_DISK_CACHE_PATH=$cache", "OMP_NUM_THREADS=4"] { environ.push(line.clone()) }
+    if !token.is_empty() { environ.push("LLAMA_API_KEY=$token") }
+    command.env = .Some(environ)
+    command
+}
+
+priv fn quiet_options(move stdout: std.sys.Stream) -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions { stdin: .Null, stdout, stderr: .Null, own_group: true, reset_sigpipe: true }
+}
+
+/// Starts the server and waits until it has the model in memory.
+priv fn start_server(o: Options, m: Model, stop: std.sync.Atomic<bool>) -> Loaded
+    needs { speech.Socket, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } fails { speech.Error } {
+    let target = if o.device == "cuda" { graphics_card(o, stop)? } else { "none" }
+    let secret = std.sys.Random.bytes(32) catch { _ => fail failure(FAILED) }
+    // The server reads its token from the environment, so it is in no file and on no command line.
+    let token = std.enc.base64_str(secret, .UrlNoPad)
+    let port = free_port() catch { _ => fail failure(FAILED) }
+    let folder = model_folder(o.data, m)
+    let command = server_command(o, token)?
+    for word in [
+        "-m", "$folder/${m.files[0].name}", "--mmproj", "$folder/${m.files[1].name}", "--host", "127.0.0.1", "--port", "$port"
+        "--no-webui", "--log-disable", "-c", "2048", "-np", "1", "-t", "4", "-tb", "4", "--fit", "off"
+        "--device", target.clone(), "-ngl", if target == "none" { "0" } else { "99" }
+    ] { command.args.push(word.clone()) }
+    if target == "none" { for word in ["--no-mmproj-offload", "--no-op-offload"] { command.args.push(word.clone()) } }
+    let child = std.sys.spawn_io(command, quiet_options(.Null)) catch { _ => fail failure(FAILED) }
+    let l = Loaded { child, port, token, largest: o.largest_memory }
+    errdefer end_model(move l)
+    let until = std.sys.Clock.now() + LONGEST_START_NS
+    loop {
+        watch(mut l, stop, START_FAILED)?
+        let answer = try exchange(mut l, "/health", [], std.sys.Clock.now() + 500_000_000, stop)
+        if answer is .Ok(.Whole { .. }) { break }
+        if std.sys.Clock.now() > until { fail failure("Qwen startup timed out. Try a smaller model.") }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    l
+}
+
+/// A port nobody listens on.
+priv fn free_port() -> u16 needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Fs.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+/// The name llama.cpp gives the first NVIDIA card.
+priv fn graphics_card(o: Options, stop: std.sync.Atomic<bool>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { speech.Error } {
+    let command = server_command(o, "")?
+    command.args.push("--list-devices")
+    let child = std.sys.spawn_io(command, quiet_options(.Capture)) catch { _ => fail failure(FAILED) }
+    defer std.sys.IoChild.abort(move child)
+    let listed = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + 15_000_000_000
+    loop {
+        if stop.load(.Acquire) { fail failure(CANCELLED) }
+        if std.sys.Clock.now() > until { fail failure(FAILED) }
+        match try child.read_stdout_within(mut listed, 100_000_000) {
+            .Ok(0) => { break }
+            .Ok(_) => {}
+            .Err(e) => { if !(e.kind is .TimedOut) { fail failure(FAILED) } }
+        }
+    }
+    if (try child.wait_within(1_000_000_000)).ok() != .Some(.Some(.Code { code: 0 })) { fail failure(FAILED) }
+    first_nvidia(listed.to_str() catch { _ => fail failure(FAILED) }) ?? fail failure("No supported NVIDIA Vulkan device found. Choose CPU.")
+}
+
+/// Finds the first line such as `Vulkan1: NVIDIA RTX A1000`.
+priv fn first_nvidia(listed: str) -> Option<str> {
+    for line in listed.replace("\r", "\n").split("\n") {
+        let entry = line.trim()
+        let .Ok(colon) = (try entry.find(": ")) else { continue }
+        let name = entry[0..colon].clone()
+        if !name.starts_with("Vulkan") || !entry[colon..].contains("NVIDIA") { continue }
+        let number: Option<u64> = try std.num.parse_u64(name[6..])
+        if number.is_some() { return .Some(name) }
+    }
+    .None
+}
+
+/// How one request to the server went.
+priv enum Exchanged {
+    Whole { body: Vec<u8> }
+    /// It failed, was refused or was cut off.
+    Broken
+    /// The time was over; `begun` when the answer had already started.
+    Late { begun: bool }
+}
+
+/// Sends `body`, or only asks when it is empty.
+priv fn exchange(mut l: Loaded, path: str, body: [u8], until: u64, stop: std.sync.Atomic<bool>) -> Exchanged
+    needs { speech.Socket, std.sys.Clock, std.sys.Fs } fails { speech.Error } {
+    let headers = if body.is_empty() { "" } else { "Content-Type: application/json\nAuthorization: Bearer ${l.token}" }
+    let handle = speech.Socket.http_open(std.bytes.of_str("http://127.0.0.1:${l.port}$path"), std.bytes.of_str(headers), body, LARGEST_ANSWER, 180)
+    if handle == 0 { return .Broken }
+    defer speech.Socket.http_close(handle)
+    while speech.Socket.http_wait(handle, STEP_MS) == 0 {
+        watch(mut l, stop, FAILED)?
+        if std.sys.Clock.now() > until { return .Late { begun: speech.Socket.http_status(handle) != 0 } }
+    }
+    let length = speech.Socket.http_length(handle)
+    if speech.Socket.http_status(handle) != 200 || length < 0 { return .Broken }
+    let whole = Vec.filled(length.to_u64(), 0u8)
+    speech.Socket.http_take(handle, mut whole)
+    .Whole { body: whole }
+}
+
+/// Recognises a recording piece by piece.
+priv fn hear(mut l: Loaded, pcm: [u8], language: str, stop: std.sync.Atomic<bool>) -> speech.Heard
+    needs { speech.Socket, std.sys.Clock, std.sys.Fs } fails { speech.Error } {
+    let parts: Vec<str> = []
+    let spoken = ""
+    let at: u64 = 0
+    while at < pcm.len() {
+        let end = std.num.min(at + PIECE_BYTES, pcm.len())
+        let request = question(pcm[at..end], language)
+        let until = std.sys.Clock.now() + LONGEST_ANSWER_NS
+        match exchange(mut l, "/v1/chat/completions", std.bytes.of_str(request), until, stop)? {
+            .Whole { body } => {
+                let answer = read_answer(body, language != "auto")?
+                parts.push(answer.text)
+                if spoken.is_empty() { spoken = answer.language }
+            }
+            .Broken => fail failure(FAILED)
+            .Late { begun } => fail failure(if begun { TIME_LIMIT } else { FAILED })
+        }
+        at = end
+    }
+    let text = std.text.join(parts, " ")
+    speech.Heard { text: speech.trim(text).to_owned(), language: if language == "auto" && !spoken.is_empty() { spoken } else { language.clone() } }
+}
+
+/// The request for one piece of sound. A chosen language is put into the model's mouth.
+priv fn question(pcm: [u8], language: str) -> str {
+    let sound = std.enc.base64_str(speech.wav(pcm), .Standard)
+    let messages = "{\"role\":\"user\",\"content\":[{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"$sound\",\"format\":\"wav\"}}]}"
+    let more = ""
+    let known = speech.languages(QWEN)
+    for at in 0..known.len() {
+        if language != known[at].code && language != known[at].iso { continue }
+        messages.push(",{\"role\":\"assistant\",\"content\":\"language ${LANGUAGE_NAMES[at]}$TEXT_MARK\"}")
+        more = ",\"continue_final_message\":true,\"add_generation_prompt\":false"
+    }
+    "{\"messages\":[$messages],\"temperature\":0,\"max_tokens\":512,\"stream\":true,\"cache_prompt\":false$more}"
+}
+
+/// The text of one piece, and the stored code of the language the model named, empty when it named none.
+priv struct Answer { text: str, language: str }
+
+/// Reads the server's stream of events up to `data: [DONE]`.
+priv fn read_answer(body: [u8], chosen: bool) -> Answer fails { speech.Error } {
+    let text = ""
+    let length: u64 = 0
+    let from: u64 = 0
+    while from < body.len() {
+        let end = from
+        while end < body.len() && body[end] != '\n' { end += 1 }
+        // The line break counts, as in the present app.
+        if std.num.min(end + 1, body.len()) - from > LONGEST_LINE { fail failure(TIME_LIMIT) }
+        let line = body[from..end]
+        from = end + 1
+        if finishes(line) { return answer_from(text, chosen) }
+        if line.len() < 6 || std.enc.hex_str(line[0..6]) != "646174613a20" { continue }
+        let event = std.json.Value.parse_bytes(line[6..line.len()]) catch { _ => fail failure(FAILED) }
+        let piece = spoken_piece(event)?
+        for _ in piece.chars() { length += 1 }
+        if length > LONGEST_TEXT { fail failure("Local transcription returned too much data.") }
+        text.push(piece)
+    }
+    fail failure("Local transcription stream ended early. Please retry the recording.")
+}
+
+/// Whether a line is `data: [DONE]`, whatever blanks are around it.
+priv fn finishes(line: [u8]) -> bool {
+    let start: u64 = 0
+    let end = line.len()
+    while start < end && blank(line[start]) { start += 1 }
+    while end > start && blank(line[end - 1]) { end -= 1 }
+    end - start == 12 && std.enc.hex_str(line[start..end]) == std.enc.hex_str(std.bytes.of_str("data: [DONE]"))
+}
+
+priv fn blank(byte: u8) -> bool { byte == 32 || (byte >= 9 && byte <= 13) }
+
+/// The text one event adds; empty for events without any.
+priv fn spoken_piece(event: std.json.Value) -> str fails { speech.Error } {
+    if !event.is_object() { fail failure(FAILED) }
+    let .Some(choices) = event.get_view("choices") else { return "" }
+    if nothing(choices) { return "" }
+    let .Some(first) = choices.at_view(0) else { fail failure(FAILED) }
+    if !choices.is_array() || !first.is_object() { fail failure(FAILED) }
+    if first.get_view("finish_reason") is .Some(why) && why.as_str() == .Some("length") {
+        fail failure("Local transcript exceeded its output limit. Try a shorter recording.")
+    }
+    let .Some(delta) = first.get_view("delta") else { return "" }
+    if !delta.is_object() { fail failure(FAILED) }
+    let .Some(content) = delta.get_view("content") else { return "" }
+    if content.is_null() { return "" }
+    content.as_str() ?? fail failure(FAILED)
+}
+
+/// What Python calls false, as the server's first client did: nothing, zero or empty.
+priv fn nothing(v: std.json.Value) -> bool {
+    if v.is_array() || v.is_object() { return v.len() == 0 }
+    v.is_null() || v.as_bool() == .Some(false) || v.as_f64() == .Some(0.0) || v.as_str() == .Some("")
+}
+
+/// Splits `language Czech<asr_text>Dobrý den`. Without the mark the text counts only when the language was chosen.
+priv fn answer_from(said: str, chosen: bool) -> Answer {
+    let .Ok(mark) = (try said.find(TEXT_MARK)) else {
+        return Answer { text: if chosen { speech.trim(said).to_owned() } else { "" }, language: "" }
+    }
+    let named = said[0..mark].clone().replace("language ", "")
+    let name = speech.trim(named)
+    let language = ""
+    let known = speech.languages(QWEN)
+    for at in 0..known.len() { if name == LANGUAGE_NAMES[at] { language = known[at].code.clone() } }
+    Answer { text: speech.trim(said[mark + TEXT_MARK.len()..]).to_owned(), language }
+}

@@ -1,0 +1,102 @@
+/// Everything that differs between Linux and macOS: how the screen is photographed, where Hyprland
+/// answers and which folders live in memory. On macOS drawing on the screen is not available yet.
+namespace annotate
+
+/// Raw pictures are in folders with this name. The installed Mluva uses another one and leaves them alone.
+priv const FRAMES: str = "mluva-blood-annotation-"
+
+priv fn linux() -> bool { std.os.target() is .Linux }
+priv fn unavailable() -> Error { Error { message: "Screen annotation could not start; this recording continues without it." } }
+
+/// The sockets of the running Hyprland, or why this desktop has none.
+pub struct Desktop { socket: str, events: str }
+
+/// Finds Hyprland from the environment's `XDG_RUNTIME_DIR` and `HYPRLAND_INSTANCE_SIGNATURE`.
+pub fn desktop(runtime: str, signature: str) -> Desktop fails { Error } {
+    if !linux() { fail Error { message: "Screen annotation is not available on macOS yet." } }
+    if runtime.is_empty() || signature.is_empty() || signature.contains("/") { fail Error { message: "Screen annotation needs Hyprland." } }
+    Desktop { socket: "$runtime/hypr/$signature/.socket.sock", events: "$runtime/hypr/$signature/.socket2.sock" }
+}
+
+/// The program that writes a picture of one screen to a file. A JPEG is several times faster than a PNG.
+priv fn camera(screen: str, path: str) -> Option<std.sys.Command> {
+    if !linux() { return .None }
+    let command = std.sys.command("grim")
+    command.args = ["-t", "jpeg", "-q", "90", "-o", screen.clone(), path.clone()]
+    command.stdout = .Null
+    command.stderr = .Null
+    command.timeout_ns = 3_000_000_000
+    .Some(command)
+}
+
+/// Takes a wanted picture with the boxes of the windows on it; `.None` when that did not work. Blocks
+/// for the picture's time, so call it away from the main thread.
+pub fn take(shot: Shot, socket: str) -> Option<Frame> needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let .Some(command) = camera(shot.screen.name, shot.path) else { return .None }
+    let output: Option<std.sys.Output> = try std.sys.Process.run(command)
+    if output.is_none() { let _done = (try std.sys.Fs.remove(shot.path)).is_ok(); return .None }
+    frame_from(shot, windows(socket, shot.screen))
+}
+
+/// The frame of a picture that is already in its file.
+priv fn frame_from(shot: Shot, move boxes: Vec<WindowBox>) -> Option<Frame> needs { std.sys.Fs } {
+    let .Ok(stat) = (try std.sys.Fs.lstat(shot.path)) else { return .None }
+    let loaded = try load(shot.path)
+    let .Ok(picture) = move loaded else { let _done = (try std.sys.Fs.remove(shot.path)).is_ok(); return .None }
+    let width = picture.w.to_u64()
+    let height = picture.h.to_u64()
+    .Some(Frame { t: shot.t, screen: shot.screen.name.clone(), path: shot.path.clone(), width, height, bytes: stat.len, grey: grey_of(picture.pixels, width, height), windows: move boxes })
+}
+
+/// Creates a private folder for one recording's raw pictures under `runtime`, which must live in memory
+/// so that pictures of the screen never reach the disk.
+pub fn frames_folder(runtime: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    if !in_memory(runtime) {
+        fail Error { message: "Screen annotation needs a memory-backed runtime directory (XDG_RUNTIME_DIR), so screen images never reach the disk; this recording continues without it." }
+    }
+    let .Ok(bytes) = (try std.sys.Random.bytes(6)) else { fail unavailable() }
+    let folder = "$runtime/$FRAMES${std.enc.hex_str(bytes)}"
+    if (try std.sys.Fs.create_dir_mode(folder, 0o700)).is_err() { fail unavailable() }
+    folder
+}
+
+/// Whether a folder is on a file system kept in memory.
+priv fn in_memory(folder: str) -> bool needs { std.sys.Fs } {
+    if !linux() { return false }
+    let .Ok(path) = (try std.sys.Fs.resolve(folder)) else { return false }
+    let read: Option<str> = try std.sys.Fs.read_text("/proc/self/mounts")
+    let .Some(mounts) = read else { return false }
+    let longest: u64 = 0
+    let memory = false
+    for line in mounts.lines() {
+        let words = line.split_whitespace()
+        if words.len() < 3 { continue }
+        let at = words[1].clone()
+        // A later mount at the same place covers the earlier one.
+        if (path == at || at == "/" || path.starts_with("$at/")) && at.len() >= longest { longest = at.len(); memory = words[2] == "tmpfs" || words[2] == "ramfs" }
+    }
+    memory
+}
+
+/// Removes a recording's raw pictures, once its bundle is written or it is cancelled. Only folders made
+/// by `frames_folder` are touched.
+pub fn remove_frames(folder: str) needs { std.sys.Fs } {
+    let name = (try std.path.file_name(folder)).ok() ?? ""
+    if name.starts_with(FRAMES) && kind_of(folder) == .Some(.Dir) { let _done = (try std.sys.Fs.remove_tree(folder)).is_ok() }
+}
+
+/// Removes raw pictures a killed Mluva left behind, except the folder `keep`.
+pub fn remove_stale_frames(runtime: str, keep: str) needs { std.sys.Fs } {
+    let .Ok(entries) = (try std.sys.Fs.list(runtime)) else { return }
+    for entry in entries { if "$runtime/${entry.name}" != keep { remove_frames("$runtime/${entry.name}") } }
+}
+
+/// The watchdog's whole work, for a small process of its own: says `ready`, waits until its input closes
+/// because Mluva finished or died, then removes that recording's bindings and raw pictures.
+pub fn stand_guard(socket: str, token: str, folder: str) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out(std.bytes.of_str("ready\n"))).is_err() { return }
+    let heard = std.bytes.Bytes.new()
+    loop { if (try std.sys.Stdio.read_in(mut heard)) is .Ok(n) { if n == 0 { break }; heard.clear() } else { break } }
+    let _ = unbind_keys(socket, token)
+    remove_frames(folder)
+}

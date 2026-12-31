@@ -1,0 +1,414 @@
+/// The text field that has the keyboard, through the desktop's accessibility service (AT-SPI).
+/// Only positions and states are read, never the field's text.
+namespace desktop
+
+/// One element of a program's window: the program's name on the bus and the element's path.
+@derive(Eq)
+struct Node { name: str, path: str }
+
+/// A remembered field: which one, and where in it the text belongs.
+pub struct Field {
+    node: Node
+    application: str
+    /// Whether the field takes edits from other programs directly.
+    editable: bool
+    selection: Option<(i32, i32)>
+    caret: i32
+    /// Set for a selection in Chromium, which must stay untouched: see `Kept`.
+    kept: Option<Kept>
+}
+
+/// Chromium counts the ends of a selection in two ways, so Mluva cannot set it again. It leaves the
+/// selection in place instead and watches the field; any change since means that it must not paste.
+@derive(Copy)
+priv struct Kept { characters: i32, watch: u64 }
+
+/// What happened in the watched field since it was remembered.
+priv struct Watch { id: u64, node: Node, changed: bool = false, inserted: Option<(i32, i32)> = .None }
+
+/// Follows which field has the keyboard.
+linear struct Focus {
+    priv bus: Bus
+    /// This process. Its own windows are never a target.
+    priv own: u32
+    priv field: Option<Node> = .None
+    /// Whether the service has reported a change yet; from then on its reports count and no search does.
+    priv reported: bool = false
+    /// The process behind each program on the bus. Names are never used twice, so an entry stays true.
+    priv pids: Map<str, u32>
+    priv watch: Option<Watch> = .None
+    priv watches: u64 = 0
+}
+
+priv const REGISTRY: str = "org.a11y.atspi.Registry"
+priv const ROOT: str = "/org/a11y/atspi/accessible/root"
+priv const ACCESSIBLE: str = "org.a11y.atspi.Accessible"
+priv const TEXT: str = "org.a11y.atspi.Text"
+priv const EDITABLE_TEXT: str = "org.a11y.atspi.EditableText"
+priv const EVENTS: str = "org.a11y.atspi.Event.Object"
+priv const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+/// The service's numbers for states and for the role of a password field.
+priv const ACTIVE: u64 = 1
+priv const EDITABLE: u64 = 7
+priv const FOCUSED: u64 = 12
+priv const PASSWORD: u32 = 40
+/// How long one program may take to answer; a hanging one must not hold up a recording.
+priv const PROGRAM_NS: u64 = 800_000_000
+priv const SEARCH_NS: u64 = 1_500_000_000
+priv const LARGEST_WINDOW: u64 = 20_000
+
+fn Focus.absent() -> Focus { Focus { bus: Bus.absent(), own: 0, pids: Map.new() } }
+
+/// Connects to the accessibility service. It is not started when the person has it switched off.
+fn Focus.open(s: Session) -> Focus needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    let address = accessibility_address(s)?
+    let focus = Focus { bus: Bus.open(address)?, own: std.os.current_pid(), pids: Map.new() }
+    errdefer focus.close()
+    focus.listen("state-changed:focused", "")?
+    focus.bus.subscribe("type='signal',interface='$EVENTS',member='StateChanged',arg0='focused'")?
+    focus.bus.subscribe("type='signal',sender='$REGISTRY',interface='$EVENTS',member='ChildrenChanged',path='$ROOT'")?
+    focus
+}
+
+fn Focus.close(move f: Focus) needs { std.os.Libc } {
+    let Focus { bus, .. } = move f
+    Bus.close(move bus)
+}
+
+priv fn accessibility_address(s: Session) -> str needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    let bus = Bus.open(s.bus_address())?
+    defer bus.close()
+    let disabled = Error { message: "Desktop accessibility is disabled" }
+    let status = bus.call_within("org.a11y.Bus", "/org/a11y/bus", PROPERTIES, "Get", [.Text("org.a11y.Status"), .Text("IsEnabled")], CallHow { ns: 1_000_000_000, start_service: false }) catch { _ => fail disabled }
+    let enabled = status.len() == 1 && match status[0] {
+        .Any(inside) => inside[0] is .Flag(true)
+        _ => false
+    }
+    if !enabled { fail disabled }
+    let given = s.variable("AT_SPI_BUS_ADDRESS")
+    if !given.is_empty() { return given }
+    let answer = bus.call("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", [])?
+    if answer.len() == 1 { answer[0].as_text() ?? "" } else { "" }
+}
+
+/// Tells programs, or only `program`, that somebody wants these events.
+priv fn Focus.listen(mut f: Focus, event: str, program: str) needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    let _ = f.bus.call_within(REGISTRY, "/org/a11y/atspi/registry", REGISTRY, "RegisterEvent", [.Text("object:$event"), .List { of: "s", items: [] }, .Text(program.clone())], CallHow { ns: PROGRAM_NS })?
+}
+
+priv fn unclear() -> Error { Error { message: "The field did not answer as expected." } }
+
+/// Asks an element. It fails when the element is gone, refuses or does not answer in time.
+priv fn Focus.ask(mut f: Focus, node: Node, interface: str, member: str, body: [Value]) -> Vec<Value> needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    f.bus.call_within(node.name, node.path, interface, member, body, CallHow { ns: PROGRAM_NS, start_service: false })?
+}
+
+/// Asks for one number.
+priv fn Focus.number(mut f: Focus, node: Node, interface: str, member: str, body: [Value]) -> i32 needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    let answer = f.ask(node, interface, member, body)?
+    if answer.len() != 1 { fail unclear() }
+    match answer[0] {
+        .Int(n) => n
+        .Uint(n) => n.to_i32()
+        .Any(inside) => if inside[0] is .Int(n) { n } else { fail unclear() }
+        _ => fail unclear()
+    }
+}
+
+/// Asks for something to be done, and whether it was.
+priv fn Focus.does(mut f: Focus, node: Node, interface: str, member: str, body: [Value]) -> bool needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    let answer = f.ask(node, interface, member, body)?
+    answer.len() == 1 && answer[0] is .Flag(true)
+}
+
+/// How many characters the field holds (`CharacterCount`) or where its caret is (`CaretOffset`).
+priv fn Focus.property(mut f: Focus, node: Node, name: str) -> i32 needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    f.number(node, PROPERTIES, "Get", [.Text(TEXT.clone()), .Text(name.clone())])?
+}
+
+priv fn Focus.has_state(mut f: Focus, node: Node, state: u64) -> bool needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    let answer = f.ask(node, ACCESSIBLE, "GetState", [])?
+    if answer.len() == 1 && answer[0] is .List { items, .. } {
+        if items.get_view(state / 32) is .Some(.Uint(bits)) { return (bits.to_u64() >> (state % 32)) & 1 == 1 }
+    }
+    fail unclear()
+}
+
+/// Which kinds of questions the element answers.
+priv fn Focus.interfaces(mut f: Focus, node: Node) -> Vec<str> needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    let answer = f.ask(node, ACCESSIBLE, "GetInterfaces", [])?
+    if answer.len() == 1 && answer[0] is .List { items, .. } {
+        let names: Vec<str> = []
+        for item in items { names.push(item.as_text() ?? "") }
+        return names
+    }
+    fail unclear()
+}
+
+/// The element that a pair of program and path names.
+priv fn node_in(v: Value) -> Option<Node> {
+    match v {
+        .Group { items, .. } => if items.len() == 2 { .Some(Node { name: items[0].as_text() ?? "", path: items[1].as_text() ?? "" }) } else { .None }
+        .Any(inside) => node_in(inside[0])
+        _ => .None
+    }
+}
+
+priv fn Focus.children(mut f: Focus, node: Node) -> Vec<Node> needs { std.os.Libc, std.sys.Clock } {
+    let found: Vec<Node> = []
+    let answer = f.ask(node, ACCESSIBLE, "GetChildren", []) catch { Error { .. } => return found }
+    if answer.len() == 1 && answer[0] is .List { items, .. } {
+        for item in items { if node_in(item) is .Some(child) { found.push(child.clone()) } }
+    }
+    found
+}
+
+/// The process behind a program on the bus; 0 when it is gone.
+priv fn Focus.process(mut f: Focus, name: str) -> u32 needs { std.os.Libc, std.sys.Clock } {
+    if f.pids.lookup(name) is .Some(pid) { return pid }
+    let answer = f.bus.call(DAEMON, "/org/freedesktop/DBus", DAEMON, "GetConnectionUnixProcessID", [.Text(name.clone())]) catch { Error { .. } => return 0 }
+    let pid = if answer.len() == 1 && answer[0] is .Uint(n) { n } else { 0 }
+    f.pids.insert(name.clone(), pid)
+    pid
+}
+
+/// Chromium shows its web pages to other programs only after one of them has asked for its attributes.
+priv fn Focus.announce(mut f: Focus, program: Node) needs { std.os.Libc, std.sys.Clock } {
+    let pid = f.process(program.name)
+    if pid != 0 && pid != f.own { let _ = try f.ask(program, ACCESSIBLE, "GetAttributes", []) }
+}
+
+/// Looks for the focused field once, for a program that had the keyboard before Mluva started.
+/// `hear` should run regularly afterwards.
+fn Focus.search(mut f: Focus) needs { std.os.Libc, std.sys.Clock } {
+    let root = Node { name: REGISTRY, path: ROOT }
+    let until = std.sys.Clock.now() + SEARCH_NS
+    let windows: Vec<Node> = []
+    for program in f.children(root) {
+        f.announce(program)
+        for window in f.children(program) { if (try f.has_state(window, ACTIVE)) is .Ok(true) { windows.push(window.clone()) } }
+    }
+    let found: Vec<Node> = []
+    let whole = windows.len() == 1 && f.process(windows[0].name) != f.own
+    let visited: u64 = 0
+    while whole && !windows.is_empty() {
+        if visited == LARGEST_WINDOW || std.sys.Clock.now() > until { whole = false }
+        visited += 1
+        let node = windows.pop() ?? return
+        if (try f.has_state(node, FOCUSED)) is .Ok(true) {
+            if (try f.interfaces(node)) is .Ok(names) { if names.contains(TEXT) { found.push(node.clone()) } }
+        }
+        windows.append_move(f.children(node))
+    }
+    f.hear()
+    if !f.reported && whole && found.len() == 1 { f.field = .Some(found[0].clone()) }
+}
+
+/// Takes in everything the service has reported so far. False when that was not possible.
+fn Focus.hear(mut f: Focus) -> bool needs { std.os.Libc, std.sys.Clock } {
+    for _ in 0..LARGEST_WINDOW {
+        match f.bus.signal(0, NO_WAKE) {
+            .Message(m) => f.note(m)
+            .Late => return true
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn Focus.note(mut f: Focus, m: Message) needs { std.os.Libc, std.sys.Clock } {
+    if m.interface != EVENTS || m.body.len() < 4 { return }
+    let source = Node { name: m.sender.clone(), path: m.path.clone() }
+    let (.Text(kind), .Int(first), .Int(second)) = (m.body[0].clone(), m.body[1].clone(), m.body[2].clone()) else { return }
+    if m.member == "StateChanged" && kind == "focused" {
+        let pid = f.process(m.sender)
+        f.reported = true
+        if first != 0 {
+            f.field = if pid != 0 && pid != f.own { .Some(source) } else { .None }
+        } else if pid == 0 || pid == f.own || f.field == .Some(source) { f.field = .None }
+        return
+    }
+    if m.member == "ChildrenChanged" && kind.starts_with("add") && m.path == ROOT {
+        if node_in(m.body[3]) is .Some(program) { f.announce(program) }
+        return
+    }
+    if f.watch is .Some(watch) {
+        if watch.node != source { return }
+        let next = watch.clone()
+        match m.member {
+            "TextSelectionChanged" | "TextCaretMoved" => next.changed = true
+            "TextChanged" => {
+                next.changed = true
+                next.inserted = if kind == "insert" && first >= 0 && second > 0 && first <= std.i32.MAX - second { .Some((first, first + second)) } else { .None }
+            }
+            _ => ()
+        }
+        f.watch = .Some(next)
+    }
+}
+
+/// The program that has the keyboard, as the history and the own words name it; empty when unknown.
+fn Focus.application(mut f: Focus) -> str needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    let _ = f.hear()
+    let node = f.field.clone() ?? return ""
+    let role = f.number(node, ACCESSIBLE, "GetRole", []) ?? return ""
+    if role.to_u32() == PASSWORD { "" } else { executable_of(f.process(node.name)) }
+}
+
+/// The field that has the keyboard, with the place in it where text belongs. None for a password, for
+/// something without text, and when the program does not answer.
+fn Focus.remember(mut f: Focus) -> Option<Field> needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    f.unwatch()
+    let _ = f.hear()
+    let node = f.field.clone() ?? return .None
+    (try f.field_at(node)).ok()
+}
+
+priv fn Focus.field_at(mut f: Focus, node: Node) -> Field needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if f.process(node.name) == f.own || f.number(node, ACCESSIBLE, "GetRole", [])?.to_u32() == PASSWORD { fail unclear() }
+    let interfaces = f.interfaces(node)?
+    if !interfaces.contains(TEXT) { fail unclear() }
+    let application = executable_of(f.process(node.name))
+    let selections = f.number(node, TEXT, "GetNSelections", [])?
+    let kept: Option<Kept> = if selections == 1 && is_chromium(application) { .Some(f.keep(node)?) } else { .None }
+    // Firefox reports an edit as done that its page never sees, so it gets the paste key instead.
+    let direct = kept is .None && !is_firefox(application)
+    let editable = f.has_state(node, EDITABLE)? && direct && interfaces.contains(EDITABLE_TEXT)
+    let caret = f.property(node, "CaretOffset")?
+    let selection: Option<(i32, i32)> = .None
+    if selections > 0 {
+        let range = f.ask(node, TEXT, "GetSelection", [.Int(0)])?
+        if range.len() != 2 { fail unclear() }
+        let (.Int(start), .Int(end)) = (range[0].clone(), range[1].clone()) else { fail unclear() }
+        if start < 0 || end < start { fail unclear() }
+        selection = .Some((start, end))
+    } else if caret < 0 { fail unclear() }
+    let field = Field { node: node.clone(), application, editable, selection, caret, kept }
+    if field.kept is .Some(k) { if !f.untouched(field, k)? { fail unclear() } }
+    field
+}
+
+/// Starts to watch a field whose selection must stay as it is.
+priv fn Focus.keep(mut f: Focus, node: Node) -> Kept needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    f.watches += 1
+    f.watch = .Some(Watch { id: f.watches, node: node.clone() })
+    for (event, member) in [("text-selection-changed", "TextSelectionChanged"), ("text-caret-moved", "TextCaretMoved"), ("text-changed", "TextChanged")] {
+        f.bus.subscribe("type='signal',sender='${node.name}',interface='$EVENTS',member='$member'")?
+        f.listen(event, node.name)?
+    }
+    Kept { characters: f.property(node, "CharacterCount")?, watch: f.watches }
+}
+
+/// Ends the watch and what was asked of the bus for it.
+priv fn Focus.unwatch(mut f: Focus) needs { std.os.Libc, std.sys.Clock } {
+    let watch = f.watch.clone() ?? return
+    f.watch = .None
+    for (event, member) in [("text-selection-changed", "TextSelectionChanged"), ("text-caret-moved", "TextCaretMoved"), ("text-changed", "TextChanged")] {
+        let _ = try f.bus.unsubscribe("type='signal',sender='${watch.node.name}',interface='$EVENTS',member='$member'")
+        let _ = try f.bus.call_within(REGISTRY, "/org/a11y/atspi/registry", REGISTRY, "DeregisterEvent", [.Text("object:$event")], CallHow { ns: PROGRAM_NS })
+    }
+}
+
+/// Whether the watched field is the same one and has not changed since.
+priv fn Focus.untouched(mut f: Focus, field: Field, kept: Kept) -> bool needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    if !f.hear() || !f.quiet(kept) { return false }
+    let same = f.property(field.node, "CharacterCount")? == kept.characters && f.property(field.node, "CaretOffset")? == field.caret && f.number(field.node, TEXT, "GetNSelections", [])? == 1
+    same && f.hear() && f.quiet(kept)
+}
+
+priv fn Focus.quiet(f: Focus, kept: Kept) -> bool {
+    if f.watch is .Some(w) { w.id == kept.watch && !w.changed } else { false }
+}
+
+/// Makes the remembered field and its place current again. False means that nothing may be put there.
+fn Focus.restore(mut f: Focus, field: Field) -> bool needs { std.os.Libc, std.sys.Clock } { f.bring_back(field) catch { Error { .. } => false } }
+
+priv fn Focus.bring_back(mut f: Focus, field: Field) -> bool needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    let _ = f.hear()
+    let current = f.field == .Some(field.node.clone())
+    if field.kept is .Some(kept) {
+        return current && f.has_state(field.node, FOCUSED)? && f.untouched(field, kept)? && f.field == .Some(field.node.clone())
+    }
+    if !field.editable && !current { return false }
+    if !f.has_state(field.node, FOCUSED)? && !f.does(field.node, "org.a11y.atspi.Component", "GrabFocus", [])? { return false }
+    match field.selection {
+        .None => f.does(field.node, TEXT, "SetCaretOffset", [.Int(field.caret)])?
+        .Some((start, end)) => if f.number(field.node, TEXT, "GetNSelections", [])? > 0 {
+            f.does(field.node, TEXT, "SetSelection", [.Int(0), .Int(start), .Int(end)])?
+        } else {
+            f.does(field.node, TEXT, "AddSelection", [.Int(start), .Int(end)])?
+        }
+    }
+}
+
+/// Edits the field directly; nothing when it does not allow that. After false it is unknown what the
+/// field did, so the caller must not try again in another way.
+fn Focus.insert(mut f: Focus, field: Field, text: str) -> Option<bool> needs { std.os.Libc, std.sys.Clock } {
+    if !field.editable { return .None }
+    .Some(f.edit(field, text) catch { Error { .. } => false })
+}
+
+priv fn Focus.edit(mut f: Focus, field: Field, text: str) -> bool needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    let at = field.caret
+    if field.selection is .Some((start, end)) {
+        if !f.does(field.node, EDITABLE_TEXT, "DeleteText", [.Int(start), .Int(end)])? { return false }
+        at = start
+    }
+    // A zero character ends a text on the bus.
+    let end = text.find("\u{0}") catch { std.NotFound { .. } => text.len() }
+    if !f.does(field.node, EDITABLE_TEXT, "InsertText", [.Int(at), .Text(text[0..end].clone()), .Int(text.len().to_i32())])? { return false }
+    let _ = try f.does(field.node, TEXT, "SetCaretOffset", [.Int(at + characters(text))])
+    true
+}
+
+/// Whether the text has arrived, from the caret's place alone; nothing when the field does not say.
+fn Focus.confirm(mut f: Focus, field: Field, text: str) -> Option<bool> needs { std.os.Libc, std.sys.Clock } {
+    (try f.arrived(field, text)).ok() ?? .None
+}
+
+priv fn Focus.arrived(mut f: Focus, field: Field, text: str) -> Option<bool> needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    if field.kept is .Some(kept) { return f.replaced(field, kept, text)? }
+    // Firefox counts in UTF-16 units and the others in characters.
+    let length = if is_firefox(field.application) { utf16_units(text) } else { characters(text) }
+    let from = if field.selection is .Some((start, _)) { start } else { field.caret }
+    .Some(f.property(field.node, "CaretOffset")? == from + length)
+}
+
+/// The same for a kept selection. The watched events say what was inserted; the caret, the removed
+/// characters and the insertion must all fit the whole text.
+priv fn Focus.replaced(mut f: Focus, field: Field, kept: Kept, text: str) -> Option<bool> needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    if !f.hear() { return .None }
+    if f.field != .Some(field.node.clone()) { return .Some(false) }
+    let caret = f.property(field.node, "CaretOffset")?
+    if f.number(field.node, TEXT, "GetNSelections", [])? != 0 { return .Some(false) }
+    let length = characters(text)
+    let start = caret - length
+    let removed = length - (f.property(field.node, "CharacterCount")? - kept.characters)
+    if start < 0 || removed <= 0 || (field.caret != start && field.caret != start + removed) { return .Some(false) }
+    let .Some(watch) = f.watch else { return .Some(false) }
+    if watch.id != kept.watch || !watch.changed { return .Some(false) }
+    let (from, to) = watch.inserted ?? return .None
+    // Chromium may count unchanged text before the insertion in, but never less than the insertion.
+    if from <= start && caret <= to { .Some(true) } else { .None }
+}
+
+priv fn characters(text: str) -> i32 {
+    let n: i32 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+priv fn utf16_units(text: str) -> i32 {
+    let n: i32 = 0
+    for c in text.chars() {
+        let code: u32 = c
+        n += if code > 0xFFFF { 2 } else { 1 }
+    }
+    n
+}
+
+priv fn is_firefox(application: str) -> bool { program_name(application) is "firefox" | "firefox-bin" | "firefox-esr" }
+
+priv fn is_chromium(application: str) -> bool {
+    program_name(application) is "chromium" | "chromium-browser" | "chrome" | "google-chrome" | "google-chrome-stable" | "google-chrome-beta" | "google-chrome-unstable"
+}

@@ -1,0 +1,63 @@
+/// Keys on Hyprland. It lets a program bind keys while it runs, so no file changes and no approval is needed:
+/// the bindings live in the compositor's memory until the app takes them back or the settings are reloaded.
+namespace desktop
+
+/// A key and what it starts. `press` and `release` are words that the running app understands.
+@derive(Eq)
+pub struct Bind { pub key: str, pub about: str, pub press: str, pub release: str = "" }
+
+/// What our own bindings are called, so that they never count as somebody else's.
+priv const OURS: str = "Mluva Blood"
+
+/// Whether keys can be bound this way.
+pub fn Session.on_hyprland(s: Session) -> bool { !s.hyprland_socket().is_empty() }
+
+priv fn lua_text(text: str) -> str { "'${text.replace("\\", "\\\\").replace("'", "\\'")}'" }
+
+/// The names of keys that something else already answers to.
+priv fn taken(answer: [u8], binds: [Bind]) -> Vec<str> {
+    let list: Result<std.json.Value, std.json.Bad> = try { std.json.Value.parse_bytes(answer)? }
+    let found: Vec<str> = []
+    let .Ok(all) = list else { return found }
+    for i in 0..all.len() {
+        let .Some(b) = all.at_view(i) else { continue }
+        let name = if b.get_view("key") is .Some(k) { k.as_str() ?? "" } else { "" }
+        let mods = if b.get_view("modmask") is .Some(m) { m.as_u64() ?? 0 } else { 0 }
+        let about = if b.get_view("description") is .Some(d) { d.as_str() ?? "" } else { "" }
+        if mods != 0 || about.starts_with(OURS) { continue }
+        for bind in binds { if std.text.lower(bind.key) == std.text.lower(name) && !found.contains(bind.key) { found.push(bind.key.clone()) } }
+    }
+    found
+}
+
+/// Binds our keys unless they are bound already; `again` replaces them.
+priv fn script(binds: [Bind], program: str, again: bool) -> str {
+    let lua = if again { REMOVE.clone() } else { "" }
+    lua.push("if not _G.mluva_blood_binds then _G.mluva_blood_binds = {")
+    for b in binds {
+        lua.push(" hl.bind(${lua_text(b.key)}, hl.dsp.exec_cmd(${lua_text("\"$program\" ${b.press}")}), { description = ${lua_text("$OURS: ${b.about}")} }),")
+        if !b.release.is_empty() { lua.push(" hl.bind(${lua_text(b.key)}, hl.dsp.exec_cmd(${lua_text("\"$program\" ${b.release}")}), { release = true, description = ${lua_text("$OURS: ${b.about}")} }),") }
+    }
+    lua.push(" } end")
+    lua
+}
+
+/// Our handles, not key names: nothing of another program can be unbound.
+priv const REMOVE: str = "for _, b in ipairs(_G.mluva_blood_binds or {}) do b:remove() end; _G.mluva_blood_binds = nil; "
+
+/// Binds the keys that are free and returns those that are not. With `again` the old ones are taken back first;
+/// without it nothing happens while they are still bound.
+pub fn Session.bind(s: Session, binds: [Bind], program: str, again: bool) -> Vec<str> needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    let path = s.hyprland_socket()
+    let answer = query(path, "j/binds") catch { std.os.Errno { .. } => fail Error { message: "Could not contact Hyprland for shortcut configuration." } }
+    let used = taken(answer.view_of(), binds)
+    let free: Vec<Bind> = []
+    for b in binds { if !used.contains(b.key) { free.push(b.clone()) } }
+    let said = query(path, "/eval ${script(free, program, again)}") catch { std.os.Errno { .. } => fail Error { message: "Could not contact Hyprland for shortcut configuration." } }
+    if std.text.from_utf8_lossy(said.view_of()).trim() != "ok" { fail Error { message: "Hyprland rejected shortcut configuration." } }
+    used
+}
+
+pub fn Session.unbind(s: Session) needs { std.os.Libc, std.sys.Clock } {
+    if s.on_hyprland() { let _ = try query(s.hyprland_socket(), "/eval $REMOVE") }
+}

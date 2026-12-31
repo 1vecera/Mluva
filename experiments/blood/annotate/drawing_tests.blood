@@ -1,0 +1,84 @@
+/// The live side: strokes, pins, wanted pictures and what the overlay shows.
+namespace annotate
+
+priv fn started() -> Drawing {
+    let left = Screen { name: "DP-1", x: 0.0, y: 0.0, width: 1000.0, height: 800.0, scale: 1.0 }
+    Drawing.new([left, Screen { name: "HDMI-A-1", x: 1000.0, ..left }], "/frames")
+}
+
+test "ink stays hidden until the clean picture under it is taken, then fades" {
+    let d = started()
+    d.moved("DP-1", 5.0, 5.0, 10)
+    assert(!d.drawing() && !d.has_marks())
+    d.key_down(.Some(Point { x: 100.0, y: 100.0 }))
+    d.moved("DP-1", 130.0, 100.0, 1000)
+    d.moved("DP-1", 200.0, 100.0, 1100)
+    let .Some(shot) = d.next_shot() else { assert(false); return }
+    assert(shot.screen.name == "DP-1" && shot.t == 1000 && shot.path == "/frames/frame-1.jpg" && d.next_shot().is_none())
+    assert(d.waiting() && d.shapes("DP-1", 1100).lines.is_empty())
+    d.taken(shot, .None, 1150)
+    let now = d.shapes("DP-1", 1200)
+    // The place of the press leads the stroke; white lies under the red.
+    assert(!d.waiting() && now.lines.len() == 2 && now.lines[0].a == Point { x: 100.0, y: 100.0 } && now.lines[0].width == 7.0)
+    assert(now.lines[1].colour == INK && d.shapes("HDMI-A-1", 1200).lines.is_empty())
+    d.key_up(2000)
+    assert(d.shapes("DP-1", 2700).lines[1].colour.a == 1.0 && d.shapes("DP-1", 3000).lines[1].colour.a == 0.5)
+    assert(d.moving(3200) && !d.moving(3300) && d.shapes("DP-1", 3300).lines.is_empty())
+    let c = d.finish(4000)
+    assert(c.duration_ms == 4000 && c.strokes.len() == 1 && c.strokes[0].t0 == 1000 && c.strokes[0].t1 == 2000 && c.strokes[0].points.len() == 3)
+}
+
+test "ink that still fades is gone before the next picture" {
+    let d = started()
+    d.key_down(.None)
+    d.moved("DP-1", 0.0, 0.0, 0)
+    d.moved("DP-1", 100.0, 0.0, 50)
+    if d.next_shot() is .Some(shot) { d.taken(shot, .None, 60) }
+    d.key_up(100)
+    assert(!d.shapes("DP-1", 200).lines.is_empty())
+    d.key_down(.None)
+    assert(d.shapes("DP-1", 200).lines.is_empty())
+}
+
+test "a stroke that crosses to another screen becomes two" {
+    let d = started()
+    d.key_down(.None)
+    d.moved("DP-1", 900.0, 10.0, 0)
+    d.moved("DP-1", 990.0, 10.0, 50)
+    d.moved("HDMI-A-1", 5.0, 10.0, 60)
+    d.moved("HDMI-A-1", 90.0, 10.0, 90)
+    let c = d.finish(100)
+    assert(c.strokes.len() == 2 && c.strokes[0].t1 == 60 && c.strokes[1].screen == "HDMI-A-1")
+}
+
+test "pins are numbered where the pointer is, and answer with a ring" {
+    let d = started()
+    d.pressed(.Some(Point { x: 1300.0, y: 200.0 }), 500)
+    d.moved("DP-1", 40.0, 50.0, 600)
+    d.pressed(.None, 700)
+    let .Some(shot) = d.next_shot() else { assert(false); return }
+    d.taken(shot, .None, 520)
+    assert(d.shapes("HDMI-A-1", 520).rings[0].radius == 10.0 && d.moving(900) && d.shapes("HDMI-A-1", 970).rings.is_empty())
+    let c = d.finish(1000)
+    assert(c.strokes[0].screen == "HDMI-A-1" && c.strokes[0].points[0].x == 300.0 && c.strokes[1].pin == .Some(2) && c.strokes[1].points[0].y == 50.0)
+}
+
+test "drift while typing a capital is no mark" {
+    let d = started()
+    d.key_down(.Some(Point { x: 100.0, y: 100.0 }))
+    d.moved("DP-1", 104.0, 103.0, 1000)
+    assert(!d.has_marks())
+    assert(d.finish(2000).strokes.is_empty())
+}
+
+test "long ink fits the canvas and keeps its shape" {
+    let d = started()
+    d.key_down(.None)
+    for i in 0..3000 {
+        let a = i.to_f64() / 40.0
+        d.moved("DP-1", 500.0 + i.to_f64() / 10.0 * std.f64.cos(a), 400.0 + i.to_f64() / 10.0 * std.f64.sin(a), i)
+    }
+    if d.next_shot() is .Some(shot) { d.taken(shot, .None, 3000) }
+    let lines = d.shapes("DP-1", 3000).lines
+    assert(lines.len() <= MAX_LINES && lines.len() > 100)
+}

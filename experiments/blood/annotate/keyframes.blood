@@ -1,0 +1,135 @@
+/// Chooses the pictures an agent should see. Screens are photographed only when a mark begins, so every
+/// picture shows marks; marks of one gesture share one.
+namespace annotate
+
+/// The size of the grey copy that screens are compared by.
+priv const GREY_WIDTH: u64 = 64
+priv const GREY_HEIGHT: u64 = 36
+priv const GREY_PIXELS: u64 = 2304
+/// Marks share a picture while their screen changed by less than this.
+priv const SAME_SCREEN: f64 = 0.05
+/// Marks are one gesture when each begins within this long of the previous one's end, so that separate
+/// gestures keep the words said during each.
+priv const GESTURE_GAP_MS: u64 = 2500
+/// A gesture ends past this time or this many strokes, so that one picture stays legible.
+priv const GROUP_MS: u64 = 20_000
+priv const GROUP_STROKES: u64 = 12
+/// A grey level that moves by more than this has visibly changed.
+priv const CHANGED: f64 = 0.1
+
+/// The grey copy of RGBA pixels.
+priv fn grey_of(pixels: [u8], width: u64, height: u64) -> Vec<f64> {
+    let grey: Vec<f64> = Vec.with_capacity(GREY_PIXELS)
+    for y in 0..GREY_HEIGHT {
+        let row = (2 * y + 1) * height / (2 * GREY_HEIGHT)
+        for x in 0..GREY_WIDTH {
+            let i = (row * width + (2 * x + 1) * width / (2 * GREY_WIDTH)) * 4
+            grey.push((0.2126 * pixels[i].to_f64() + 0.7152 * pixels[i + 1].to_f64() + 0.0722 * pixels[i + 2].to_f64()) / 255.0)
+        }
+    }
+    grey
+}
+
+/// How different two screens are, from 0 to 1: overall, by the fourth most changed of 8×6 blocks, or by
+/// the share of places that changed. A moving pointer never counts; a dialog or banner does.
+priv fn screen_diff(a: [f64], b: [f64]) -> f64 {
+    if a.len != GREY_PIXELS || b.len != GREY_PIXELS { return 1.0 }
+    let total = 0.0
+    let changed: u64 = 0
+    let blocks: Vec<f64> = Vec.filled(48, 0.0)
+    for i in 0..GREY_PIXELS {
+        let d = std.f64.abs(a[i] - b[i])
+        total += d
+        if d > CHANGED { changed += 1 }
+        blocks[i / GREY_WIDTH / 6 * 8 + i % GREY_WIDTH / 8] += d / 48.0
+    }
+    let count = GREY_PIXELS.to_f64()
+    let share = std.f64.min(changed.to_f64() / count * 3.0, 1.0)
+    let fourth = 0.0
+    for _ in 0..4 {
+        let top: u64 = 0
+        for i in 1..blocks.len() { if blocks[i] > blocks[top] { top = i } }
+        fourth = blocks[top]
+        blocks[top] = 0.0
+    }
+    std.f64.max(std.f64.max(total / count, std.f64.min(fourth * 1.4, 1.0)), share)
+}
+
+/// The frame that best shows a screen at `t`: the first one within two seconds after it, otherwise the
+/// latest one before it, otherwise the first one there is.
+priv fn frame_near(frames: [Frame], screen: str, t: u64) -> Option<u64> {
+    let after: Option<u64> = .None
+    let before: Option<u64> = .None
+    let first: Option<u64> = .None
+    for i in 0..frames.len {
+        if frames[i].screen != screen { continue }
+        let taken = frames[i].t
+        if taken >= t && taken <= t + 2000 && (after.is_none() || taken < frames[after ?? 0].t) { after = .Some(i) }
+        if taken <= t && (before.is_none() || taken >= frames[before ?? 0].t) { before = .Some(i) }
+        if first.is_none() || taken < frames[first ?? 0].t { first = .Some(i) }
+    }
+    if after.is_some() { after } else if before.is_some() { before } else { first }
+}
+
+/// How different the frames of two marks are; marks without a frame never match.
+priv fn frames_differ(frames: [Frame], a: Option<u64>, b: Option<u64>) -> f64 {
+    let .Some(i) = a else { return 1.0 }
+    let .Some(j) = b else { return 1.0 }
+    screen_diff(frames[i].grey, frames[j].grey)
+}
+
+/// Whether mark `i` continues the gesture `group` on an unchanged screen.
+priv fn same_gesture(capture: Capture, marks: [Mark], shown: [Option<u64>], group: [u64], i: u64) -> bool {
+    let last = group[group.len - 1]
+    let mark = marks[i]
+    let strokes = mark.strokes.len()
+    for j in group { strokes += marks[j].strokes.len() }
+    if marks[last].screen != mark.screen || less(mark.t0, marks[last].t1) > GESTURE_GAP_MS { return false }
+    if less(mark.t1, marks[group[0]].t0) > GROUP_MS || strokes > GROUP_STROKES { return false }
+    for event in capture.events { if event.t > marks[last].t1 && event.t < mark.t0 { return false } }
+    frames_differ(capture.frames, shown[last], shown[i]) < SAME_SCREEN
+}
+
+/// The pictures in time order, numbered from 1, with the speech each one covers.
+priv fn keyframes_of(capture: Capture, marks: [Mark], transcript: Transcript) -> Vec<Keyframe> {
+    let shown: Vec<Option<u64>> = []
+    for mark in marks { shown.push(frame_near(capture.frames, mark.screen, mark.t0)) }
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..marks.len {
+        if !groups.is_empty() && same_gesture(capture, marks, shown, groups[groups.len() - 1], i) {
+            let last = groups.len() - 1
+            groups[last].push(i)
+        } else { groups.push([i]) }
+    }
+    while groups.len() > MAX_KEYFRAMES { merge_closest(mut groups, capture.frames, marks, shown) }
+    let keyframes: Vec<Keyframe> = []
+    let times: Vec<u64> = []
+    for group in groups {
+        // The frame of the last mark shows the screen all of them were drawn on.
+        let .Some(frame) = shown[group[group.len() - 1]] else { continue }
+        let words: Vec<str> = []
+        let pins_only = true
+        for i in group { words.push(marks[i].description.clone()); if marks[i].pin.is_none() { pins_only = false } }
+        times.push(marks[group[0]].t0)
+        keyframes.push(Keyframe { index: keyframes.len() + 1, t: marks[group[0]].t0, frame, event: std.text.join(words, "; "), marks: group.clone(), pins_only })
+    }
+    let said = said_at(times, transcript)
+    for i in 0..keyframes.len() { keyframes[i].said = said[i].clone() }
+    keyframes
+}
+
+/// Joins the two neighbours that are most alike, on one screen if possible.
+priv fn merge_closest(mut groups: Vec<Vec<u64>>, frames: [Frame], marks: [Mark], shown: [Option<u64>]) {
+    let best: u64 = 0
+    let least = std.f64.INFINITY
+    for k in 0..groups.len() - 1 {
+        let a = groups[k][groups[k].len() - 1]
+        let b = groups[k + 1][0]
+        let apart = if marks[a].screen == marks[b].screen { 0.0 } else { 2.0 }
+        let difference = apart + frames_differ(frames, shown[a], shown[b])
+        if difference < least { least = difference; best = k }
+    }
+    let next = groups[best + 1].clone()
+    for i in next { groups[best].push(i) }
+    let _done = (try groups.remove(best + 1)).is_ok()
+}

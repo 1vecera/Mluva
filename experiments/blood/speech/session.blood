@@ -8,13 +8,13 @@ pub shareable extern service Socket {
     priv fn receive(handle: u64, timeout_ms: i32) -> i64 = "mluva_ws_receive";
     priv fn take(handle: u64, mut out: [u8]) = "mluva_ws_take";
     priv fn close(handle: u64) = "mluva_ws_close";
-    priv fn http_open(url: [u8], headers: [u8], body: [u8], limit: u64, quiet_s: i32) -> u64 = "mluva_http_open";
-    priv fn http_wait(handle: u64, timeout_ms: i32) -> i32 = "mluva_http_wait";
-    priv fn http_status(handle: u64) -> i32 = "mluva_http_status";
-    priv fn http_retry_after(handle: u64) -> i64 = "mluva_http_retry_after";
-    priv fn http_length(handle: u64) -> i64 = "mluva_http_length";
-    priv fn http_take(handle: u64, mut out: [u8]) = "mluva_http_take";
-    priv fn http_close(handle: u64) = "mluva_http_close";
+    pub fn http_open(url: [u8], headers: [u8], body: [u8], limit: u64, quiet_s: i32) -> u64 = "mluva_http_open";
+    pub fn http_wait(handle: u64, timeout_ms: i32) -> i32 = "mluva_http_wait";
+    pub fn http_status(handle: u64) -> i32 = "mluva_http_status";
+    pub fn http_retry_after(handle: u64) -> i64 = "mluva_http_retry_after";
+    pub fn http_length(handle: u64) -> i64 = "mluva_http_length";
+    pub fn http_take(handle: u64, mut out: [u8]) = "mluva_http_take";
+    pub fn http_close(handle: u64) = "mluva_http_close";
 }
 
 priv const SESSION_TIMEOUT_MS: i32 = 10_000

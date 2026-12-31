@@ -1,0 +1,97 @@
+/// Everything in this package that differs between operating systems. On macOS each function says that
+/// the thing is not there, so the app copies the text and lets the person paste it.
+namespace desktop
+
+priv fn linux() -> bool { std.os.target() is .Linux }
+
+/// The address of the session's message bus; empty where there is none.
+fn Session.bus_address(s: Session) -> str {
+    if !linux() { return "" }
+    let given = s.variable("DBUS_SESSION_BUS_ADDRESS")
+    let folder = s.variable("XDG_RUNTIME_DIR")
+    if given.is_empty() && !folder.is_empty() { "unix:path=$folder/bus" } else { given }
+}
+
+/// Whether windows belong to X11 and not to Wayland.
+priv fn Session.x11(s: Session) -> bool {
+    let kind = words.fold(s.variable("XDG_SESSION_TYPE"))
+    if !kind.is_empty() { return kind == "x11" }
+    !s.variable("DISPLAY").is_empty() && s.variable("WAYLAND_DISPLAY").is_empty()
+}
+
+/// A command with its arguments in one text; none of them contains a space.
+priv fn command(program: str, args: str) -> std.sys.Command {
+    let c = std.sys.command(program)
+    if !args.is_empty() { c.args = args.split(" ") }
+    c
+}
+
+/// The command that puts its input on the clipboard.
+fn Session.clipboard_command(s: Session) -> Option<std.sys.Command> needs { std.os.Libc } {
+    if !linux() { return .Some(command("pbcopy", "")) }
+    let x11 = s.x11()
+    let .Some(program) = s.program(if x11 { "xclip" } else { "wl-copy" }) else { return .None }
+    .Some(command(program, if x11 { "-selection clipboard" } else { "" }))
+}
+
+/// The command that presses the paste key of `application` once, or nothing when no helper can do
+/// it safely whatever the keyboard layout is.
+fn Session.paste_command(s: Session, application: str) -> Option<std.sys.Command> needs { std.os.Libc } {
+    if !linux() { return .None }
+    let terminal = is_terminal(application)
+    if s.x11() {
+        if s.program("xdotool") is .Some(p) { return .Some(command(p, if terminal { "key --clearmodifiers ctrl+shift+v" } else { "key --clearmodifiers ctrl+v" })) }
+    } else if s.program("wtype") is .Some(p) {
+        return .Some(command(p, if terminal { "-M ctrl -M shift v -m shift -m ctrl" } else { "-M ctrl v -m ctrl" }))
+    }
+    // Shift+Insert by key number: it is the same key in every layout, and terminals paste with it.
+    if terminal && s.program("ydotool") is .Some(p) && s.ydotool_ready() { return .Some(command(p, "key 42:1 110:1 110:0 42:0")) }
+    .None
+}
+
+/// Whether ydotool's daemon listens on a socket that only this person can use. Nothing is sent to it.
+priv fn Session.ydotool_ready(s: Session) -> bool needs { std.os.Libc } {
+    let folder = s.variable("XDG_RUNTIME_DIR")
+    let given = s.variable("YDOTOOL_SOCKET")
+    let path = if !given.is_empty() { given } else if !folder.is_empty() { "$folder/.ydotool_socket" } else { "/tmp/.ydotool_socket" }
+    let private: Result<bool, std.os.Errno> = try {
+        let found = std.os.stat_bytes(std.bytes.of_str(path))?
+        let me = std.sys.stat_uid(std.os.stat_bytes(std.bytes.of_str("/proc/self"))?)
+        let mode = std.sys.stat_mode(found)
+        mode & 0o170000 == 0o140000 && std.sys.stat_uid(found) == me && mode & 0o077 == 0 && mode & 0o600 == 0o600
+    }
+    if !(private is .Ok(true)) { return false }
+    // The daemon takes single messages, so a connection for a stream is refused as the wrong kind of
+    // socket when the daemon is alive, and as unreachable when it is not.
+    match try std.os.unix_connect(path) {
+        .Ok(fd) => {
+            std.os.close_quiet(move fd)
+            false
+        }
+        .Err(e) => e.code == std.os.EPROTOTYPE
+    }
+}
+
+/// The program behind a process, or its short name when the path may not be read; empty when neither is known.
+priv fn executable_of(pid: u32) -> str needs { std.sys.Fs } {
+    if pid == 0 || !linux() { return "" }
+    if (try std.sys.Fs.read_link("/proc/$pid/exe")) is .Ok(path) {
+        let end = if path.ends_with(" (deleted)") { path.len() - 10 } else { path.len() }
+        return path[0..end].clone()
+    }
+    let name = std.sys.Fs.read_text("/proc/$pid/comm") ?? ""
+    let short = words.trim(name)
+    if short.is_empty() { "" } else { "process:$short" }
+}
+
+/// Where Hyprland answers questions; empty on another desktop.
+fn Session.hyprland_socket(s: Session) -> str {
+    let instance = s.variable("HYPRLAND_INSTANCE_SIGNATURE")
+    if !linux() || instance.is_empty() { "" } else { "${s.variable("XDG_RUNTIME_DIR")}/hypr/$instance/.socket.sock" }
+}
+
+/// The command that prints the sound system's devices as JSON.
+fn Session.devices_command(s: Session) -> Option<std.sys.Command> needs { std.os.Libc } fails { Error } {
+    if !linux() { fail Error { message: "Listing sound devices is not available on this system yet." } }
+    s.program("pw-dump").map({ move p => command(p, "--no-colors") })
+}

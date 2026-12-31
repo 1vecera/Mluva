@@ -41,7 +41,7 @@ pub struct Settings {
 }
 
 /// Work for the couriers, who may wait on other programs.
-pub enum Job { Look { socket: str }, Send { id: str, target: agents.Target, text: str, history: str }, Speak { text: str, voice: str } }
+pub enum Job { Look { socket: str }, Send { id: str, target: agents.Target, text: str, history: str }, Speak { text: str, voice: str }, SaveKey { provider: str, key: str }, Devices }
 
 pub enum Word {
     Found(agents.Found)
@@ -49,6 +49,8 @@ pub enum Word {
     Taken { id: str, history: str }
     /// A spoken status did not come out.
     Mute(str)
+    Said(str)
+    Devices(desktop.Devices)
 }
 
 pub enum Msg {
@@ -82,6 +84,8 @@ pub enum Ask {
     /// One step for the timing ledger.
     Step { session: str, event: store.RouteEvent, route: store.Route, seconds: f64 }
     Save
+    /// Another session was chosen; Incognito keeps that to itself.
+    Remember
     CopyText(str)
 }
 
@@ -285,6 +289,8 @@ pub fn State.hear(mut s: State, move w: Word) {
             if !history.is_empty() { s.asks.push(.Outcome { id: history, outcome: "delivered" }) }
         }
         .Mute(why) => s.reply = why
+        // For the window, which takes them before they come here.
+        .Said(_) | .Devices(_) => ()
     }
 }
 
@@ -495,7 +501,7 @@ pub fn update(mut s: State, move m: Msg, draft: str) {
             if w is .Transcript { s.wheel.open = false; if !s.busy { s.asks.push(.Listen { agent: false }) }; return }
             let chose = w is .Choose(_)
             mluva.wheel.update(mut s.wheel, move w)
-            if chose { s.asks.push(.Save) }
+            if chose { s.asks.push(.Remember) }
         }
         .Open => if !s.busy { s.look(); s.wheel.agent_key = s.settings.agent_key.clone(); s.wheel.show(s.now) }
         .Record => { let _ = s.say(s.record()) }
@@ -533,7 +539,7 @@ pub fn State.say(mut s: State, why: Option<str>) -> bool {
 }
 
 /// Runs the couriers' work until the jobs end. Two of them work side by side, because a send may wait for a person's half-written line.
-pub fn courier(jobs: std.sync.Channel<Job>, words: std.sync.Channel<Word>, places: agents.Places, keys: std.sync.Mutex<speech.Keys>, stop: std.sync.Atomic<bool>, hush: std.sync.Atomic<bool>, bell: std.os.Fd)
+pub fn courier(jobs: std.sync.Channel<Job>, words: std.sync.Channel<Word>, places: agents.Places, session: desktop.Session, keys: std.sync.Mutex<speech.Keys>, stop: std.sync.Atomic<bool>, hush: std.sync.Atomic<bool>, bell: std.os.Fd)
 needs { speech.Socket, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let finder = agents.Finder.new(places, "")
     let socket = ""
@@ -560,6 +566,13 @@ needs { speech.Socket, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, s
                     }
                     .None => ()
                 }
+            }
+            .SaveKey { provider, key } => {
+                let _ = words.send(.Said(match try speech.save_key(provider, key) { .Ok(_) => "Key saved. You can continue.", .Err(e) => e.message.clone() }))
+            }
+            .Devices => match try session.devices() {
+                .Ok(list) => { let _ = words.send(.Devices(list)) }
+                .Err(e) => { let _ = words.send(.Said(e.message.clone())) }
             }
             .Speak { text, voice } => {
                 let key = keys.with { mut k => k.for_provider("elevenlabs") }

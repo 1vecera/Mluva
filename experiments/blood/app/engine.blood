@@ -18,7 +18,7 @@ pub struct Shown {
 pub enum Goal { Copy, Field, Agent, Keep }
 
 pub enum Order {
-    Press(Goal)
+    /// Ends a recording.
     Release
     /// Starts, or stops what is running; cancels while preparing.
     Toggle(Goal)
@@ -44,6 +44,9 @@ pub struct Take {
     /// How long the person spoke.
     pub spoken_ms: i64 = 0
     pub goal: Goal = .Copy
+    /// The field that had the keyboard when the recording began, and its program.
+    pub target: Option<desktop.Target> = .None
+    pub application: str = ""
     pub conversation: str = ""
     /// Set when this answers `Order.Retry`.
     pub retry: str = ""
@@ -56,16 +59,23 @@ pub struct Shared {
     pub shown: std.sync.Mutex<Shown>
     pub config: std.sync.Mutex<store.Config>
     pub keys: std.sync.Mutex<speech.Keys>
+    pub fields: desktop.Fields
+    /// What the keys and the command line want the window to do.
+    pub places: std.sync.Channel<mluva.control.Place>
+    /// When the recording key last went down.
+    pub pressed: std.sync.Atomic<u64>
     pub recordings: str
 }
 
-pub fn Shared.release(move a: Shared) {
-    let Shared { orders, desk, shown, config, keys, .. } = move a
+pub fn Shared.release(move a: Shared) needs { std.os.Libc } {
+    let Shared { orders, desk, shown, config, keys, fields, places, .. } = move a
     std.sync.Channel.release(move orders)
     std.sync.Channel.release(move desk)
     let _ = std.sync.Mutex.into_inner(move shown)
     let _ = std.sync.Mutex.into_inner(move config)
     let _ = std.sync.Mutex.into_inner(move keys)
+    desktop.Fields.close(move fields)
+    std.sync.Channel.release(move places)
 }
 
 priv const CHUNK_NS: u64 = 40_000_000
@@ -132,14 +142,20 @@ priv struct Sound {
     fallback: Option<str> = .None
     recognition_ns: u64 = 0
     ending: Ending = .Finished
+    target: Option<desktop.Target> = .None
+    application: str = ""
 }
 
 /// Records until the person stops. The live service gets the sound as it comes; when it fails, the recording goes on.
-priv fn record(a: Shared, setup: speech.Setup, config: store.Config, bell: std.os.Fd, mut out: Sound)
+priv fn record(a: Shared, setup: speech.Setup, config: store.Config, for_field: bool, bell: std.os.Fd, mut out: Sound)
 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, speech.Socket } fails { speech.Error } {
     let words = speech.Transcript.new()
     // The microphone starts first: what is said while the connection opens waits in its pipe.
     let mic = microphone(config)?
+    if for_field {
+        out.target = a.fields.remember()
+        out.application = if out.target is .Some(t) { t.application() } else { a.fields.application() }
+    }
     let result: Result<(), speech.Error> = try {
         let live = setup.live() && !config.prefers_batch()
         let session: Option<speech.Session> = if live { (try speech.listen(setup)).ok() } else { .None }
@@ -249,7 +265,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
     let config = a.config.with { mut c => c.clone() }
     let setup = a.keys.with { mut k => mluva.setup.speech_setup(config, k) }
     let sound = Sound {}
-    let recorded: Result<(), speech.Error> = try { record(a, setup, config, bell, mut sound)? }
+    let recorded: Result<(), speech.Error> = try { record(a, setup, config, goal is .Field, bell, mut sound)? }
     if recorded is .Err(e) {
         std.os.unlink_quiet(sound.file)
         let _ = a.desk.send(.Dropped)
@@ -278,6 +294,8 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
         recognition_ms: if live { milliseconds(sound.recognition_ns) } else { milliseconds(std.sys.Clock.now() - from) }
         spoken_ms: (sound.pcm.len() / 32).to_i64()
         goal
+        target: if sound.target is .Some(t) { .Some(t.clone()) } else { .None }
+        application: sound.application.clone()
         conversation: conversation.clone()
     }))
     false
@@ -311,7 +329,7 @@ pub fn run(a: Shared, bell: std.os.Fd) needs { std.os.Libc, std.sys.Fs, std.sys.
         let done: Result<bool, speech.Error> = try {
             match order {
                 .Quit => true
-                .Press(goal) | .Toggle(goal) => dictate(a, bell, goal, "")?
+                .Toggle(goal) => dictate(a, bell, goal, "")?
                 .Continue(id) => dictate(a, bell, .Copy, id)?
                 .Retry { id, file } => {
                     retry(a, bell, id, file)

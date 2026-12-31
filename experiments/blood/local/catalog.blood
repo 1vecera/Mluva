@@ -1,0 +1,116 @@
+/// The models that run on this computer and the runtime Qwen needs, each file pinned by size and checksum.
+namespace local
+
+pub struct File { pub name: str, pub size: u64, pub sha256: str }
+
+pub struct Model {
+    pub id: str
+    /// How the settings show it.
+    pub label: str
+    priv repo: str
+    priv revision: str
+    /// The memory it usually takes.
+    pub ram_mb: u64
+    pub files: Vec<File>
+}
+
+/// Every model Mluva offers, in the order it is offered.
+pub fn models() -> Vec<Model> {
+    [
+        Model {
+            id: "whisper-tiny", label: "Whisper Tiny", repo: "onnx-community/whisper-tiny"
+            revision: "ff4177021cc41f7db950912b73ea4fdf7d01d8e7", ram_mb: 500
+            files: [
+                File { name: "config.json", size: 2_243, sha256: "46aeea0a406afbeb563fc8e59ca10609203df4299af6a83f73752fef369efd2d" }
+                File { name: "vocab.json", size: 1_036_584, sha256: "50d6a919f0a0601d56a04eb583c780d18553aa388254ba3158eb6a00f13e2c1a" }
+                File { name: "added_tokens.json", size: 34_604, sha256: "9715fd2243b6f06a5858b5e32950d2853f73dd5bc201aafcf76f5082a2d8acd1" }
+                File { name: "onnx/encoder_model_quantized.onnx", size: 10_124_990, sha256: "2af4a414ca47aa30f61246017e5fe82b0a8d229281d1255ba666a2a7f6b84d19" }
+                File { name: "onnx/decoder_model_merged_quantized.onnx", size: 30_719_241, sha256: "25e807a962b6349356d0ea5d0dfe530b7e5bf0e2a484aeca0359d03143faddd3" }
+            ]
+        }
+        Model {
+            id: "parakeet-v3", label: "Parakeet v3", repo: "istupakov/parakeet-tdt-0.6b-v3-onnx"
+            revision: "8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce", ram_mb: 2_000
+            files: [
+                File { name: "config.json", size: 97, sha256: "666903c76b9798caf2c210afd4f6cd60b08a8dbf9800ec8d7a3bc0d2148ac466" }
+                File { name: "vocab.txt", size: 93_939, sha256: "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d" }
+                File { name: "encoder-model.int8.onnx", size: 652_183_999, sha256: "6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09" }
+                File { name: "decoder_joint-model.int8.onnx", size: 18_202_004, sha256: "eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70" }
+            ]
+        }
+        Model {
+            id: "qwen3-1.7b", label: "Qwen3-ASR 1.7B · recommended", repo: "getonit/Qwen3-ASR-1.7B-Q4_0-GGUF"
+            revision: "bdff9f9b31f387d6eb797a8d827c08904048c57c", ram_mb: 3_500
+            files: [
+                File { name: "Qwen3-ASR-1.7B-Q4_0.gguf", size: 1_229_449_152, sha256: "adf2c487fcce3993bb30c9406748f5ef111a3a28b0a6c26f34223185011427c7" }
+                File { name: "mmproj-Qwen3-ASR-1.7B-Q8_0.gguf", size: 355_709_344, sha256: "46c1d533af3f354ceb37ce855dbceff7da7fa7cf1e6a523df3b13440bd164c0d" }
+            ]
+        }
+    ]
+}
+
+priv fn model(id: str) -> Model fails { speech.Error } {
+    for one in models() { if one.id == id { return one.clone() } }
+    fail failure("Unknown local model.")
+}
+
+/// The size of the whole download.
+pub fn Model.bytes(m: Model) -> u64 {
+    let total: u64 = 0
+    for file in m.files { total += file.size }
+    total
+}
+
+/// Where the model lies under Mluva's data folder.
+priv fn model_folder(data: str, m: Model) -> str { "$data/models/${m.id}-${m.revision[0..12]}" }
+
+/// What a finished download left in its folder; empty without one.
+priv fn stamp(path: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text ?? ""
+}
+
+/// Whether the whole model is there.
+priv fn model_ready(data: str, m: Model) -> bool needs { std.sys.Fs } {
+    let folder = model_folder(data, m)
+    if stamp("$folder/.ready") != m.revision { return false }
+    for file in m.files {
+        let .Ok(found) = (try std.sys.Fs.stat("$folder/${file.name}")) else { return false }
+        if found.len != file.size { return false }
+    }
+    true
+}
+
+priv const RUNTIME_VERSION: str = "b11011"
+
+/// The llama.cpp build that runs Qwen on `device`: `cpu`, or `cuda` for an NVIDIA card, which it reaches through Vulkan.
+priv fn runtime_archive(device: str) -> File fails { speech.Error } {
+    match device {
+        "cpu" => File { name: "llama-b11011-bin-ubuntu-x64.tar.gz", size: 16_855_444, sha256: "e060290d1950469f465092230726b94464a9c2d0f56f1434cc61c7b9d5227527" }
+        "cuda" => File { name: "llama-b11011-bin-ubuntu-vulkan-x64.tar.gz", size: 30_217_811, sha256: "0ed8eb969fb52acfa06fd960d683e7365dfca962ae8ec214b504875c93de8a72" }
+        _ => fail failure("Unknown local runtime device.")
+    }
+}
+
+priv fn runtime_program(data: str, device: str) -> str { "$data/qwen-runtime/$device/llama-$RUNTIME_VERSION/llama-server" }
+
+priv fn runtime_ready(data: str, device: str) -> bool needs { std.sys.Fs } {
+    let .Ok(archive) = (try runtime_archive(device)) else { return false }
+    if stamp("$data/qwen-runtime/$device/.ready") != archive.sha256 { return false }
+    let .Ok(program) = (try std.sys.Fs.stat(runtime_program(data, device))) else { return false }
+    program.kind is .File && program.mode & 0o111 != 0
+}
+
+/// The sound-model library the worker program loads. The one for the processor may come with the app instead.
+priv fn worker_library(data: str, device: str) -> str {
+    if device == "cuda" { "$data/gpu-runtime/lib/libonnxruntime.so.1.26.0" } else { "$data/onnx-runtime/cpu/lib/libonnxruntime.so.1.30.0" }
+}
+
+/// What the present app writes once its GPU libraries for the worker are complete.
+priv const GPU_LIBRARY_STAMP: str = "9855f15fcc043ddf71fb9d7e4a9883a7f1fabc6ec57d08dab7b908687b117fdd"
+
+priv fn gpu_library_ready(data: str) -> bool needs { std.sys.Fs } {
+    stamp("$data/gpu-runtime/.native-ready") == GPU_LIBRARY_STAMP
+}
+
+priv fn failure(message: str) -> speech.Error { speech.Error { message: message.clone() } }

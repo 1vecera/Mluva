@@ -275,7 +275,7 @@ pub fn draw(mut v: ui.View<Msg>, s: State) {
                     }
                     v.col("content", ui.Box { h: .Fill }) { mut v =>
                         match s.page {
-                            .Workspace => v.scope("workspace", .Workspace) { mut v => mluva.workspace.draw(mut v, l, s.workspace, s.live, s.now_ns) }
+                            .Workspace => v.scope("workspace", .Workspace) { mut v => mluva.workspace.draw(mut v, l, s.workspace, s.live, s.settings.config.incognito_mode, s.now_ns) }
                             .History => v.scope("history", .History) { mut v => mluva.history.draw(mut v, l, s.history, s.rows, s.more, s.search) }
                             .Settings => v.scope("settings", .Settings) { mut v => mluva.settings.draw(mut v, l, s.settings, s.agent) }
                         }

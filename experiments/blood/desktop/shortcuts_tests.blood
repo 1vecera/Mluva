@@ -1,0 +1,158 @@
+/// The keys against the workflows of the Rust test `global_shortcuts.rs`, with a stand-in portal.
+namespace desktop
+
+priv fn keys_for(key: str) -> Vec<Shortcut> fails { Error } {
+    [recording_shortcut(key)?, cancel_shortcut(), Shortcut { name: "open-rewrite", description: "Open the latest Mluva conversation for rewriting", key: "SHIFT+F9" }]
+}
+
+priv fn quoted(trigger: str) -> str { if trigger.is_empty() { "null" } else { "\"$trigger\"" } }
+
+/// An event in the words of the fixture; releases are not in it.
+priv fn fixture_words(event: KeyEvent, key: str) -> Vec<str> {
+    match event {
+        .Pressed("toggle-recording") => ["[\"record\"]"]
+        .Pressed("cancel-capture") => ["[\"cancel\"]"]
+        .Pressed(_) => ["[\"rewrite\"]"]
+        .Released(_) => []
+        .Failed(why) => ["[\"error\",\"$why\"]"]
+        .Bound(keys) => if keys.is_empty() { ["[\"binding\",\"$key\",null]"] } else {
+            ["[\"binding\",\"$key\",${quoted(keys[0].trigger)}]", "[\"rewrite-binding\",${quoted(keys[2].trigger)}]"]
+        }
+    }
+}
+
+/// Collects events until there are as many as expected, and a moment longer to notice one too many.
+priv fn gather(events: std.sync.Channel<KeyEvent>, mut seen: Vec<str>, key: str, count: u64) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 6_000_000_000
+    loop {
+        let wait: u64 = if seen.len() < count { 100_000_000 } else { 25_000_000 }
+        match events.recv_timeout(wait) {
+            .Ok(event) => for one in fixture_words(event, key) { seen.push(one.clone()) }
+            .Err(_) => if seen.len() >= count || std.sys.Clock.now() > until { return }
+        }
+    }
+}
+
+/// Does the steps of one workflow and compares the events after each.
+priv fn play(flow: std.json.Value, mut desktop: StandIn, keys: Shortcuts, events: std.sync.Channel<KeyEvent>) needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { Error, std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
+    let name = text_at(flow, "name")
+    let seen: Vec<str> = []
+    let key = "F9"
+    let started = false
+    let steps = member(flow, "steps")
+    for step_at in 0..steps.len() {
+        let step = steps.at(step_at)?
+        let action = member(step, "action")
+        let op = text_at(action, "op")
+        match op {
+            "start" | "key" => {
+                if op == "key" { key = text_at(action, "key") }
+                if op == "start" { started = true }
+                if started { keys.set(keys_for(key)?) }
+            }
+            "invalid-key" => match try recording_shortcut(text_at(action, "key")) {
+                .Ok(_) => seen.push("accepted")
+                .Err(e) => seen.push("[\"invalid-key\",\"${e.message}\"]")
+            }
+            _ => { let _ = desktop.tell("{\"do\":\"drive\",\"step\":${action.encode()}}")? }
+        }
+        let expected = member(step, "events")
+        // The first request of a flow must reach the portal before the flow goes on.
+        if op == "start" && name is "queued-key" | "pending-create" | "pending-bind" { std.sys.Clock.sleep(std.time.millis(300)) }
+        gather(events, mut seen, key, expected.len())
+        let all: str = std.text.join(seen, ",")
+        if "[$all]" != expected.encode() { std.sys.Stdio.eprintln("$name, $op: [$all]\nexpected ${expected.encode()}") }
+        assert "[$all]" == expected.encode()
+    }
+}
+
+test "every released portal workflow gives the same events and the same calls" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let desktop = StandIn.start()?
+        defer desktop.stop()
+        let session = session_with([("DBUS_SESSION_BUS_ADDRESS", desktop.address.clone())])?
+        let flows = member(fixture("mluva-gtk/tests/fixtures/released-shortcuts.json")?, "workflows")
+        assert flows.len() == 21
+        for at in 0..flows.len() {
+            let flow = flows.at(at)?
+            let name = text_at(flow, "name")
+            desktop.tell("{\"do\":\"portal\",\"scenario\":\"${text_at(flow, "scenario")}\"}")?
+            let keys = Shortcuts.new(session)?
+            defer keys.release()
+            let events: std.sync.Channel<KeyEvent> = std.sync.Channel.new(0)
+            defer std.sync.Channel.release(move events)
+            scope {
+                let worker = fork { keys.run({ event => { let _ = events.send(event.clone()) } }) }
+                let played: Option<()> = try play(flow, mut desktop, keys, events)
+                keys.stop()
+                worker.join_ok()
+                assert played is .Some(_)
+            }
+            assert events.recv_timeout(25_000_000) is .Err(_)
+            let same = desktop.tell("{\"do\":\"check\",\"trace\":${member(member(flow, "portal"), "trace").encode()}}")?
+            if member(same, "same").as_bool() != .Some(true) { std.sys.Stdio.eprintln("$name: ${same.encode()}") }
+            assert member(same, "same").as_bool() == .Some(true)
+        }
+    }
+}
+
+priv fn next(events: std.sync.Channel<str>) -> str { events.recv_timeout(5_000_000_000).ok() ?? "nothing" }
+
+test "a held key is released once, also when its session ends" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let desktop = StandIn.start()?
+        defer desktop.stop()
+        let keys = Shortcuts.new(session_with([("DBUS_SESSION_BUS_ADDRESS", desktop.address.clone())])?)?
+        defer keys.release()
+        let nine = recording_shortcut("F9")?
+        let ten = recording_shortcut("F10")?
+        let events: std.sync.Channel<str> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move events)
+        scope {
+            let worker = fork {
+                keys.run({ event =>
+                    let _ = events.send(match event {
+                        .Pressed(name) => "+$name"
+                        .Released(name) => "-$name"
+                        .Bound(all) => "${all.len()} keys"
+                        .Failed(why) => why.clone()
+                    })
+                })
+            }
+            keys.set([nine.clone()])
+            assert next(events) == "1 keys"
+            for op in ["Activated", "Deactivated", "Activated"] { let _: Option<std.json.Value> = try desktop.tell("{\"do\":\"drive\",\"step\":{\"op\":\"$op\",\"id\":\"toggle-recording-f9\"}}") }
+            assert next(events) == "+toggle-recording"
+            assert next(events) == "-toggle-recording"
+            assert next(events) == "+toggle-recording"
+            keys.set([ten.clone()])
+            assert next(events) == "-toggle-recording"
+            assert next(events) == "1 keys"
+            keys.stop()
+            worker.join_ok()
+        }
+    }
+}
+
+test "without a portal the person is told, and another try may follow" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let desktop = StandIn.start()?
+        defer desktop.stop()
+        desktop.tell("{\"do\":\"portal\",\"scenario\":\"no-portal-keys\"}")?
+        for (address, sentence) in [("unix:path=/nowhere/bus", "The global shortcut portal is not connected."), (desktop.address.clone(), "This desktop has no portal for global shortcuts.")] {
+            let keys = Shortcuts.new(session_with([("DBUS_SESSION_BUS_ADDRESS", address.clone())])?)?
+            defer keys.release()
+            let failures: std.sync.Channel<str> = std.sync.Channel.new(0)
+            defer std.sync.Channel.release(move failures)
+            scope {
+                let worker = fork { keys.run({ event => { if event is .Failed(why) { let _ = failures.send(why.clone()) } } }) }
+                for _ in 0..2u64 {
+                    keys.set([cancel_shortcut()])
+                    assert next(failures) == sentence
+                }
+                keys.stop()
+                worker.join_ok()
+            }
+        }
+    }
+}

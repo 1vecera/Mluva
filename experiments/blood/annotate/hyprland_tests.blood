@@ -1,0 +1,115 @@
+/// Hyprland's side against a stand-in socket: the cases of the Rust tests in `hyprland.rs`.
+namespace annotate
+
+priv const TOKEN: str = "0123456789abcdef0123456789abcdef"
+priv const APP: str = "cz.mluva.Blood"
+priv const OURS: str = r#"[{"key":"Shift_L","modmask":0,"description":"cz.mluva.Blood annotate-ink"},{"key":"mouse:272","modmask":1,"description":"cz.mluva.Blood annotate-pin"}]"#
+
+/// A running `fake_hyprland.py` in a folder of its own.
+priv linear struct Peer { child: std.sys.IoChild, socket: str, unread: str }
+
+priv fn Peer.start(folder: str, answers: str) -> Peer needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    let here = std.sys.Fs.resolve(".")?
+    let command = std.sys.command("python3")
+    let socket = "$folder/hyprland.sock"
+    command.args = ["${here[0..here.find("/experiments/blood")?]}/experiments/blood/annotate/tests/fake_hyprland.py", socket.clone(), answers.clone()]
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+    let peer = Peer { child, socket, unread: "" }
+    errdefer peer.stop()
+    let _ready = peer.line()?
+    peer
+}
+
+/// The next line it printed.
+priv fn Peer.line(mut p: Peer) -> str fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    loop {
+        if (try p.unread.find("\n")) is .Ok(end) {
+            let line = p.unread[0..end].clone()
+            p.unread = p.unread[end + 1..p.unread.len()].clone()
+            return line
+        }
+        let more = std.bytes.Bytes.new()
+        if p.child.read_stdout_within(mut more, 10_000_000_000)? == 0 { fail std.NotFound {} }
+        p.unread.push(more.to_str()?)
+    }
+}
+
+priv fn Peer.request(mut p: Peer) -> str fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } { std.json.Value.parse(p.line()?)?.as_str() ?? "" }
+
+priv fn Peer.stop(move p: Peer) needs { std.sys.Process } {
+    let Peer { child, .. } = move p
+    std.sys.IoChild.abort(move child)
+}
+
+/// Binds against these answers and returns what went wrong and every request made.
+priv fn attempt(answers: str, requests: u64) -> (str, Vec<str>)
+needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
+    let folder = std.r#test.TempDir.with_prefix("ann")?
+    defer std.r#test.TempDir.close(move folder)?
+    let peer = Peer.start(folder.path(), answers)?
+    defer peer.stop()
+    let wrong = match (try bind_keys(peer.socket, APP, TOKEN, .Shift)) { .Ok(_) => "", .Err(e) => e.message.clone() }
+    let made: Vec<str> = []
+    for _ in 0..requests { made.push(peer.request()?) }
+    (wrong, made)
+}
+
+test "both bindings are added, confirmed and removed" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (wrong, made) = attempt("{\"j/binds\":[\"[]\",${std.json.encode(OURS)}],\"eval\":[\"ok\"]}", 3)?
+        assert(wrong == "" && made[1].starts_with("/eval do\n") && made[1].contains("hl.bind(\"SHIFT + mouse:272\", hl.dsp.global(\"cz.mluva.Blood:annotate-pin\")"))
+        assert(made[1].contains("non_consuming = true, ignore_mods = true, transparent = true") && made[1].contains(TOKEN))
+    }
+}
+
+test "bindings are removed again after every later failure" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (refused, first) = attempt("{\"j/binds\":[\"[]\"],\"eval\":[\"error\",\"ok\"]}", 3)?
+        assert(refused == "Hyprland could not add the annotation bindings." && first[2].contains(remove_script(TOKEN)))
+        // Hyprland answers but holds none of them.
+        let (partial, second) = attempt("{\"j/binds\":[\"[]\"],\"eval\":[\"ok\"]}", 4)?
+        assert(partial == "Hyprland did not confirm the annotation bindings." && second[3].contains(remove_script(TOKEN)))
+        let (silent, third) = attempt("{\"j/binds\":[\"[]\",null],\"eval\":[\"ok\"]}", 4)?
+        assert(!silent.is_empty() && third[3].contains(remove_script(TOKEN)))
+    }
+}
+
+priv fn taken(binds: str) -> bool fails { std.json.Bad } { conflicting(std.json.Value.parse(binds)?, APP, .Shift) }
+
+test "a key that is already bound keeps annotation off" {
+    assert(taken(r#"[{"key":"shift_l","modmask":0,"description":"other"}]"#)?)
+    assert(taken(r#"[{"key":"mouse:272","modmask":1}]"#)?)
+    assert(!taken(r#"[{"key":"mouse:272","modmask":64},{"key":"Shift_L","modmask":4}]"#)?)
+    assert(!taken(OURS)?)
+}
+
+test "screens and windows are read in logical pixels without titles" {
+    let monitors = std.json.Value.parse(r#"[{"name":"eDP-1","x":0,"y":0,"width":2880,"height":1800,"scale":1.5,"transform":0,"activeWorkspace":{"id":3},"specialWorkspace":{"id":0}},{"name":"DP-2","x":1920,"y":-100,"width":2560,"height":1440,"scale":1.0,"transform":1,"activeWorkspace":{"id":4},"specialWorkspace":{"id":-99}}]"#)?
+    let found = screens_in(monitors)
+    assert(found.len() == 2 && found[0].width == 1920.0 && found[0].height == 1200.0 && found[1].width == 1440.0 && found[1].height == 2560.0)
+    let clients = std.json.Value.parse(r#"[{"mapped":true,"hidden":false,"workspace":{"id":4},"at":[1930,0],"size":[2000,300],"focusHistoryID":0},{"mapped":true,"hidden":true,"workspace":{"id":4},"at":[1930,0],"size":[20,30],"focusHistoryID":1},{"mapped":true,"workspace":{"id":-99},"at":[2000,0],"size":[20,30],"focusHistoryID":2},{"mapped":true,"workspace":{"id":3},"at":[0,0],"size":[20,30],"focusHistoryID":3}]"#)?
+    let boxes = windows_in(monitors, clients, found[1])
+    assert(boxes.len() == 2 && boxes[0] == WindowBox { area: Area { x0: 10.0, y0: 100.0, x1: 1440.0, y1: 400.0 }, active: true } && !boxes[1].active)
+}
+
+test "the pointer and the screens come through the socket" {
+    provide { std.sys.Host, std.os.Libc } {
+        let folder = std.r#test.TempDir.with_prefix("ann")?
+        defer std.r#test.TempDir.close(move folder)?
+        let peer = Peer.start(folder.path(), r#"{"j/cursorpos":[{"x":12,"y":-3}],"j/monitors":["nonsense"]}"#)?
+        defer peer.stop()
+        assert(cursor(peer.socket) == .Some(Point { x: 12.0, y: -3.0 }) && screens(peer.socket).is_empty())
+        assert(cursor("${folder.path()}/none.sock").is_none())
+    }
+}
+
+test "focus events keep the class and drop the title" {
+    assert(focus_in("activewindow>>firefox,Private, title") == .Some(.Window { class: "firefox" }))
+    assert(focus_in("workspacev2>>3,mail") == .Some(.Workspace { name: "mail" }))
+    assert(focus_in("openwindow>>80a,1,firefox,Title").is_none())
+}
+
+test "only a running Hyprland on Linux is found" {
+    assert((try desktop("", "abc")).is_err() && (try desktop("/run", "a/b")).is_err())
+    assert(desktop("/run", "abc")?.socket == "/run/hypr/abc/.socket.sock")
+}

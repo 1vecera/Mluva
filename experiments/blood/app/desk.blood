@@ -191,9 +191,9 @@ priv fn Desk.tell_words(mut d: Desk, news: std.sync.Channel<News>) needs { std.s
 }
 
 /// The recognised text with spoken structure, the user's own words and snippets applied.
-priv fn Desk.prepared(d: Desk, config: store.Config, raw: str) -> str needs { words.LocalTime } {
+priv fn Desk.prepared(d: Desk, config: store.Config, raw: str, application: str) -> str needs { words.LocalTime } {
     let text = if config.spoken_commands_enabled { words.normalize_spoken_structure(raw) } else { raw.clone() }
-    d.words.process_transcript(text, .None, words.snippet_variables()) catch { _ => text.clone() }
+    d.words.process_transcript(text, some(application), words.snippet_variables()) catch { _ => text.clone() }
 }
 
 priv fn fallback_words(reason: str, model: str) -> str {
@@ -207,11 +207,10 @@ priv fn fallback_words(reason: str, model: str) -> str {
 /// How the words reached the person, for the history and for the message.
 struct Delivery { outcome: str, said: str }
 
-priv fn deliver(text: str, paste: bool) -> Delivery needs { std.sys.Process } {
-    if !mluva.platform.copy(text) { return Delivery { outcome: "ready", said: "Could not copy text to the desktop clipboard." } }
-    if !paste { return Delivery { outcome: "copied", said: "Copied. Paste in the target application." } }
-    if mluva.platform.paste() { return Delivery { outcome: "paste-unconfirmed", said: "Paste was sent once, but this target could not confirm insertion. The complete text remains on the clipboard; inspect the target before any manual retry." } }
-    Delivery { outcome: "copied", said: "Copied. No layout-safe keyboard paste helper is ready for this target; paste manually." }
+/// Copies the words and, when the recording was for a field, puts them there once.
+priv fn deliver(fields: desktop.Fields, text: str, t: mluva.engine.Take) -> Delivery needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let r = if t.goal is .Field { fields.insert(t.target, text) } else { fields.to_clipboard(text) }
+    Delivery { outcome: r.outcome(), said: r.guidance }
 }
 
 priv fn policy(c: store.Config) -> str {
@@ -246,7 +245,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { store.E
     d.history.add(store.NewEntry {
         raw_text: heard.text.clone(), delivered_text: text.clone()
         language_code: if heard.language.is_empty() { t.config.language_code.clone() } else { heard.language.clone() }
-        transcription_id: heard.id.clone(), delivery_outcome: outcome.clone()
+        transcription_id: heard.id.clone(), delivery_outcome: outcome.clone(), application_identifier: some(t.application)
         retained_audio_path: if keep_audio { some(t.file) } else { .None }
         audio_retention_policy: .Some(policy(t.config))
         recognition_route: .Some(t.route.clone()), recognition_fallback_reason: t.fallback.clone()
@@ -254,7 +253,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { store.E
     })?
 }
 
-priv fn Desk.finish(mut d: Desk, t: mluva.engine.Take, news: std.sync.Channel<News>)
+priv fn Desk.finish(mut d: Desk, t: mluva.engine.Take, news: std.sync.Channel<News>, fields: desktop.Fields)
 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, words.LocalTime } fails { store.Error } {
     let keep_failed = !t.config.incognito_mode && t.config.audio_retention_policy.should_retain(false)
     let keep_good = !t.config.incognito_mode && t.config.audio_retention_policy.should_retain(true)
@@ -278,7 +277,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
         if kept { let _ = news.send(.Changed) }
         return
     }
-    let text = d.prepared(t.config, heard.text)
+    let text = d.prepared(t.config, heard.text, t.application)
     if kept {
         let id = ""
         if t.config.incognito_mode {
@@ -294,7 +293,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
         return
     }
     if t.config.incognito_mode {
-        let sent = deliver(text, t.goal is .Field)
+        let sent = deliver(fields, text, t)
         let _ = news.send(.Opened(Conversation { title: "Incognito dictation", text, raw: heard.text.clone() }))
         let _ = news.send(.Said(sent.said.clone()))
         return
@@ -303,7 +302,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
         let entry = d.keep(t, heard, text, "ready", keep_good, 0)?
         match try d.history.append_recording(t.conversation, entry) {
             .Ok(whole) => {
-                let sent = deliver(whole, false)
+                let sent = deliver(fields, whole, t)
                 let _ = news.send(.Opened(d.conversation(t.conversation)?))
                 let _ = news.send(.Said(if sent.outcome == "ready" { "Recording appended. Automatic copy failed; use Copy." } else { sent.said.clone() }))
             }
@@ -313,7 +312,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
         return
     }
     let from = std.sys.Clock.now()
-    let sent = deliver(text, t.goal is .Field)
+    let sent = deliver(fields, text, t)
     let took = ((std.sys.Clock.now() - from) / 1_000_000).to_i64()
     let _ = try d.time(t, .Some(took))
     let said = sent.said.clone()
@@ -334,7 +333,7 @@ needs { std.sys.Fs, words.LocalTime } fails { store.Error } {
         .Ok(heard) => {
             let old = d.history.find(t.retry)?
             let _ = d.history.mark_retry_ready(t.retry, store.Retry {
-                raw_text: heard.text.clone(), delivered_text: d.prepared(t.config, heard.text)
+                raw_text: heard.text.clone(), delivered_text: d.prepared(t.config, heard.text, old.application_identifier ?? "")
                 language_code: if heard.language.is_empty() { old.language_code.clone() } else { heard.language.clone() }
                 transcription_id: heard.id.clone(), retain_audio: (old.audio_retention_policy ?? "failures") != "never"
                 recognition_ms: .Some(t.recognition_ms), recognition_route: "${t.route}-retry"
@@ -356,10 +355,10 @@ priv fn Desk.rows(mut d: Desk, entries: [store.Entry], twelve_hours: bool) -> Ve
     rows
 }
 
-priv fn Desk.answer(mut d: Desk, ask: Ask, config: std.sync.Mutex<store.Config>, news: std.sync.Channel<News>)
+priv fn Desk.answer(mut d: Desk, ask: Ask, config: std.sync.Mutex<store.Config>, news: std.sync.Channel<News>, fields: desktop.Fields)
 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, words.LocalTime } fails { store.Error } {
     match ask {
-        .Finished(t) => if t.retry.is_empty() { d.finish(t, news)? } else { d.finish_retry(t, news)? }
+        .Finished(t) => if t.retry.is_empty() { d.finish(t, news, fields)? } else { d.finish_retry(t, news)? }
         .Dropped => { let _ = news.send(.Dropped) }
         .Outcome { id, outcome } => {
             let e = d.history.find(id)?
@@ -405,7 +404,8 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
         }
         .Reprocess(id) => {
             let from = std.sys.Clock.now()
-            let text = d.prepared(config.with { mut c => c.clone() }, d.history.find(id)?.raw_text)
+            let entry = d.history.find(id)?
+            let text = d.prepared(config.with({ mut c => c.clone() }), entry.raw_text, entry.application_identifier ?? "")
             let _ = d.history.reprocess(id, text, ((std.sys.Clock.now() - from) / 1_000_000).to_i64())?
             d.show_again(id, news, "Current rules applied to the raw transcript.")?
         }
@@ -457,7 +457,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
 }
 
 /// Runs until the questions end. A failure becomes a sentence in the window, never the end of the desk.
-pub fn run(paths: store.Paths, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>, config: std.sync.Mutex<store.Config>, bell: std.os.Fd)
+pub fn run(paths: store.Paths, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>, config: std.sync.Mutex<store.Config>, fields: desktop.Fields, bell: std.os.Fd)
 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, words.LocalTime } {
     let opened: Result<(), store.Error> = try {
         let desk = Desk {
@@ -469,7 +469,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
         defer desk.close()
         let _ = try desk.prune(config.with { mut c => c.clone() })
         while (try asks.recv()) is .Ok(ask) {
-            if (try desk.answer(ask, config, news)) is .Err(e) { let _ = news.send(.Said(e.text())) }
+            if (try desk.answer(ask, config, news, fields)) is .Err(e) { let _ = news.send(.Said(e.text())) }
             let _ = try std.os.write_all(bell, [1])
         }
     }

@@ -1,0 +1,90 @@
+/// The keys that work in every window. Hyprland binds them for as long as the app runs; other desktops give them
+/// through their portal, which asks the person once.
+namespace mluva.keys
+
+/// Which keys the settings want.
+@derive(Eq)
+pub struct Wanted { pub record: str, pub agent: str = "", pub keep: str = "" }
+
+/// Holding the key this long means that letting go ends the recording; a shorter press leaves it running.
+priv const HELD_NS: u64 = 600_000_000
+/// Reloading Hyprland's settings drops the bindings, so they are looked after this often.
+priv const CARE_NS: u64 = 5_000_000_000
+
+/// Whether letting go of the recording key, pressed at `since`, ends the recording.
+pub fn ends(since: u64, now: u64) -> bool { since > 0 && now >= since + HELD_NS }
+
+priv fn binds(w: Wanted) -> Vec<desktop.Bind> {
+    let list = [desktop.Bind { key: w.record.clone(), about: "start or stop, or hold to speak", press: "press", release: "release" }].to_vec()
+    if !w.agent.is_empty() {
+        list.push(desktop.Bind { key: w.agent.clone(), about: "choose an agent and dictate to it", press: "agent" })
+        list.push(desktop.Bind { key: w.keep.clone(), about: "keep the agent message as a draft", press: "keep" })
+    }
+    list
+}
+
+/// Looks after the keys on Hyprland until `wanted` closes.
+priv fn hold(session: desktop.Session, wanted: std.sync.Channel<Wanted>, program: str, news: std.sync.Channel<mluva.desk.News>, bell: std.os.Fd) needs { std.os.Libc, std.sys.Clock } {
+    let now = wanted.recv() catch { _ => return }
+    let again = true
+    let told = ""
+    loop {
+        let said = match try session.bind(binds(now), program, again) {
+            .Ok(taken) => if taken.is_empty() { "" } else { "${std.text.join(taken, " and ")} already belongs to another program. Choose another key in Settings → Recording." }
+            .Err(e) => e.message.clone()
+        }
+        if said != told && !said.is_empty() {
+            let _ = news.send(.Said(said.clone()))
+            let _ = try std.os.write_all(bell, [1])
+        }
+        told = said
+        again = false
+        match wanted.recv_timeout(CARE_NS) {
+            .Ok(next) => { now = next.clone(); again = true }
+            .Err(.Closed) => break
+            .Err(_) => ()
+        }
+    }
+    session.unbind()
+}
+
+/// Asks the portal whenever the settings want other keys, and ends it when `wanted` closes.
+priv fn pass_on(wanted: std.sync.Channel<Wanted>, keys: desktop.Shortcuts) needs { std.os.Libc } {
+    while (try wanted.recv()) is .Ok(w) {
+        let list: Vec<desktop.Shortcut> = []
+        if (try desktop.recording_shortcut(w.record)) is .Ok(s) { list.push(s.clone()) }
+        list.push(desktop.cancel_shortcut())
+        if !w.agent.is_empty() {
+            list.push(desktop.Shortcut { name: "agent", description: "Choose an agent and dictate to it", key: w.agent.clone(), changeable: true })
+            list.push(desktop.Shortcut { name: "keep", description: "Keep the agent message as a draft", key: w.keep.clone(), changeable: true })
+        }
+        keys.set(list)
+    }
+    keys.stop()
+}
+
+/// Keeps the keys until `wanted` closes.
+pub fn run(session: desktop.Session, wanted: std.sync.Channel<Wanted>, program: str, a: mluva.engine.Shared, news: std.sync.Channel<mluva.desk.News>, bell: std.os.Fd) needs { std.os.Libc, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if session.on_hyprland() { hold(session, wanted, program, news, bell); return }
+    let .Ok(made) = (try desktop.Shortcuts.new(session)) else { return }
+    let keys = move made
+    scope {
+        let asks = fork { pass_on(wanted, keys) }
+        keys.run({ event =>
+            match event {
+                .Pressed(name) => {
+                    let order = if name == "toggle-recording" { "press" } else if name == "cancel-capture" { "cancel" } else { name.clone() }
+                    let _ = mluva.control.obey(a, order, bell)
+                }
+                .Released(name) => if name == "toggle-recording" { let _ = mluva.control.obey(a, "release", bell) }
+                .Failed(why) => {
+                    let _ = news.send(.Said(why.clone()))
+                    let _ = try std.os.write_all(bell, [1])
+                }
+                .Bound(_) => ()
+            }
+        })
+        std.tasks.Task.join_ok(move asks)
+    }
+    desktop.Shortcuts.release(move keys)
+}

@@ -5,7 +5,7 @@ namespace speech
 priv const VERSION: str = "2.5.3"
 
 /// How Mluva names itself to a service.
-priv fn user_agent() -> str {
+pub fn user_agent() -> str {
     match std.os.target() {
         .MacOs => "MluvaMac/$VERSION"
         _ => "MluvaLinux/$VERSION"

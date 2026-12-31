@@ -72,6 +72,8 @@ pub enum Msg {
 pub struct State {
     pub section: Section = .Speech
     /// What the page shows; the desk has saved it unless `unsaved` is set.
+    /// The microphones that are plugged in, once somebody looked.
+    pub devices: desktop.Devices = desktop.Devices { microphones: [], outputs: [] }
     pub config: store.Config = store.Config {}
     /// When typing began that is not saved yet; 0 when everything is.
     pub unsaved: u64 = 0
@@ -145,6 +147,7 @@ fn apply(mut c: store.Config, change: Change) {
 pub fn update(mut s: State, move m: Msg, now_ns: u64, mut asks: Vec<mluva.window.Ask>) {
     match move m {
         .Go(section) => {
+            if section is .Recording { asks.push(.Agent(.Job(.Devices))) }
             s.section = section
             if section is .Words { asks.push(.Library(.OwnWords)) }
         }
@@ -360,8 +363,25 @@ priv fn stepper(mut v: ui.View<Msg>, l: mluva.look.Look, key: str, label: str, v
     }
 }
 
+priv fn microphones(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+    let wanted = s.config.microphone_target ?? ""
+    let names = ["System default"].to_vec()
+    let targets = [""].to_vec()
+    for d in s.devices.microphones {
+        names.push(d.name.clone())
+        targets.push(d.target.clone())
+    }
+    if !targets.contains(wanted) {
+        names.push("$wanted (not connected)")
+        targets.push(wanted.clone())
+    }
+    mluva.look.text(mut v, l, "microphone", "Microphone", .Strong)
+    mluva.look.choice_list(mut v, l, "microphones", names, [], at(targets, wanted), { i => .Set(.Microphone(if i == 0 { .None } else { .Some(targets[i].clone()) })) })
+}
+
 priv fn recording(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
     let c = s.config
+    microphones(mut v, l, s)
     mluva.look.text(mut v, l, "about", "These choices apply to the next capture and remain unchanged while recording.", .Small)
     mluva.look.setting(mut v, l, "key", "Recording key", "Press once to start and again to stop. F1–F12 may already be used by applications or the desktop; F13–F24 are usually free but absent from most keyboards.") { mut v =>
         v.row("keys", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>

@@ -7,7 +7,7 @@ pub enum Command { Press, Release, Toggle, Cancel, Quit }
 
 /// What to bring up in the main window.
 @derive(Copy, Eq, Show)
-pub enum Place { Window, History, Settings, Commands, Agent }
+pub enum Place { Window, History, Settings, Commands, Agent, Keep }
 
 @derive(Copy, Eq, Show)
 pub enum Order { Record(Command), Bring(Place) }
@@ -24,6 +24,7 @@ pub fn parse(word: str) -> Option<Order> {
         "settings" => .Some(.Bring(.Settings))
         "commands" => .Some(.Bring(.Commands))
         "agent" => .Some(.Bring(.Agent))
+        "keep" => .Some(.Bring(.Keep))
         _ => .None
     }
 }
@@ -37,35 +38,43 @@ pub fn send(word: str) needs { std.sys.Env, std.os.Libc } fails { std.os.Errno }
     std.os.write_all(fd, std.bytes.of_str(word))?
 }
 
-/// A key records for the field in front, so its words may be pasted there.
+/// A key records for the field in front, so its words may be inserted there.
 priv fn order(c: Command) -> mluva.engine.Order {
     match c {
-        .Press => .Press(.Field)
+        .Press | .Toggle => .Toggle(.Field)
         .Release => .Release
-        .Toggle => .Toggle(.Field)
         .Cancel => .Cancel
         .Quit => .Quit
     }
 }
 
-/// Receives commands until `Quit`: recording commands go to `out`, window commands to `window`, which `bell` wakes.
-pub fn serve(listener: std.os.Fd, out: std.sync.Channel<mluva.engine.Order>, window: std.sync.Channel<Place>, bell: std.os.Fd) needs { std.os.Libc } {
-    loop {
+/// Does what one word asks for. False when it was the last one.
+pub fn obey(a: mluva.engine.Shared, word: str, bell: std.os.Fd) -> bool needs { std.os.Libc, std.sys.Clock } {
+    match parse(word) {
+        .Some(.Bring(place)) => {
+            let _ = a.places.send(place)
+            let _ = try std.os.write_all(bell, [1])
+        }
+        .Some(.Record(c)) => {
+            if c is .Press { a.pressed.store(std.sys.Clock.now(), .Relaxed) }
+            if c is .Release && !mluva.keys.ends(a.pressed.load(.Relaxed), std.sys.Clock.now()) { return true }
+            let _ = a.orders.send(order(c))
+            if c is .Quit { return false }
+        }
+        .None => ()
+    }
+    true
+}
+
+/// Receives words until `quit`.
+pub fn serve(listener: std.os.Fd, a: mluva.engine.Shared, bell: std.os.Fd) needs { std.os.Libc, std.sys.Clock } {
+    let more = true
+    while more {
         let .Ok(fd) = (try std.os.unix_accept(listener)) else { break }
         let buf: [u8; 16] = [0; 16]
         let n = (try fd.read(mut buf)).ok() ?? 0
         std.os.close_quiet(move fd)
         let word = std.text.from_utf8_slice(buf[0..n]) catch { _ => "" }
-        match parse(word.trim()) {
-            .Some(.Bring(place)) => {
-                let _ = window.send(place)
-                let _ = try std.os.write_all(bell, [1])
-            }
-            .Some(.Record(c)) => {
-                let _ = out.send(order(c))
-                if c is .Quit { break }
-            }
-            .None => ()
-        }
+        more = obey(a, word.trim(), bell)
     }
 }

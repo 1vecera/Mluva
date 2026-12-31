@@ -56,12 +56,10 @@ pub fn clipboard() -> str needs { std.sys.Process } {
     std.text.from_utf8_lossy(out.stdout)
 }
 
-/// Presses the system's paste key once in the focused window.
-pub fn paste() -> bool needs { std.sys.Process } {
-    match std.os.target() {
-        .MacOs => feed("osascript", ["-e", "tell application \"System Events\" to keystroke \"v\" using command down"], "")
-        _ => feed("wtype", ["-M", "ctrl", "-k", "v", "-m", "ctrl"], "")
-    }
+/// Where this program is, so that a key binding can start it again with a word.
+pub fn program() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Linux && (try std.sys.Fs.read_link("/proc/self/exe")) is .Ok(path) { return path.clone() }
+    std.sys.Env.arg(0) ?? "mluva-blood"
 }
 
 /// The private folder for the control socket.

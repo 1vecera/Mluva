@@ -102,7 +102,7 @@ priv fn form_body(fields: [(str, str)], file_field: str, sound: [u8], boundary: 
 }
 
 /// Samples as a WAV file: 16 kHz, 16-bit mono.
-priv fn wav(pcm: [u8]) -> Vec<u8> {
+pub fn wav(pcm: [u8]) -> Vec<u8> {
     let file: Vec<u8> = Vec.with_capacity(44 + pcm.len())
     file.push_bytes(std.bytes.of_str("RIFF"))
     file.push_u32_le((36 + pcm.len()).to_u32())

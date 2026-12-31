@@ -1,0 +1,100 @@
+/// `annotation.json`: the exact marks, times and boxes behind the summary. Same fields as the Rust version.
+namespace annotate
+
+priv fn number(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+priv fn string(s: str) -> std.json.Value { .Str { value: s.clone() } }
+/// A coordinate, no more exact than the pointer reported it.
+priv fn place(n: f64) -> std.json.Value { .Number { value: std.json.Number { text: "${n.to_f32()}" } } }
+
+priv fn list<T>(items: [T], one: T -> std.json.Value from { one }) -> std.json.Value {
+    let values: Vec<std.json.Value> = []
+    for item in items { values.push(one(item)) }
+    .List { items: move values.items }
+}
+
+/// An object of these fields.
+priv fn object(move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for f in move fields { let (key, value) = move f; o.push(key, value) }
+    o.finish()
+}
+
+priv fn area_value(a: Area) -> std.json.Value { list([a.x0, a.y0, a.x1, a.y1], { n => place(n) }) }
+priv fn point_value(p: Point) -> std.json.Value { list([p.x, p.y], { n => place(n) }) }
+
+priv fn data_of(capture: Capture, transcript: Transcript, marks: [Mark], keyframes: [Keyframe], crops: [Area]) -> std.json.Value {
+    let chosen: Vec<std.json.Value> = []
+    for i in 0..keyframes.len { chosen.push(keyframe_value(keyframes[i], crops[i], marks, capture.frames[keyframes[i].frame].screen)) }
+    let timing = match transcript.timing { .Provider => "provider", .Preview => "preview", .Even => "even" }
+    object([
+        ("contactSheet", string(SHEET)), ("durationMs", number(capture.duration_ms)), ("events", list(capture.events, { e => event_value(e) })),
+        ("frames", list(capture.frames, { f => frame_value(f) })), ("keyframes", .List { items: move chosen.items }), ("marks", list(marks, { m => mark_value(m) })),
+        ("schema", number(1)), ("screens", list(capture.screens, { s => screen_value(s) })), ("strokes", list(capture.strokes, { s => stroke_value(s) })),
+        ("timing", string(timing)), ("words", list(transcript.words, { w => object([("t0", number(w.t0)), ("t1", number(w.t1)), ("text", string(w.text))]) })),
+    ])
+}
+
+priv fn screen_value(s: Screen) -> std.json.Value {
+    object([
+        ("height", number(s.height.to_u64())), ("name", string(s.name)), ("scale", place(s.scale)), ("width", number(s.width.to_u64())),
+        ("x", std.json.Value.from_i64(s.x.to_i64())), ("y", std.json.Value.from_i64(s.y.to_i64())),
+    ])
+}
+
+priv fn event_value(e: ScreenEvent) -> std.json.Value {
+    match e.focus {
+        .Window { class } => object([("class", string(class)), ("kind", string("window")), ("t", number(e.t))])
+        .Workspace { name } => object([("kind", string("workspace")), ("name", string(name)), ("t", number(e.t))])
+    }
+}
+
+priv fn frame_value(f: Frame) -> std.json.Value {
+    let windows: Vec<std.json.Value> = []
+    for w in f.windows {
+        let fields: Vec<(str, std.json.Value)> = []
+        if w.active { fields.push(("active", .Bool { value: true })) }
+        fields.push(("rect", area_value(w.area)))
+        windows.push(object(move fields))
+    }
+    object([
+        ("height", number(f.height)), ("reason", string("mark")), ("screen", string(f.screen)), ("t", number(f.t)), ("width", number(f.width)),
+        ("windows", .List { items: move windows.items }),
+    ])
+}
+
+priv fn stroke_value(s: Stroke) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = []
+    if s.pin is .Some(n) { fields.push(("pin", number(n))) }
+    fields.push(("points", list(s.points, { p => object([("t", number(p.t)), ("x", place(p.x)), ("y", place(p.y))]) })))
+    fields.push(("screen", string(s.screen)))
+    fields.push(("t0", number(s.t0)))
+    fields.push(("t1", number(s.t1)))
+    object(move fields)
+}
+
+priv fn mark_value(m: Mark) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [("description", string(m.description))]
+    if m.from_point is .Some(p) { fields.push(("from", point_value(p))) }
+    fields.push(("id", string(m.id)))
+    if m.pin is .Some(n) { fields.push(("pin", number(n))) }
+    fields.push(("region", area_value(m.area)))
+    fields.push(("screen", string(m.screen)))
+    let shape = match m.shape {
+        .Circle => "circle", .Underline => "underline", .Line => "line", .Arrow => "arrow", .Tap => "tap", .Pin => "pin", .Mark => "mark",
+    }
+    fields.push(("shape", string(shape)))
+    fields.push(("strokes", list(m.strokes, { i => number(i) })))
+    fields.push(("t0", number(m.t0)))
+    fields.push(("t1", number(m.t1)))
+    if m.to_point is .Some(p) { fields.push(("to", point_value(p))) }
+    object(move fields)
+}
+
+priv fn keyframe_value(k: Keyframe, area: Area, marks: [Mark], screen: str) -> std.json.Value {
+    let said: std.json.Value = if k.said.is_empty() { .Null } else { string(k.said) }
+    object([
+        ("crop", area_value(area)), ("event", string(k.event)), ("file", string(picture_file(k.index))), ("index", number(k.index)),
+        ("marks", list(k.marks, { i => string(marks[i].id) })), ("reason", string(if k.pins_only { "pin" } else { "mark" })),
+        ("said", said), ("screen", string(screen)), ("t", number(k.t)),
+    ])
+}

@@ -1,0 +1,82 @@
+/// Terminals. They offer no text field to programs, so Mluva remembers which window has the keyboard
+/// and later pastes only when it is still the same one. Hyprland is asked; no window is activated.
+namespace desktop
+
+/// A terminal window: where it is and who runs it. Never its title or class.
+@derive(Eq)
+pub struct Window {
+    address: str
+    pid: u32
+    application: str
+}
+
+priv const QUERY_NS: u64 = 500_000_000
+
+/// Whether a program is a terminal that pastes with Ctrl+Shift+V.
+priv fn is_terminal(application: str) -> bool {
+    match program_name(application) {
+        "alacritty" | "foot" | "footclient" | "ghostty" | "herdr-gpui" | "kitty" | "wezterm" | "wezterm-gui" => true
+        _ => false
+    }
+}
+
+/// The program's file name without regard to case, from a path or from `process:name`.
+priv fn program_name(application: str) -> str {
+    let path = if application.starts_with("process:") { application[8..application.len()].clone() } else { application.clone() }
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    words.fold(path[start..end].clone())
+}
+
+/// The terminal window that has the keyboard, if Hyprland runs and one has it.
+fn Session.terminal(s: Session) -> Option<Window> needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let path = s.hyprland_socket()
+    if path.is_empty() { return .None }
+    let answer = query(path, "j/activewindow") catch { std.os.Errno { .. } => return .None }
+    window_from(answer)
+}
+
+/// Asks Hyprland one question. The socket closes after the answer.
+priv fn query(path: str, question: str) -> std.bytes.Bytes needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    let fd = std.os.unix_connect(path)?
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, std.bytes.of_str(question))?
+    let until = std.sys.Clock.now() + QUERY_NS
+    let answer = std.bytes.Bytes.new()
+    let chunk: [u8; 4096] = [0; 4096]
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { fail std.os.Errno { code: std.os.ETIMEDOUT } }
+        let batch = std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
+        if std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), ((until - now + 999_999) / 1_000_000).to_i32())? > 0 {
+            let n = fd.read(mut chunk)?
+            if n == 0 { return answer }
+            answer.push_bytes(chunk[0..n])
+        }
+    }
+}
+
+priv fn window_from(answer: std.bytes.Bytes) -> Option<Window> needs { std.sys.Fs } {
+    let found: Result<std.json.Value, std.json.Bad> = try { std.json.Value.parse_bytes(answer.view_of())? }
+    let .Ok(window) = found else { return .None }
+    let address = if window.get_view("address") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let pid = if window.get_view("pid") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+    let mapped = if window.get_view("mapped") is .Some(v) { v.as_bool() ?? false } else { false }
+    if !is_address(address) || pid == 0 || pid > std.u32.MAX.to_u64() || !mapped { return .None }
+    let application = executable_of(pid.to_u32())
+    if application.starts_with("process:") || !is_terminal(application) { return .None }
+    .Some(Window { address, pid: pid.to_u32(), application })
+}
+
+/// A window's address is `0x` and hexadecimal digits that are not all zero.
+priv fn is_address(text: str) -> bool {
+    if !text.starts_with("0x") { return false }
+    let some = false
+    for at in 2..text.len() {
+        let .Some(digit) = std.enc.hex_nibble(text.byte(at)) else { return false }
+        if digit != 0 { some = true }
+    }
+    some
+}

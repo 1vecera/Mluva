@@ -77,8 +77,10 @@ pub fn from_text(file: str) -> Option<Colors> {
     })
 }
 
-pub fn load() -> Colors needs { std.sys.Env, std.sys.Fs } {
+/// The desktop's theme file, empty when there is none.
+pub fn read() -> str needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? ""
-    let text = try { std.sys.Fs.read_text("$home/.local/state/omarchy/current/theme/colors.toml")? } catch { _ => "" }
-    from_text(text) ?? standard(true)
+    try { std.sys.Fs.read_text("$home/.local/state/omarchy/current/theme/colors.toml")? } catch { _ => "" }
 }
+
+pub fn colors(file: str) -> Colors { from_text(file) ?? standard(true) }

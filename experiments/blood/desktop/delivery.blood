@@ -1,0 +1,79 @@
+/// Putting text into the field once. The text always goes to the clipboard first; after that at most one
+/// way of inserting is tried, and an attempt that could not be confirmed is never repeated.
+namespace desktop
+
+/// What became of a text.
+pub struct Receipt {
+    pub copied: bool = false
+    pub pasted: bool = false
+    /// Whether something was sent to the field, confirmed or not.
+    pub attempted: bool = false
+    /// The field's own answer, when it could give one.
+    pub confirmed: Option<bool> = .None
+    /// The sentence for the person.
+    pub guidance: str
+}
+
+/// The word for the history.
+pub fn Receipt.outcome(r: Receipt) -> str {
+    if r.pasted { "pasted" } else if r.attempted { "paste-unconfirmed" } else if r.copied { "copied" } else { "ready" }
+}
+
+priv fn copied(guidance: str) -> Receipt { Receipt { copied: true, guidance: guidance.clone() } }
+
+priv fn attempted(guidance: str, confirmed: Option<bool>) -> Receipt {
+    Receipt { copied: true, attempted: true, pasted: confirmed == .Some(true), confirmed, guidance: guidance.clone() }
+}
+
+/// The clipboard needs a moment before another program may read it.
+priv const SETTLE_NS: u64 = 120_000_000
+priv const CONFIRM_NS: u64 = 750_000_000
+priv const CONFIRM_STEP_NS: u64 = 50_000_000
+
+/// Copies `text` and, with `paste`, inserts it into the field of `application`. `insert` edits the
+/// field directly and answers nothing when it cannot; `authorize` says whether the field is still the
+/// one that was remembered; `confirm` whether the text arrived.
+priv fn deliver(
+    s: Session, text: str, paste: bool, application: str, confirm_ns: u64,
+    insert: () -> Option<bool>, authorize: () -> bool, confirm: () -> Option<bool>
+) -> Receipt needs { std.os.Libc, std.sys.Process, std.sys.Clock } {
+    if text.is_empty() { return Receipt { guidance: "Cannot deliver empty text." } }
+    let .Some(copy) = s.clipboard_command() else { return Receipt { guidance: "Install wl-clipboard on Wayland or xclip on X11." } }
+    if !run(copy, text) { return Receipt { guidance: "Could not copy text to the desktop clipboard." } }
+    if !paste { return copied("Copied. Paste in the target application.") }
+    match insert() {
+        .Some(true) => return attempted("Inserted once into the restored target through its accessibility editing interface.", .Some(true))
+        .Some(false) => return attempted("Automatic insertion was attempted once, but the captured target did not confirm it. The complete text remains on the clipboard; inspect the target before any manual retry.", .Some(false))
+        .None => ()
+    }
+    let .Some(press) = s.paste_command(application) else { return copied("Copied. No layout-safe keyboard paste helper is ready for this target; paste manually.") }
+    std.sys.Clock.sleep(std.time.nanos(SETTLE_NS))
+    if !authorize() { return copied("The captured target could not be revalidated immediately before keyboard delivery, so no paste was attempted. The complete text remains on the clipboard.") }
+    if !run(press, "") { return attempted("Paste was attempted once, but the input injector did not report success. The complete text remains on the clipboard; inspect the target before any manual retry.", .None) }
+    let until = std.sys.Clock.now() + confirm_ns
+    let arrived = confirm()
+    while arrived == .Some(false) {
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(CONFIRM_STEP_NS, until - now)))
+        arrived = confirm()
+    }
+    attempted(match arrived {
+        .Some(true) => "Inserted once into the restored target application."
+        .Some(false) => "Paste was sent once, but the captured target did not confirm insertion. The complete text remains on the clipboard; inspect the target before any manual retry."
+        .None => "Paste was sent once, but this target could not confirm insertion. The complete text remains on the clipboard; inspect the target before any manual retry."
+    }, arrived)
+}
+
+/// Runs a helper with `input` and says whether it succeeded. A clipboard helper stays behind to serve
+/// the clipboard, so its output is not awaited.
+priv fn run(command: std.sys.Command, input: str) -> bool needs { std.sys.Process } {
+    let done: Result<std.sys.Exit, std.sys.IoError> = try {
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true })?
+        // A helper may close its input early and still succeed; its exit decides.
+        let _ = try child.write_all(std.bytes.of_str(input))
+        child.close_stdin()
+        std.sys.IoChild.wait(move child)?
+    }
+    done is .Ok(.Code { code: 0 })
+}

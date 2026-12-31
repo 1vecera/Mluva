@@ -1,0 +1,208 @@
+/// A connection to a D-Bus daemon: calls, and the signals that arrive between their answers.
+namespace desktop
+
+/// One connection. After `close`, or when the daemon goes away, every call fails plainly.
+linear struct Bus {
+    priv fd: Option<std.os.Fd>
+    /// The name the daemon gave this connection, such as `:1.42`.
+    name: str = ""
+    priv serial: u32 = 0
+    priv input: std.bytes.Bytes
+    /// Signals that arrived while an answer was awaited.
+    priv signals: std.VecDeque<Message>
+}
+
+/// Why waiting for a message ended.
+enum Heard { Message(Message), Late, Woken, Gone }
+
+priv const ANSWER_NS: u64 = 25_000_000_000
+priv const NO_WAKE: i32 = -1
+
+/// The file a daemon listens on, from an address such as `unix:path=/run/user/1000/bus,guid=…`.
+priv fn socket_of(address: str) -> Option<str> {
+    for choice in address.split(";") {
+        if !choice.starts_with("unix:") { continue }
+        for part in choice[5..choice.len()].clone().split(",") {
+            if part.starts_with("path=") {
+                let path = ""
+                std.url.decode_segment(part[5..part.len()], mut path) catch { std.Malformed { .. } => return .None }
+                return .Some(path)
+            }
+        }
+    }
+    .None
+}
+
+/// A connection that is not there, for a desktop without the service.
+fn Bus.absent() -> Bus { Bus { fd: .None, input: std.bytes.Bytes.new(), signals: std.VecDeque.new() } }
+
+/// Connects to the daemon at `address` and says who we are, which the kernel proves for us.
+fn Bus.open(address: str) -> Bus needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    let gone = "The desktop session bus is not connected."
+    let .Some(path) = socket_of(address) else { fail Error { message: gone } }
+    let fd = std.os.unix_connect(path) catch { _ => fail Error { message: gone } }
+    let bus = Bus { fd: .Some(move fd), input: std.bytes.Bytes.new(), signals: std.VecDeque.new() }
+    errdefer bus.close()
+    bus.write(std.bytes.of_str("\u{0}AUTH EXTERNAL\r\nDATA\r\n"))?
+    let until = std.sys.Clock.now() + ANSWER_NS
+    // One answer to each line: `DATA`, then `OK` with the daemon's number.
+    for expected in ["DATA", "OK "] {
+        let line = bus.line(until)?
+        if !line.starts_with(expected) { fail Error { message: gone } }
+    }
+    bus.write(std.bytes.of_str("BEGIN\r\n"))?
+    let hello = bus.call(DAEMON, "/org/freedesktop/DBus", DAEMON, "Hello", [])?
+    bus.name = if hello.len() == 1 { hello[0].as_text() ?? "" } else { "" }
+    bus
+}
+
+priv const DAEMON: str = "org.freedesktop.DBus"
+
+priv fn dropped() -> Error { Error { message: "The desktop session bus closed the connection." } }
+
+priv fn Bus.write(mut b: Bus, bytes: [u8]) needs { std.os.Libc } fails { Error } {
+    let .Some(fd) = b.fd else { fail dropped() }
+    std.os.write_all(fd, bytes) catch { _ => fail dropped() }
+}
+
+/// Waits until the daemon sends something, `wake` can be read, or `until` passes. The new bytes go to `input`.
+priv fn Bus.read(mut b: Bus, until: u64, wake: i32) -> Heard needs { std.os.Libc, std.sys.Clock } {
+    let .Some(fd) = b.fd else { return .Gone }
+    let raw = fd.borrow().raw_fd()
+    loop {
+        let now = std.sys.Clock.now()
+        // Rounded up, so that the last part of a millisecond is waited for and not spun away.
+        let left = if until > now { std.num.min((until - now + 999_999) / 1_000_000, 60_000) } else { 0 }
+        let batch = std.os.poll_batch(raw, std.os.POLLIN)
+        batch.items[1] = std.os.PollFd { fd: wake, events: std.os.POLLIN, revents: 0 }
+        let ready = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), left.to_i32()) catch { std.os.Errno { .. } => 0 }
+        if batch.items[1].revents != 0 { return .Woken }
+        if ready > 0 { break }
+        if std.sys.Clock.now() >= until { return .Late }
+    }
+    let chunk: [u8; 8192] = [0; 8192]
+    let n = fd.read(mut chunk) catch { std.os.Errno { .. } => 0 }
+    if n == 0 { return .Gone }
+    b.input.push_bytes(chunk[0..n])
+    .Late
+}
+
+/// Takes the first `count` bytes off the input.
+priv fn Bus.take(mut b: Bus, count: u64) -> Vec<u8> {
+    let taken = b.input.view_of()[0..count].to_vec()
+    let rest = b.input.view_of()[count..b.input.len()].to_vec()
+    b.input.clear()
+    b.input.push_bytes(rest)
+    taken
+}
+
+priv fn Bus.line(mut b: Bus, until: u64) -> str needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    loop {
+        for at in 1..std.num.max(b.input.len(), 1) {
+            if b.input.view_of()[at] == '\n' { return std.text.from_utf8_lossy(b.take(at + 1)) }
+        }
+        if b.read(until, NO_WAKE) is .Gone { fail dropped() }
+        if std.sys.Clock.now() >= until { fail dropped() }
+    }
+}
+
+/// The next message, also one that is already here when `until` has passed.
+priv fn Bus.next(mut b: Bus, until: u64, wake: i32) -> Heard needs { std.os.Libc, std.sys.Clock } {
+    loop {
+        let whole: Result<Option<u64>, Error> = try { message_length(b.input.view_of())? }
+        match whole {
+            .Err(_) => {
+                b.disconnect()
+                return .Gone
+            }
+            .Ok(.Some(length)) => if length <= b.input.len() {
+                let bytes = b.take(length)
+                // A message that cannot be read is skipped: its length was good, so the next one is found.
+                if (try message_from(bytes)) is .Ok(m) { return .Message(m.clone()) }
+                continue
+            }
+            .Ok(.None) => ()
+        }
+        let before = b.input.len()
+        match b.read(until, wake) {
+            .Woken => return .Woken
+            .Gone => {
+                b.disconnect()
+                return .Gone
+            }
+            _ => if b.input.len() == before { return .Late }
+        }
+    }
+}
+
+/// Calls a method and gives back what it answered.
+fn Bus.call(mut b: Bus, to: str, path: str, interface: str, member: str, body: [Value]) -> Vec<Value> needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    b.call_within(to, path, interface, member, body, CallHow {})?
+}
+
+/// How a call waits.
+@derive(Copy)
+struct CallHow {
+    ns: u64 = ANSWER_NS
+    /// Lets the daemon start the service.
+    start_service: bool = true
+    /// Ends the wait when this can be read.
+    wake: i32 = NO_WAKE
+}
+
+/// The refusal of a call whose wait was ended by `CallHow.wake`.
+priv const WOKEN: str = "woken"
+
+fn Bus.call_within(mut b: Bus, to: str, path: str, interface: str, member: str, body: [Value], how: CallHow) -> Vec<Value> needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    b.serial += 1
+    let serial = b.serial
+    b.write(call_bytes(serial, to, path, interface, member, body, how.start_service).view_of())?
+    let until = std.sys.Clock.now() + how.ns
+    loop {
+        match b.next(until, how.wake) {
+            .Message(m) => match m.kind {
+                .Signal => b.signals.push_back(m.clone())
+                .Answer => if m.answers == serial { return m.body.clone() }
+                .Refusal => if m.answers == serial { fail Error { message: "$member failed (${m.refusal}).", name: m.refusal.clone() } }
+                _ => ()
+            }
+            .Late => fail Error { message: "$member returned no D-Bus reply." }
+            .Woken => fail Error { message: "$member was given up.", name: WOKEN }
+            .Gone => fail dropped()
+        }
+    }
+}
+
+/// The next signal. With `until` in the past it only looks at what has arrived.
+fn Bus.signal(mut b: Bus, until: u64, wake: i32) -> Heard needs { std.os.Libc, std.sys.Clock } {
+    if b.signals.pop_front() is .Some(m) { return .Message(m.clone()) }
+    loop {
+        match b.next(until, wake) {
+            // An answer here belongs to a call that was given up.
+            .Message(m) => if m.kind is .Signal { return .Message(m.clone()) }
+            other => return other.clone()
+        }
+    }
+}
+
+/// Asks the daemon for the signals that match `rule`.
+fn Bus.subscribe(mut b: Bus, rule: str) needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    let _ = b.call(DAEMON, "/org/freedesktop/DBus", DAEMON, "AddMatch", [.Text(rule.clone())])?
+}
+
+fn Bus.unsubscribe(mut b: Bus, rule: str) needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    let _ = b.call(DAEMON, "/org/freedesktop/DBus", DAEMON, "RemoveMatch", [.Text(rule.clone())])?
+}
+
+/// The connection's descriptor, for a poll of one's own; -1 when there is none.
+fn Bus.raw(b: Bus) -> i32 { if b.fd is .Some(fd) { fd.borrow().raw_fd() } else { NO_WAKE } }
+
+priv fn Bus.disconnect(mut b: Bus) needs { std.os.Libc } {
+    if std.mem.replace(mut b.fd, .None) is .Some(fd) { std.os.close_quiet(move fd) }
+}
+
+fn Bus.close(move b: Bus) needs { std.os.Libc } {
+    b.disconnect()
+    let Bus { fd, .. } = move b
+    if move fd is .Some(open) { std.os.close_quiet(move open) }
+}

@@ -1,0 +1,319 @@
+/// Keys that work in every window, through the desktop portal. The portal asks the person once and then
+/// reports presses and releases. A set of keys cannot be changed there, so a new set gets a new session.
+namespace desktop
+
+/// How this app names itself to the desktop.
+priv const APP_ID: str = "cz.mluva.Blood"
+priv const PORTAL: str = "org.freedesktop.portal.Desktop"
+priv const PORTAL_PATH: str = "/org/freedesktop/portal/desktop"
+priv const KEYS: str = "org.freedesktop.portal.GlobalShortcuts"
+priv const REQUEST: str = "org.freedesktop.portal.Request"
+priv const SESSION: str = "org.freedesktop.portal.Session"
+priv const CLOSE_NS: u64 = 2_000_000_000
+
+/// A key the app would like to have.
+@derive(Eq)
+pub struct Shortcut {
+    /// What events call it.
+    pub name: str
+    pub description: str
+    /// The key, such as `F9` or `CTRL+ALT+ESCAPE`; the person may choose another in the desktop's dialog.
+    pub key: str
+    /// Set for a key that the settings can change. The desktop remembers a key by the shortcut's
+    /// identifier, so a changed key needs an identifier of its own.
+    pub changeable: bool = false
+}
+
+priv fn Shortcut.id(s: Shortcut) -> str { if s.changeable { "${s.name}-${std.text.lower(s.key)}" } else { s.name.clone() } }
+
+/// The key that starts and stops a recording: `F1` to `F24`.
+pub fn recording_shortcut(key: str) -> Shortcut fails { Error } {
+    for number in 1..=24u64 {
+        if key == "F$number" { return Shortcut { name: "toggle-recording", description: "Start or stop Mluva recording with $key", key: key.clone(), changeable: true } }
+    }
+    fail Error { message: "function_key must be one of F1 through F24" }
+}
+
+/// The key that cancels a recording.
+pub fn cancel_shortcut() -> Shortcut { Shortcut { name: "cancel-capture", description: "Cancel active Mluva capture", key: "CTRL+ALT+ESCAPE" } }
+
+/// What the desktop calls the key that a shortcut really has; empty when it has none.
+@derive(Eq)
+pub struct BoundKey { pub name: str, pub trigger: str }
+
+pub enum KeyEvent {
+    /// The shortcut with this name went down.
+    Pressed(str)
+    Released(str)
+    /// Which keys the shortcuts have now; empty when the desktop gave none.
+    Bound(Vec<BoundKey>)
+    /// A sentence for the person: there is no portal, it refused, or it ended the keys.
+    Failed(str)
+}
+
+/// The keys of the app. One thread runs `run`; any other may call `set` and `stop`.
+pub struct Shortcuts {
+    priv address: str
+    priv wanted: std.sync.Channel<Vec<Shortcut>>
+    /// Rings for a new set and for the end, which is all that `run` waits for besides the desktop.
+    priv ring: std.os.Fd
+    priv wake: std.os.Fd
+    /// Rings only for the end, which also cuts short an approval that is still open.
+    priv end: std.os.Fd
+    priv ended: std.os.Fd
+}
+
+pub fn Shortcuts.new(s: Session) -> Shortcuts needs { std.os.Libc } fails { std.os.Errno } {
+    let (ring, wake) = std.os.unix_pair()?
+    let (end, ended) = std.os.unix_pair() catch {
+        std.os.Errno { code } => {
+            std.os.close_quiet(move ring)
+            std.os.close_quiet(move wake)
+            fail std.os.Errno { code }
+        }
+    }
+    Shortcuts { address: s.bus_address(), wanted: std.sync.Channel.new(0), ring, wake, end, ended }
+}
+
+/// Asks for these keys instead of the present ones.
+pub fn Shortcuts.set(k: Shortcuts, wanted: Vec<Shortcut>) needs { std.os.Libc } {
+    let _ = k.wanted.send(wanted.clone())
+    let _ = try std.os.write_all(k.ring, [1])
+}
+
+/// Ends `run`. No event follows.
+pub fn Shortcuts.stop(k: Shortcuts) needs { std.os.Libc } {
+    std.sync.Channel.close(k.wanted)
+    let _ = try std.os.write_all(k.end, [1])
+    let _ = try std.os.write_all(k.ring, [1])
+}
+
+pub fn Shortcuts.release(move k: Shortcuts) needs { std.os.Libc } {
+    let Shortcuts { wanted, ring, wake, end, ended, .. } = move k
+    std.sync.Channel.release(move wanted)
+    std.os.close_quiet(move ring)
+    std.os.close_quiet(move wake)
+    std.os.close_quiet(move end)
+    std.os.close_quiet(move ended)
+}
+
+/// Keeps the keys and tells `hear` what happens to them, until `stop`. It belongs on a thread of its own.
+pub fn Shortcuts.run(k: Shortcuts, hear: KeyEvent -> ()) needs { std.os.Libc, std.sys.Clock, std.sys.Random } {
+    let present = k.wanted.recv() catch { std.sync.ChannelClosed { .. } => return }
+    loop {
+        present = k.newest(move present) ?? return
+        let next = k.serve(present, hear)
+        // Without keys there is nothing to do until the app asks for others.
+        present = if next is .Some(list) { list.clone() } else { k.wanted.recv() catch { std.sync.ChannelClosed { .. } => return } }
+    }
+}
+
+/// The last set asked for, or nothing after `stop`.
+priv fn Shortcuts.newest(k: Shortcuts, move present: Vec<Shortcut>) -> Option<Vec<Shortcut>> {
+    let newest = move present
+    loop {
+        match k.wanted.try_recv() {
+            .Ok(list) => newest = list.clone()
+            .Err(.Empty) => break
+            .Err(.Closed) => return .None
+        }
+    }
+    .Some(newest)
+}
+
+/// One session with the portal for one set of keys. It returns when another set is wanted, or with
+/// nothing when the keys are lost or the app ends.
+priv fn Shortcuts.serve(k: Shortcuts, keys: Vec<Shortcut>, hear: KeyEvent -> ()) -> Option<Vec<Shortcut>> needs { std.os.Libc, std.sys.Clock, std.sys.Random } {
+    let ended = k.ended.borrow().raw_fd()
+    let portal = Portal { bus: Bus.open(k.address) catch { Error { .. } => Bus.absent() } }
+    defer portal.close()
+    match try portal.bind(keys, ended) {
+        .Ok(bound) => {
+            let newest = k.newest(keys.clone()) ?? return .None
+            if newest != keys { return .Some(newest) }
+            hear(.Bound(named(keys, bound)))
+        }
+        .Err(e) => {
+            if k.newest(keys.clone()) is .None { return .None }
+            hear(.Failed(e.message.clone()))
+            hear(.Bound([]))
+            return .None
+        }
+    }
+    let held: Vec<str> = []
+    loop {
+        match portal.bus.signal(std.u64.MAX, k.wake.borrow().raw_fd()) {
+            .Message(m) => {
+                if m.interface == SESSION && m.member == "Closed" && m.path == portal.session {
+                    portal.session = ""
+                    hear(.Failed("The desktop closed Mluva's global shortcut session."))
+                    for name in held { hear(.Released(name.clone())) }
+                    held.clear()
+                }
+                portal.report(m, keys, mut held, hear) catch { Error { message, .. } => hear(.Failed(message.clone())) }
+            }
+            .Woken => {
+                let rung: [u8; 64] = [0; 64]
+                let _ = try k.wake.read(mut rung)
+                let newest = k.newest(keys.clone()) ?? return .None
+                if newest != keys {
+                    // The new session does not hear these keys go up.
+                    for name in held { hear(.Released(name.clone())) }
+                    return .Some(newest)
+                }
+            }
+            .Late => ()
+            .Gone => {
+                hear(.Failed(dropped().message.clone()))
+                for name in held { hear(.Released(name.clone())) }
+                hear(.Bound([]))
+                return .None
+            }
+        }
+    }
+}
+
+/// A connection to the portal with at most one session and one open request.
+priv linear struct Portal {
+    bus: Bus
+    session: str = ""
+    request: str = ""
+}
+
+priv fn refusal(message: str) -> Error { Error { message: message.clone() } }
+
+/// A name nobody else can guess, as the portal wants for its answers.
+priv fn token(start: str) -> str needs { std.sys.Random } fails { Error } {
+    let bytes = std.sys.Random.bytes(16) catch { _ => fail refusal("The system gave no random numbers.") }
+    "$start${std.enc.hex_str(bytes)}"
+}
+
+/// This connection's part of the portal's paths.
+priv fn Portal.caller(p: Portal) -> str { p.bus.name.replace(":", "").replace(".", "_") }
+
+/// Opens a session and asks for the keys. The person may take any time to answer the desktop's dialog.
+priv fn Portal.bind(mut p: Portal, keys: Vec<Shortcut>, ended: i32) -> Vec<(str, str)> needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { Error } {
+    if p.bus.raw() < 0 { fail refusal("The global shortcut portal is not connected.") }
+    let how = CallHow { wake: ended }
+    // Portals from before 2025 do not know this call and take the name from elsewhere.
+    let _ = try p.bus.call_within(PORTAL, PORTAL_PATH, "org.freedesktop.host.portal.Registry", "Register", [.Text(APP_ID.clone()), options([])], how)
+    p.bus.subscribe("type='signal',sender='$PORTAL',interface='$REQUEST',member='Response'")?
+    p.bus.subscribe("type='signal',sender='$PORTAL',interface='$KEYS',path='$PORTAL_PATH'")?
+    p.bus.subscribe("type='signal',sender='$PORTAL',interface='$SESSION',member='Closed'")?
+    let mark = token("mluva_session_")?
+    let created = p.ask("CreateSession", [], [("session_handle_token", mark.clone())], ended)?
+    let session = created.text_entry("session_handle")
+    if session.is_empty() { fail refusal("The portal did not return a valid shortcut session handle.") }
+    if session != "$PORTAL_PATH/session/${p.caller()}/$mark" { fail refusal("The portal returned an unexpected shortcut session handle.") }
+    p.session = session.clone()
+    let wanted: Vec<Value> = []
+    for key in keys {
+        wanted.push(.Group { pair: false, items: [.Text(key.id()), options([("description", key.description.clone()), ("preferred_trigger", key.key.clone())])] })
+    }
+    let answer = p.ask("BindShortcuts", [.Path(session), .List { of: "(sa{sv})", items: wanted }, .Text("")], [], ended)?
+    bound_keys(answer.entry("shortcuts") ?? fail refusal("The portal did not return its approved shortcuts."))?
+}
+
+/// Calls the portal and waits for its answer, which comes later as a signal.
+priv fn Portal.ask(mut p: Portal, member: str, body: Vec<Value>, more: [(str, str)], ended: i32) -> Value needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { Error } {
+    let mine = "$PORTAL_PATH/request/${p.caller()}/"
+    let mark = token("mluva_")?
+    let entries: Vec<(str, str)> = [("handle_token", mark.clone())]
+    for (name, text) in more { entries.push((name.clone(), text.clone())) }
+    let full = body.clone()
+    full.push(options(entries))
+    p.request = "$mine$mark"
+    let reply = p.bus.call_within(PORTAL, PORTAL_PATH, KEYS, member, full, CallHow { wake: ended }) catch {
+        Error { message, name } => {
+            if name != WOKEN { p.request = "" }
+            if name is "org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner" | "org.freedesktop.DBus.Error.UnknownInterface" | "org.freedesktop.DBus.Error.UnknownMethod" {
+                fail Error { message: "This desktop has no portal for global shortcuts.", name: name.clone() }
+            }
+            fail Error { message: "Global shortcut $message", name: name.clone() }
+        }
+    }
+    let given = if reply.len() == 1 && reply[0] is .Path(path) { path.clone() } else { "" }
+    p.request = ""
+    if given.is_empty() { fail refusal("Global shortcut $member returned an invalid request handle.") }
+    if !given.starts_with(mine) { fail refusal("Global shortcut $member returned an unexpected request handle.") }
+    p.request = given.clone()
+    loop {
+        match p.bus.signal(std.u64.MAX, ended) {
+            .Message(m) => {
+                if m.interface != REQUEST || m.member != "Response" || m.path != given { continue }
+                p.request = ""
+                if types_of(m.body) != "ua{sv}" { fail refusal("The portal returned an invalid request response.") }
+                match m.body[0] {
+                    .Uint(0) => return m.body[1].clone()
+                    .Uint(1) => fail refusal("Global shortcut approval was cancelled.")
+                    _ => fail refusal("The desktop could not complete global shortcut approval.")
+                }
+            }
+            .Woken => fail Error { message: "The global shortcut request was closed.", name: WOKEN }
+            .Late => ()
+            .Gone => fail dropped()
+        }
+    }
+}
+
+/// Identifier and key of each shortcut the portal lists.
+priv fn bound_keys(list: Value) -> Vec<(str, str)> fails { Error } {
+    let bound: Vec<(str, str)> = []
+    let .List { of, items } = list else { fail refusal("The portal returned an invalid shortcut list.") }
+    if of.starts_with("{") || of == "y" { fail refusal("The portal returned an invalid shortcut list.") }
+    for item in items {
+        if type_of(item) != "(sa{sv})" { fail refusal("The portal returned an invalid shortcut entry.") }
+        let .Group { items: parts, .. } = item else { continue }
+        for name in ["description", "trigger_description"] {
+            if parts[1].entry(name) is .Some(v) { if v.as_text() is .None { fail refusal("The portal returned an invalid $name property.") } }
+        }
+        bound.push((parts[0].as_text() ?? "", words.trim(parts[1].text_entry("trigger_description"))))
+    }
+    bound
+}
+
+/// The app's names for the keys that the portal listed.
+priv fn named(keys: Vec<Shortcut>, bound: Vec<(str, str)>) -> Vec<BoundKey> {
+    let all: Vec<BoundKey> = []
+    for key in keys {
+        let trigger = ""
+        for (id, given) in bound { if id == key.id() { trigger = given.clone() } }
+        all.push(BoundKey { name: key.name.clone(), trigger })
+    }
+    all
+}
+
+/// Tells `hear` about one signal of this session. A key that repeats while it is held counts once.
+priv fn Portal.report(p: Portal, m: Message, keys: Vec<Shortcut>, mut held: Vec<str>, hear: KeyEvent -> ()) fails { Error } {
+    if m.interface != KEYS || m.path != PORTAL_PATH { return }
+    let ours = !p.session.is_empty() && m.body.len() > 0 && m.body[0].as_text() == .Some(p.session.clone())
+    if m.member == "ShortcutsChanged" {
+        if ours && m.body.len() == 2 { hear(.Bound(named(keys, bound_keys(m.body[1])?))) }
+        return
+    }
+    if m.member != "Activated" && m.member != "Deactivated" { return }
+    if m.body.len() != 4 { fail refusal("The portal returned an invalid shortcut activation.") }
+    if !ours { return }
+    let id = m.body[1].as_text() ?? ""
+    for key in keys {
+        if key.id() != id { continue }
+        let was_held = held.contains(key.name)
+        if m.member == "Activated" && !was_held {
+            held.push(key.name.clone())
+            hear(.Pressed(key.name.clone()))
+        }
+        if m.member == "Deactivated" && was_held {
+            held.retain({ name => name != key.name })
+            hear(.Released(key.name.clone()))
+        }
+    }
+}
+
+/// Withdraws an open request and ends the session, so that the desktop frees the keys at once.
+priv fn Portal.close(move p: Portal) needs { std.os.Libc, std.sys.Clock } {
+    let Portal { bus, session, request } = move p
+    for (path, interface) in [(request, REQUEST), (session, SESSION)] {
+        if !path.is_empty() { let _ = try bus.call_within(PORTAL, path, interface, "Close", [], CallHow { ns: CLOSE_NS, start_service: false }) }
+    }
+    Bus.close(move bus)
+}

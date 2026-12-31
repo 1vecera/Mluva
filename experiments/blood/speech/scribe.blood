@@ -159,7 +159,7 @@ priv fn decode(message: [u8]) -> Option<Event> {
 }
 
 /// `text` without the whitespace around it, counting the four information separators as Mluva does.
-priv fn trim(text: str) -> view str {
+pub fn trim(text: str) -> view str {
     let start = text.len()
     let end: u64 = 0
     let at: u64 = 0
