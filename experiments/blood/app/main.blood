@@ -197,8 +197,9 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         trouble = e.text()
         store.Config {}
     } }
-    // The other Mluva answers to F9, so this one starts with a key of its own.
-    if !(std.sys.Fs.exists(paths.settings_file()) ?? true) { config.global_recording_key = "F8" }
+    // The settings' own first choice is F9, where the other Mluva listens. Without a readable choice this one takes F8.
+    let written = std.sys.Fs.read_text(paths.settings_file()) catch { _ => "" }
+    if !trouble.is_empty() || !written.contains("\"global_recording_key\"") { config.global_recording_key = "F8" }
     let session = desktop.Session.read()
     let program = mluva.platform.program()
     let guard = mluva.keys.guard(session, program)
@@ -495,7 +496,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         } {
             mluva.editor.tend(mut r, .Main, editor_place(), mut app.window.workspace.editor)
             let now = app.wanted_keys()
-            if now != bound { bound = now.clone(); let _ = wanted.send(now) }
+            if now != bound { bound = now.clone(); app.window.agent.wheel.transcript_key = now.record.clone(); let _ = wanted.send(now) }
             // Only a message sent to the window itself may move its keyboard focus.
             if app.window.focus is .Some(id) {
                 app.window.focus = .None
