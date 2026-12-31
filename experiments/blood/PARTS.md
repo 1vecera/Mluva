@@ -50,7 +50,7 @@ Outside the count: the AWS account service and web workspace (`hosted/`), the Sw
 Daniel, 31 December 2026: as much as possible in Blood, with Blood's libraries and its own `ui`, no GTK, so that the same Mluva also runs on macOS. For every row this means:
 
 - Prefer a Blood package over a system tool, and a system tool over Rust code. Where the "Way round" column names a Linux tool, it is the Linux answer only.
-- What differs between systems lives in `app/platform.blood`. No other file names a Linux or macOS program.
+- What differs between systems lives in `app/platform.blood`. One exception is left to move there: `secret-tool` in `speech/credentials.blood`.
 - `tools/blood build mluva.main --emit ir --target macos-arm64 -o tmp/mac` must keep passing.
 - macOS still needs its own sound capture (Core Audio), global key, keychain (`ui.desktop` has it) and overlay placement.
 

@@ -17,7 +17,7 @@ It has its own window class (`Mluva Blood`), socket (`$XDG_RUNTIME_DIR/mluva-blo
 | `app/control.blood` | Socket that the key binding talks to |
 | `app/engine.blood` | One dictation: sound, words, insertion, on its own thread |
 | `app/overlay.blood`, `app/wrap.blood`, `app/theme.blood` | What is drawn, with Blood's `ui` |
-| `app/platform.blood` | The only file that knows the operating system |
+| `app/platform.blood` | What differs between operating systems (only the keyring call in `speech/credentials.blood` is still outside) |
 | `speech/` | Scribe realtime client; `websocket.c` is the thin door to libcurl |
 | `vendor/` | Blood's `ui` source, copied in by `tools/setup`, ignored by git |
 
