@@ -81,7 +81,6 @@ test "a first installation writes only its own names and leaves the desktop's ex
         assert text(p.entry()).contains("Exec=\"${p.command()}\" %u\n") && text(p.entry()).contains("MimeType=x-scheme-handler/mluva;\n")
         assert std.sys.Fs.read_link(p.command())? == "${p.home}/.local/share/mluva-blood/app/current/mluva-blood"
         assert std.sys.Fs.stat("${p.current()}/mluva-blood")?.mode & 0o777 == 0o755
-        assert text(p.entry()).contains("Exec=\"${p.home}/.local/bin/mluva-blood\"\n")
         assert text(p.icon()).starts_with("<svg")
         assert kind(p.unit()).is_none() && kind(p.plugin()).is_none()
         assert calls(s) == "update-desktop-database ${p.data}/applications\n"
