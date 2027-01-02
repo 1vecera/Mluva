@@ -1,0 +1,31 @@
+/// Mistral Voxtral Mini Realtime: base64 sound one way, pieces of text the other. The pieces are only
+/// shown; the message with the complete text ends the turn and is the only text that counts.
+namespace speech
+
+priv const MISTRAL_REALTIME_ENDPOINT: str = "wss://api.mistral.ai/v1/audio/transcriptions/realtime"
+
+priv fn mistral_realtime_url(endpoint: str) -> str { with_query(endpoint, "model=voxtral-mini-transcribe-realtime-3") }
+
+priv fn mistral_opening(language: str) -> Frame {
+    let chosen = if language.is_empty() { "" } else { ",\"language\":${std.json.encode(language)}" }
+    let format = r#"{"encoding":"pcm_s16le","sample_rate":16000}"#
+    text_frame("{\"type\":\"session.update\",\"session\":{\"audio_format\":$format$chosen}}")
+}
+
+priv fn mistral_heed(message: [u8]) -> Option<Heeded> {
+    let invalid = Option.Some(Heeded.Failed("Mistral returned an invalid realtime transcription event."))
+    let event = std.json.Value.parse_bytes(message) catch { std.json.Bad { .. } => return invalid }
+    let text = text_field(event, "text")
+    match text_field(event, "type") ?? "" {
+        "session.created" => .Some(.Ready)
+        // A piece carries its own leading space.
+        "transcription.text.delta" => text.map({ move words => Heeded.Append(words) })
+        "error" => .Some(.Failed("Mistral realtime transcription reported an error."))
+        kind => {
+            let complete = text.map({ move words => Heeded.Complete(words) })
+            if kind == "transcription.done" { return if complete.is_some() { complete } else { invalid } }
+            // Whatever its type, the message with the full text and its usage ends the turn.
+            if event.get_view("usage").is_some() { complete } else { .None }
+        }
+    }
+}

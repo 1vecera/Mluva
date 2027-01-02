@@ -1,0 +1,108 @@
+/// The records of the shared notes: the cases of the Rust test `mluva-core/tests/account_sync.rs`.
+namespace account
+
+priv fn open_in(folder: str) -> store.History needs { std.sys.Clock, std.sys.Fs } fails { store.Error } { store.History.open(std.path.join(folder, "history.sqlite3"))? }
+
+priv fn dictated(mut h: store.History, raw: str, delivered: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { store.Error } {
+    h.add(store.NewEntry { raw_text: raw.clone(), delivered_text: delivered.clone() })?.identifier
+}
+
+priv fn note(id: str, raw: str, text: str, revision: u64) -> store.Note {
+    store.Note { id: id.clone(), title: "", raw_text: raw.clone(), text: text.clone(), delivered_text: text.clone(), mode: "dictation", revision, created_at: 1_791_800_000_000 }
+}
+
+priv fn must(e: Option<store.PendingEdit>) -> store.PendingEdit fails { std.NotFound } { e.clone() ?? fail std.NotFound {} }
+
+priv const REMOTE: str = "11111111-1111-4111-8111-111111111111"
+
+priv fn works(mut h: store.History, id: str) -> str needs { std.sys.Fs } fails { store.Error } { let e = h.find(id)?; h.working_text(e)? }
+
+test "nothing is shared by itself, and a repeat is the same request" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mluva-ledger")?
+        defer dir.close_quiet()
+        let h = open_in(dir.path())?
+        defer store.History.close(move h)
+        let l = store.AccountLedger.open(mut h, "alice")?
+        let id = dictated(mut h, "Original", "Delivered")?
+        assert l.ids(mut h)?.is_empty()
+        l.track(mut h, id)?
+        let first = must(l.pending(mut h, id)?)?
+        let payload = std.json.encode(first)
+        for field in ["audio", "path", "credential", "provider", "model_directory"] { assert !payload.contains(field) }
+        assert must(l.pending(mut h, id)?)?.operation_id == first.operation_id
+        h.save_text(id, "Edited during upload", .None)?
+        let answer = first.note.clone()
+        answer.revision = 1
+        l.acknowledge(mut h, answer)?
+        let next = must(l.pending(mut h, id)?)?
+        assert next.operation_id != first.operation_id && next.base_revision == 1
+        assert next.note.text == "Edited during upload" && next.note.raw_text == "Original"
+    }
+}
+
+test "a change made here survives the account's version until the person chooses" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mluva-ledger")?
+        defer dir.close_quiet()
+        let h = open_in(dir.path())?
+        defer store.History.close(move h)
+        let l = store.AccountLedger.open(mut h, "alice")?
+        let n = note(REMOTE, "Original", "Source", 1)
+        assert l.receive(mut h, n)?
+        assert !l.receive(mut h, n)?
+        h.save_text(REMOTE, "Local offline edit", .None)?
+        n.revision = 2
+        n.text = "Remote edit"
+        assert (try l.receive(mut h, n)) is .Err(_)
+        assert works(mut h, REMOTE)? == "Local offline edit"
+        // As after a restart.
+        let again = open_in(dir.path())?
+        defer store.History.close(move again)
+        let k = store.AccountLedger.open(mut again, "alice")?
+        assert (try k.receive(mut again, n)) is .Err(_)
+        k.apply(mut again, n)?
+        assert works(mut again, REMOTE)? == "Remote edit"
+        assert again.find(REMOTE)?.raw_text == "Original"
+        let other = n.clone()
+        other.raw_text = "Something else"
+        assert (try k.apply(mut again, other)) is .Err(_)
+        n.revision = 3
+        n.rewrites = [store.SharedReply { id: "2026-10-12T00:00:00Z", created_at: "2026-10-12T00:00:00Z", instruction: "Polish", text: "Complete reply", model: "explicit choice" }]
+        assert k.receive(mut again, n)?
+        assert again.replies(REMOTE)?[0].text == "Complete reply"
+        assert k.pending(mut again, REMOTE)? is .None
+        k.delete(mut again, REMOTE)?
+        assert !k.receive(mut again, n)?
+        assert (try again.find(REMOTE)) is .Err(_)
+        for bad in [note("../../etc", "a", "a", 1), note(REMOTE.replace("1", "2"), "a", std.text.join(Vec.filled(90_001, "a"), ""), 1)] { assert (try k.receive(mut again, bad)) is .Err(_) }
+    }
+}
+
+test "a merge elsewhere takes no private note, and signing out keeps what was recorded here" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mluva-ledger")?
+        defer dir.close_quiet()
+        let h = open_in(dir.path())?
+        defer store.History.close(move h)
+        let l = store.AccountLedger.open(mut h, "alice")?
+        let id = dictated(mut h, "Local original", "Local original")?
+        let n = note(REMOTE, "Remote original", "Remote", 1)
+        assert l.receive(mut h, n)?
+        assert store.AccountLedger.open(mut h, "bob")?.ids(mut h)?.is_empty()
+        n.revision = 2
+        n.segments = [store.SharedSegment { id: id.clone(), raw_text: "Local original" }]
+        assert (try l.receive(mut h, n)) is .Err(_)
+        assert h.conversation_of(id)?.identifier == id
+        l.track(mut h, id)?
+        let base = must(l.pending(mut h, id)?)?.note
+        base.revision = 1
+        l.acknowledge(mut h, base)?
+        assert l.receive(mut h, n)?
+        l.delete(mut h, id)?
+        assert h.conversation_of(id)?.identifier == REMOTE
+        l.sign_out(mut h)?
+        assert (try h.find(REMOTE)) is .Err(_)
+        assert h.conversation_of(id)?.raw_text == "Local original"
+    }
+}

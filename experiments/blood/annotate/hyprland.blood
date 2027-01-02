@@ -1,0 +1,252 @@
+/// Hyprland's side: two bindings that exist only while a recording is annotated, and where screens,
+/// windows and the pointer are. Everything goes through the socket whose path the caller gives.
+/// Window titles are never read.
+namespace annotate
+
+priv const SECOND: u64 = 1_000_000_000
+priv const MAX_ANSWER: u64 = 1_048_576
+/// The names under which the desktop reports the drawing key and the click.
+pub const INK_ACTION: str = "annotate-ink"
+pub const PIN_ACTION: str = "annotate-pin"
+priv const SILENT: str = "Hyprland did not answer in time."
+/// Leftovers of every recording go, after a Mluva that was killed.
+priv const REMOVE_ALL: str = "for _, owned in pairs(_G.mluva_blood_annotation or {}) do for _, binding in ipairs(owned) do binding:remove() end end\n_G.mluva_blood_annotation = {}\n"
+
+/// The key held to draw.
+@derive(Copy, Eq) pub enum Modifier { Shift, Control, Alt, Super }
+
+/// Its key, its name in a chord and its bit.
+priv fn Modifier.names(m: Modifier) -> (str, str, u64) {
+    match m { .Shift => ("Shift_L", "SHIFT", 1), .Control => ("Control_L", "CTRL", 4), .Alt => ("Alt_L", "ALT", 8), .Super => ("Super_L", "SUPER", 64) }
+}
+
+/// Sends one request and returns the whole answer.
+priv fn ask(socket: str, request: str) -> str needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    let deadline = std.sys.Clock.now() + 3 * SECOND
+    let .Ok(fd) = (try std.os.unix_connect_nonblocking(socket)) else { fail Error { message: "Could not contact Hyprland." } }
+    defer std.os.close_quiet(move fd)
+    let bytes = std.bytes.of_str(request)
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        if !ready(fd, std.os.POLLOUT, deadline) { fail Error { message: SILENT.clone() } }
+        match (try std.os.send(fd, bytes[sent..bytes.len()])) { .Ok(n) => sent += n, .Err(e) => if !again(e) { fail Error { message: "Could not contact Hyprland." } } }
+    }
+    let answer = std.bytes.Bytes.new()
+    let block = Vec.filled(65_536, 0u8)
+    while answer.len() <= MAX_ANSWER {
+        if !ready(fd, std.os.POLLIN, deadline) { fail Error { message: SILENT.clone() } }
+        match (try std.os.recv(fd, mut block)) {
+            .Ok(n) => { if n == 0 { break }; answer.push_bytes(block[0..n]) }
+            .Err(e) => if !again(e) { break }
+        }
+    }
+    let .Ok(text) = (try answer.to_str()) else { fail Error { message: "Hyprland returned invalid data." } }
+    text
+}
+
+/// Waits until the socket can be read or written; false once `deadline` has passed.
+priv fn ready(fd: std.os.Fd, events: i16, deadline: u64) -> bool needs { std.os.Libc, std.sys.Clock } {
+    while std.sys.Clock.now() < deadline {
+        let batch = std.os.poll_batch_fd(fd.borrow(), events)
+        if (try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 50)) is .Ok(count) { if count > 0 { return true } }
+    }
+    false
+}
+
+/// True for a wait that was interrupted rather than a broken connection.
+priv fn again(e: std.os.Errno) -> bool { e.code == std.os.EAGAIN || e.code == std.os.EINTR }
+
+priv fn ask_json(socket: str, request: str) -> std.json.Value needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    let .Ok(value) = (try std.json.Value.parse(ask(socket, request)?)) else { fail Error { message: "Hyprland returned invalid binding data." } }
+    value
+}
+
+/// Runs a script inside Hyprland; false when it did not say it went well.
+priv fn run_script(socket: str, script: str) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let answer = try ask(socket, "/eval do\n$script\nend")
+    answer is .Ok(text) && text.trim() == "ok"
+}
+
+/// A recording's own name for its bindings, so that a late clean-up never removes the next recording's.
+pub fn new_token() -> str needs { std.sys.Random } fails { Error } {
+    let .Ok(bytes) = (try std.sys.Random.bytes(16)) else { fail unavailable() }
+    std.enc.hex_str(bytes)
+}
+
+priv fn valid_token(token: str) -> bool { token.len() >= 16 && token.len() <= 64 && std.bytes.of_str(token).all({ b => std.text.is_ascii_hexdigit(b) }) }
+
+/// The script that adds the bindings, which run `program` with `ink`, `ink-up` or `pin`. The key on its own still
+/// reaches the apps and reports press and release whatever else is held; the click is kept from them, so that it
+/// selects nothing there.
+priv fn add_script(app: str, program: str, token: str, modifier: Modifier) -> str {
+    let (key, chord, _) = modifier.names()
+    let run = "hl.dsp.exec_cmd(\"\\\"${program.replace("\\", "\\\\").replace("\"", "\\\"")}\\\""
+    let script = REMOVE_ALL.clone()
+    script.push("_G.mluva_blood_annotation = { [\"$token\"] = {\n")
+    script.push("  hl.bind(\"$key\", $run ink\"), { non_consuming = true, ignore_mods = true, transparent = true, description = \"$app $INK_ACTION\" }),\n")
+    script.push("  hl.bind(\"$key\", $run ink-up\"), { release = true, non_consuming = true, ignore_mods = true, transparent = true, description = \"$app $INK_ACTION\" }),\n")
+    script.push("  hl.bind(\"$chord + mouse:272\", $run pin\"), { description = \"$app $PIN_ACTION\" }),\n} }\n")
+    script
+}
+
+priv fn remove_script(token: str) -> str {
+    "local owned = (_G.mluva_blood_annotation or {})[\"$token\"]\nif owned then for _, binding in ipairs(owned) do binding:remove() end _G.mluva_blood_annotation[\"$token\"] = nil end\n"
+}
+
+priv fn string_in(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(found) { found.as_str() ?? "" } else { "" } }
+priv fn number_in(v: std.json.Value, key: str) -> Option<f64> { if v.get_view(key) is .Some(found) { found.as_f64() } else { .None } }
+
+/// Whether another program already uses the key alone or its click.
+priv fn conflicting(binds: std.json.Value, app: str, modifier: Modifier) -> bool {
+    let (key, _, bit) = modifier.names()
+    for i in 0..binds.len() {
+        let .Some(bound) = binds.at_view(i) else { continue }
+        let bound_key = string_in(bound, "key")
+        let mask = number_in(bound, "modmask") ?? -1.0
+        // A recent Hyprland counts the key itself among the held ones.
+        let alone = std.text.eq_ignore_ascii_case(bound_key, key) && (mask == 0.0 || mask == bit.to_f64())
+        let click = std.text.eq_ignore_ascii_case(bound_key, "mouse:272") && mask == bit.to_f64()
+        if (alone || click) && !string_in(bound, "description").starts_with("$app annotate-") { return true }
+    }
+    false
+}
+
+/// Adds the bindings of one recording and checks that Hyprland holds them; every failure after sending
+/// them removes them again. `app` names them for the person, and `program` is Mluva, which answers them.
+pub fn bind_keys(socket: str, app: str, program: str, token: str, modifier: Modifier) needs { std.os.Libc, std.sys.Clock } fails { Error } {
+    if !valid_token(token) { fail unavailable() }
+    if conflicting(ask_json(socket, "j/binds")?, app, modifier) {
+        fail Error { message: "The selected key or its click shortcut already has a Hyprland binding, so screen annotation stays off for this recording." }
+    }
+    errdefer { let _ = unbind_keys(socket, token) }
+    if !run_script(socket, add_script(app, program, token, modifier)) { fail Error { message: "Hyprland could not add the annotation bindings." } }
+    let binds = ask_json(socket, "j/binds")?
+    for action in [INK_ACTION, PIN_ACTION] {
+        let held = false
+        for i in 0..binds.len() { if binds.at_view(i) is .Some(bound) { if string_in(bound, "description") == "$app $action" { held = true } } }
+        if !held { fail Error { message: "Hyprland did not confirm the annotation bindings." } }
+    }
+}
+
+/// Removes one recording's bindings; doing it again is harmless.
+pub fn unbind_keys(socket: str, token: str) -> bool needs { std.os.Libc, std.sys.Clock } { valid_token(token) && run_script(socket, remove_script(token)) }
+
+/// Removes the bindings a killed Mluva left behind: at start, and when the setting is turned off.
+pub fn unbind_all(socket: str) -> bool needs { std.os.Libc, std.sys.Clock } { run_script(socket, REMOVE_ALL) }
+
+/// The monitors, in the layout's logical pixels.
+pub fn screens(socket: str) -> Vec<Screen> needs { std.os.Libc, std.sys.Clock } { if (try ask_json(socket, "j/monitors")) is .Ok(value) { screens_in(value) } else { [] } }
+
+priv fn screens_in(monitors: std.json.Value) -> Vec<Screen> {
+    let found: Vec<Screen> = []
+    for i in 0..monitors.len() {
+        let .Some(m) = monitors.at_view(i) else { continue }
+        let scale = number_in(m, "scale") ?? 0.0
+        let .Some(x) = number_in(m, "x") else { continue }
+        let .Some(y) = number_in(m, "y") else { continue }
+        let name = string_in(m, "name")
+        if scale <= 0.0 || name.is_empty() { continue }
+        let w = std.f64.round((number_in(m, "width") ?? 0.0) / scale)
+        let h = std.f64.round((number_in(m, "height") ?? 0.0) / scale)
+        // A turned monitor reports its size as if it stood straight.
+        let turned = (number_in(m, "transform") ?? 0.0).to_u64() % 2 == 1
+        found.push(Screen { name, x, y, width: if turned { h } else { w }, height: if turned { w } else { h }, scale })
+    }
+    found
+}
+
+/// Where the pointer is in the layout. Ask as soon as the key or click is reported.
+pub fn cursor(socket: str) -> Option<Point> needs { std.os.Libc, std.sys.Clock } {
+    let .Ok(value) = (try ask_json(socket, "j/cursorpos")) else { return .None }
+    let .Some(x) = number_in(value, "x") else { return .None }
+    let .Some(y) = number_in(value, "y") else { return .None }
+    .Some(Point { x, y })
+}
+
+/// The boxes of the windows shown on a screen, in its own logical pixels.
+priv fn windows(socket: str, screen: Screen) -> Vec<WindowBox> needs { std.os.Libc, std.sys.Clock } {
+    let .Ok(monitors) = (try ask_json(socket, "j/monitors")) else { return [] }
+    let .Ok(clients) = (try ask_json(socket, "j/clients")) else { return [] }
+    windows_in(monitors, clients, screen)
+}
+
+priv fn windows_in(monitors: std.json.Value, clients: std.json.Value, screen: Screen) -> Vec<WindowBox> {
+    // Workspaces on show: the active one, and a special one while it is open.
+    let shown: Vec<f64> = []
+    for i in 0..monitors.len() {
+        let .Some(m) = monitors.at_view(i) else { continue }
+        if string_in(m, "name") != screen.name { continue }
+        for key in ["activeWorkspace", "specialWorkspace"] {
+            if m.get_view(key) is .Some(workspace) { let id = number_in(workspace, "id") ?? 0.0; if id != 0.0 { shown.push(id) } }
+        }
+    }
+    let found: Vec<WindowBox> = []
+    for i in 0..clients.len() {
+        let .Some(c) = clients.at_view(i) else { continue }
+        if flag(c, "mapped") == .Some(false) || flag(c, "hidden") == .Some(true) { continue }
+        let .Some(workspace) = c.get_view("workspace") else { continue }
+        let id = number_in(workspace, "id") ?? 0.0
+        if !shown.any({ s => s == id }) { continue }
+        let .Some(corner) = pair(c, "at") else { continue }
+        let .Some(size) = pair(c, "size") else { continue }
+        let x = corner.x - screen.x
+        let y = corner.y - screen.y
+        let area = Area { x0: std.f64.max(x, 0.0), y0: std.f64.max(y, 0.0), x1: std.f64.min(x + size.x, screen.width), y1: std.f64.min(y + size.y, screen.height) }
+        if area.x1 > area.x0 && area.y1 > area.y0 { found.push(WindowBox { area, active: number_in(c, "focusHistoryID") == .Some(0.0) }) }
+    }
+    found
+}
+
+priv fn flag(v: std.json.Value, key: str) -> Option<bool> { if v.get_view(key) is .Some(found) { found.as_bool() } else { .None } }
+
+/// Two numbers in a list.
+priv fn pair(v: std.json.Value, key: str) -> Option<Point> {
+    let .Some(both) = v.get_view(key) else { return .None }
+    let .Some(a) = both.at_view(0) else { return .None }
+    let .Some(b) = both.at_view(1) else { return .None }
+    .Some(Point { x: a.as_f64() ?? return .None, y: b.as_f64() ?? return .None })
+}
+
+/// Reads one line of Hyprland's event socket, such as `activewindow>>firefox,Title`. The title is dropped.
+priv fn focus_in(line: str) -> Option<Focus> {
+    if line.starts_with("activewindow>>") {
+        let rest = line[14..line.len()].clone()
+        return .Some(.Window { class: first_chars(rest[0..(try rest.find(",")).ok() ?? rest.len()], 120) })
+    }
+    if line.starts_with("workspacev2>>") {
+        let rest = line[13..line.len()].clone()
+        let start = if (try rest.find(",")) is .Ok(comma) { comma + 1 } else { 0 }
+        return .Some(.Workspace { name: first_chars(rest[start..rest.len()], 60) })
+    }
+    .None
+}
+
+priv fn first_chars(text: str, max: u64) -> str {
+    let result = ""
+    let count: u64 = 0
+    for c in text.chars() { if count == max { break }; result.push_char(c); count += 1 }
+    result
+}
+
+/// Reports every change of focus from the event socket until `stop` is set or Hyprland ends. Run it on
+/// its own thread and pass what it reports to `Drawing.focused`.
+pub fn watch_focus(events: str, stop: std.sync.Atomic<bool>, report: Focus -> () from { report }) needs { std.os.Libc, std.sys.Clock } {
+    let .Ok(fd) = (try std.os.unix_connect_nonblocking(events)) else { return }
+    defer std.os.close_quiet(move fd)
+    let unread = std.bytes.Bytes.new()
+    let block = Vec.filled(4096, 0u8)
+    while !stop.load(.Relaxed) {
+        if !ready(fd, std.os.POLLIN, std.sys.Clock.now() + SECOND / 5) { continue }
+        match (try std.os.recv(fd, mut block)) {
+            .Ok(n) => {
+                if n == 0 { return }
+                for i in 0..n {
+                    if block[i] != '\n' { unread.push_byte(block[i]); continue }
+                    if (try unread.to_str()) is .Ok(line) { if focus_in(line) is .Some(focus) { report(focus) } }
+                    unread.clear()
+                }
+            }
+            .Err(e) => if !again(e) { return }
+        }
+    }
+}

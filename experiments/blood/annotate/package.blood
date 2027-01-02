@@ -1,0 +1,16 @@
+/// Drawing on the screen while speaking: keeps what is drawn during a recording, recognises the marks,
+/// chooses the pictures an agent should see and writes them with a summary into a private folder.
+/// No window of its own: the app feeds it keys and pointer movements and draws the ink it answers with.
+Package {
+    name: "annotate"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Stdio]
+    test_caps: [.Env, .Scheduler]
+    // The C library's own socket calls; no C code of ours.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "image", source: .Blood }
+        // Workspace members from `tools/vendored`, because `svg` uses `color`, which is one too.
+        Dep { name: "svg" }
+        Dep { name: "text.font", source: .Blood }
+    ]
+}

@@ -1,0 +1,170 @@
+/// The speech models on this computer: their part of the settings and the thread that downloads and removes them.
+namespace mluva.models
+
+/// Where the models and the programs that run them are. Read once, on the main thread.
+pub struct Home {
+    pub data: str
+    /// The installed Mluva's data folder, whose downloads can be copied instead of fetched again.
+    pub other: str = ""
+    /// The program that runs Whisper and Parakeet.
+    pub worker: str = ""
+    pub scratch: str = ""
+    pub environ: Vec<str> = []
+}
+
+pub fn home(paths: store.Paths, program: str) -> Home needs { std.sys.Env, std.sys.Fs } {
+    let h = Home { data: paths.data.clone(), scratch: paths.runtime.clone() }
+    let user = std.sys.Env.var("HOME") ?? ""
+    h.other = "${std.sys.Env.var("XDG_DATA_HOME") ?? "$user/.local/share"}/mluva"
+    for name in ["PATH", "LANG", "HOME"] { if std.sys.Env.var(name) is .Some(value) { h.environ.push("$name=$value") } }
+    let folder = program[0..program.rfind("/") ?? 0].clone()
+    for path in ["$folder/mluva-asr-worker", "${h.other}/app/bin/mluva-asr-worker"] {
+        if h.worker.is_empty() && ((try std.sys.Fs.exists(path)).ok() ?? false) { h.worker = path.clone() }
+    }
+    h
+}
+
+/// A loaded model waits this long for the next recording.
+priv const KEEP_NS: u64 = 120_000_000_000
+
+pub fn options(h: Home, c: store.Config) -> local.Options {
+    let o = local.Options.new(h.data)
+    o.model = c.local_model.clone()
+    o.device = c.local_device.clone()
+    o.keep_ns = KEEP_NS
+    o.worker = h.worker.clone()
+    o.scratch = h.scratch.clone()
+    o.environ = h.environ.clone()
+    o
+}
+
+pub enum Ask {
+    Look { config: store.Config }
+    Install { config: store.Config }
+    Remove { config: store.Config }
+}
+
+pub enum News {
+    /// One answer for each model, in the order they are offered.
+    Found { states: Vec<local.State>, gpu: str, memory: u64 }
+    Done(str)
+}
+
+pub struct State {
+    pub states: Vec<local.State> = []
+    pub busy: bool = false
+    pub received: u64 = 0
+    pub said: str = ""
+    /// This computer's NVIDIA card, "" without one.
+    pub gpu: str = ""
+    /// In GiB; 0 while it is not known.
+    pub memory: u64 = 0
+}
+
+pub fn State.ready(s: State, c: store.Config) -> bool { at(c) < s.states.len() && s.states[at(c)] is .Ready | .Loading }
+
+pub fn State.hear(mut s: State, n: News) {
+    match n {
+        .Found { states, gpu, memory } => { s.states = states.clone(); s.gpu = gpu.clone(); s.memory = memory }
+        .Done(said) => {
+            s.busy = false
+            s.said = said.clone()
+        }
+    }
+}
+
+priv fn at(c: store.Config) -> u64 {
+    let all = local.models()
+    for i in 0..all.len() { if all[i].id == c.local_model { return i } }
+    0
+}
+
+/// The local part of the speech page. `pick` chooses a model, `card` the graphics card, `act` downloads, stops or removes.
+pub fn draw(mut v: ui.View<mluva.settings.Msg>, l: mluva.look.Look, s: State, c: store.Config) {
+    let all = local.models()
+    let names = all.map({ m => m.label.clone() })
+    let facts = all.map({ m => "${m.id} · ${m.ram_mb.to_f64() / 1_000.0} GB RAM · ${m.bytes() / 1_000_000} MB storage" })
+    mluva.look.choice_list(mut v, l, "models", names, facts, .Some(at(c)), { i => .Set(.Model(local.models()[i].id.clone())) })
+    // A card that is gone must not leave the choice stuck on it.
+    if !s.gpu.is_empty() || c.local_device == "cuda" { mluva.look.switch_row(mut v, l, "gpu", "Use NVIDIA GPU", "${s.gpu}${if s.gpu.is_empty() { "No supported NVIDIA GPU found." } else { " · " }}${gpu_cost(c)}", c.local_device == "cuda", .Set(.Device(if c.local_device == "cuda" { "cpu" } else { "cuda" }))) }
+    if s.memory > 0 { mluva.look.text(mut v, l, "computer", "This computer: ${s.memory} GiB RAM · no GPU required", .Small) }
+    mluva.look.text(mut v, l, "how", "Local previews use short audio chunks. Qwen also streams text as it decodes. No paid fallback. Memory shown is estimated working memory on CPU.", .Small)
+    let one = all[at(c)]
+    let state = if at(c) < s.states.len() { s.states[at(c)] } else { local.State.Missing }
+    v.row("state", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        let told = if s.busy {
+            let whole = std.num.max(one.bytes(), 1)
+            if s.received >= whole { if c.local_device == "cuda" { "Installing GPU support and verifying model…" } else { "Downloading and verifying model…" } } else { "Downloading model · ${s.received * 100 / whole} % · verified before use" }
+        } else if !s.said.is_empty() { s.said.clone() } else {
+            match state {
+                .Ready => "Ready to use. Model memory is released two minutes after a recording."
+                .Loading => "The model is loading."
+                .Missing => "Download required before continuing."
+                .Unavailable => "Local models are not available on this computer."
+            }
+        }
+        v.col("told", ui.Box { w: .Fill }) { mut v => mluva.look.text(mut v, l, "t", told, .Small) }
+        if s.busy { mluva.look.button(mut v, l, "stop", "Cancel", .Plain, .Models(.Cancel)) }
+        else if state is .Missing { mluva.look.button(mut v, l, "get", "Download model", .Primary, .Models(.Install)) }
+        else if state is .Ready { mluva.look.button(mut v, l, "drop", "Remove model", .Plain, .Models(.Remove)) }
+    }
+}
+
+fn gpu_cost(c: store.Config) -> str {
+    if c.local_model.starts_with("qwen") { "Compact GPU runtime included." } else { "GPU support adds up to 3.5 GB storage and additional working RAM." }
+}
+
+@derive(Copy, Eq)
+pub enum Act { Install, Cancel, Remove }
+
+/// Copies the installed Mluva's files of a model, which the download then checks like its own. Where the disk can,
+/// the copy takes no time and no room.
+priv fn adopt(h: Home, id: str) needs { std.sys.Fs, std.sys.Process } {
+    let from: str = ""
+    if (try std.sys.Fs.list("${h.other}/models")) is .Ok(found) { for f in found { if f.name.starts_with("$id-") { from = f.name.clone() } } }
+    if from.is_empty() || ((try std.sys.Fs.exists("${h.data}/models/$from")).ok() ?? true) { return }
+    let _ = try std.sys.Fs.make_dir_all("${h.data}/models")
+    let copy = std.sys.command("cp")
+    copy.args = ["-r", "--reflink=auto", "${h.other}/models/$from", "${h.data}/models/$from"]
+    let _ = try std.sys.run_bytes(copy, 4_096)
+}
+
+/// This computer's memory in GiB; 0 when the system does not tell.
+priv fn memory() -> u64 needs { std.sys.Fs } {
+    for line in (std.sys.Fs.read_text("/proc/meminfo") catch { _ => return 0 }).lines() {
+        if !line.starts_with("MemTotal:") { continue }
+        let digits = line.clone().replace("MemTotal:", "").replace("kB", "").trim()
+        let kib = std.num.parse_i64(digits) catch { _ => 0 }
+        return (kib + 524_288).to_u64() / 1_048_576
+    }
+    0
+}
+
+/// Works until `asks` closes.
+pub fn run(h: Home, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>, a: mluva.engine.Shared, bell: std.os.Fd)
+needs { local.Fetch, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    while (try asks.recv()) is .Ok(ask) {
+        let config = match ask { .Look { config } | .Install { config } | .Remove { config } => config.clone() }
+        let done: Result<(), speech.Error> = try {
+            match ask {
+                .Install { .. } => {
+                    a.fetched.store(0, .Relaxed)
+                    a.fetch_stop.store(false, .Relaxed)
+                    adopt(h, config.local_model)
+                    local.install(h.data, config.local_model, config.local_device, h.environ, a.fetch_stop, a.fetched)?
+                }
+                .Remove { .. } => local.remove(h.data, config.local_model)?
+                .Look { .. } => ()
+            }
+        }
+        if !(ask is .Look { .. }) { let _ = news.send(.Done(if done is .Err(e) { e.message.clone() } else { "" })) }
+        let states: Vec<local.State> = []
+        for m in local.models() {
+            let one = config.clone()
+            one.local_model = m.id.clone()
+            states.push(local.state(options(h, one), a.loading))
+        }
+        let _ = news.send(.Found { states, gpu: local.gpu_name(h.environ), memory: memory() })
+        let _ = try std.os.write_all(bell, [1])
+    }
+}

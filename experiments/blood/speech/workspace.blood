@@ -1,0 +1,2 @@
+/// The speech client with its command-line program, apart from the app.
+Workspace { members: [".", "stream"] }

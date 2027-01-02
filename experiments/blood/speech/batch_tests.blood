@@ -1,0 +1,377 @@
+/// Finished recordings against local stand-ins: the batch cases of the Rust tests `http.rs`,
+/// `contracts.rs`, `microsoft.rs`, `xai.rs`, `mistral.rs` and `tls.rs`.
+namespace speech
+
+priv const KEY: str = "synthetic-private-key"
+
+/// A path in this checkout, whichever folder of the experiment the tests start in.
+priv fn checkout(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let here = std.sys.Fs.resolve(".")?
+    "${here[0..here.find("/experiments/blood")?]}/$path"
+}
+
+priv fn fixture(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
+    std.json.Value.parse(std.sys.Fs.read_text(checkout("rust/$name")?)?)?
+}
+
+/// A running stand-in from `speech/tests`.
+priv linear struct Service { child: std.sys.IoChild, unread: std.bytes.Bytes, address: str }
+
+priv fn Service.start(answers: str, more: [str]) -> Service needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    start_program("fake_services.py", answers, more)?
+}
+
+priv fn start_program(program: str, script: str, more: [str]) -> Service needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    let command = std.sys.command("python3")
+    command.args = [checkout("experiments/blood/speech/tests/$program")?, script.clone()]
+    for word in more { command.args.push(word.clone()) }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true
+    })?
+    let service = Service { child, unread: std.bytes.Bytes.new(), address: "" }
+    errdefer service.stop()
+    service.address = service.line()?
+    service
+}
+
+priv fn Service.line(mut s: Service) -> str fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    loop {
+        let text = s.unread.to_str()?
+        if (try text.find("\n")) is .Ok(end) {
+            s.unread = std.bytes.Bytes.new()
+            s.unread.push_str(text[end + 1..text.len()])
+            return text[0..end].clone()
+        }
+        if s.child.read_stdout_within(mut s.unread, 10_000_000_000)? == 0 { fail std.NotFound {} }
+    }
+}
+
+/// The next request it received.
+pub fn Service.request(mut s: Service) -> std.json.Value fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
+    std.json.Value.parse(s.line()?)?
+}
+
+pub fn Service.stop(move s: Service) needs { std.sys.Process } {
+    let Service { child, .. } = move s
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn setup(provider: str, address: str, language: str) -> Setup {
+    Setup { provider: provider.clone(), endpoint: address.clone(), language: language.clone(), model: "scribe", key: .Ok(KEY.clone()) }
+}
+
+/// The text, or the sentence the person sees.
+priv fn outcome(s: Setup) -> str needs { Socket, std.sys.Clock } {
+    let h = transcribe(s, [1u8, 2, 3, 4]) catch { Error { message } => return message }
+    h.text
+}
+
+/// What the stand-in received as form fields, the sound as its size.
+priv fn fields(request: std.json.Value) -> str fails { std.NotFound } {
+    let names: Vec<str> = []
+    let parts = request.get("parts")?
+    for i in 0..parts.len() {
+        let part = parts.at(i)?
+        let value = part.at(1)?.as_str() ?? ""
+        names.push("${part.at(0)?.as_str() ?? ""}=${if value.starts_with("52494646") { "${value.len() / 2} bytes" } else { value }}")
+    }
+    std.text.join(names, "&")
+}
+
+test "uploads are the released bytes" {
+    provide { std.sys.Host } {
+        let rows = fixture("mluva-providers/tests/fixtures/released-wire.json")?.get("multipart")?
+        let compared: u64 = 0
+        for i in 0..rows.len() {
+            let row = rows.at(i)?
+            if row.get("operation")?.as_str() != .Some("speech") { continue }
+            let own = row.get("family")?.as_str() == .Some("compatible")
+            let s = setup(if own { "litellm" } else { "elevenlabs" }, "http://127.0.0.1:1/v1/", row.get("language")?.as_str() ?? "")
+            if own { s.remote_model = .Some("alias") }
+            let u = upload(s, KEY)?
+            let sound = std.enc.hex_decode_vec("524946460001ff73796e746865746963")?
+            let released = std.enc.hex_decode_vec(row.get("request")?.get("body_hex")?.as_str() ?? "")?
+            let renamed = std.enc.hex_str(released).replace(std.enc.hex_str(std.bytes.of_str("provider-wire")), std.enc.hex_str(std.bytes.of_str("recording")))
+            assert std.enc.hex_str(form_body(u.fields, u.file_field, sound, "BOUNDARY")) == renamed
+            assert u.address == (if own { "http://127.0.0.1:1/v1/audio/transcriptions" } else { "http://127.0.0.1:1/v1/" })
+            compared += 1
+        }
+        assert compared == 3
+    }
+}
+
+test "ElevenLabs answers read as released" {
+    provide { std.sys.Host } {
+        let rows = fixture("mluva-providers/tests/fixtures/released-providers.json")?.get("metadata")?
+        for i in 0..rows.len() {
+            let row = rows.at_view(i) ?? fail std.NotFound {}
+            let result = row.get("result")?
+            let read = heard("elevenlabs", "auto", row.get("payload")?)
+            if result.get_view("ok").is_some() {
+                let ok = result.get("ok")?
+                let .Some(h) = read else { fail std.NotFound {} }
+                assert Option.Some(h.text.clone()) == ok.get("text")?.as_str()
+                assert Option.Some(h.language.clone()) == ok.get("language_code")?.as_str()
+                assert h.id == ok.get("transcription_id")?.as_str()
+            } else {
+                assert read.is_none()
+            }
+        }
+    }
+}
+
+test "a recording is a plain WAV file" {
+    assert std.enc.hex_str(wav([1u8, 2, 3, 4]))
+        == "524946462800000057415645666d74201000000001000100803e0000007d000002001000646174610400000001020304"
+}
+
+test "each service gets its own form and key and its words come back" {
+    provide { std.sys.Host, Socket } {
+        for (provider, language, answer, text, spoken, form, header, value) in [
+            ("elevenlabs", "ces", r#"{"text":" Dobrý den. ","language_code":"ces","transcription_id":"t-1"}"#, "Dobrý den.", "ces"
+                "model_id=scribe&timestamps_granularity=word&tag_audio_events=false&diarize=false&language_code=ces&file=48 bytes", "xi-api-key", KEY.clone())
+            ("elevenlabs", "auto", r#"{"text":"Hello.","language_code":"eng"}"#, "Hello.", "eng"
+                "model_id=scribe&timestamps_granularity=word&tag_audio_events=false&diarize=false&file=48 bytes", "xi-api-key", KEY.clone())
+            ("xai", "ces", r#"{"text":"  Dobrý den.  ","language":"cs","duration":2.5}"#, "Dobrý den.", "ces"
+                "model=grok-voice-transcribe-2.0&language=cs&format=true&file=48 bytes", "authorization", "Bearer $KEY")
+            ("xai", "auto", r#"{"text":"Hello.","language":"en"}"#, "Hello.", "eng"
+                "model=grok-voice-transcribe-2.0&file=48 bytes", "authorization", "Bearer $KEY")
+            ("mistral", "ces", r#"{"text":"  Dobrý den.  ","language":"cs"}"#, "Dobrý den.", "ces"
+                "model=voxtral-small-transcribe-3&language=cs&file=48 bytes", "authorization", "Bearer $KEY")
+            ("mistral", "auto", r#"{"text":"Hello."}"#, "Hello.", "und"
+                "model=voxtral-small-transcribe-3&file=48 bytes", "authorization", "Bearer $KEY")
+            ("microsoft", "ces", r#"{"combinedPhrases":[{"text":" První věta. "},{"text":""},{"text":"Druhá věta."}],"phrases":[{"locale":"cs"}]}"#, "První věta. Druhá věta.", "ces"
+                r#"definition={"enhancedMode":{"enabled":true,"model":"MAI-Transcribe-2","modelOptions":{"transcribeStyle":"verbatim","timestamps":"word"}},"locales":["cs"]}&audio=48 bytes"#, "ocp-apim-subscription-key", KEY.clone())
+            ("microsoft", "auto", r#"{"combinedPhrases":[{"text":"Hello."}],"phrases":[{"text":"x"},{"locale":"en-US"}]}"#, "Hello.", "eng"
+                r#"definition={"enhancedMode":{"enabled":true,"model":"MAI-Transcribe-2","modelOptions":{"transcribeStyle":"verbatim","timestamps":"word"}}}&audio=48 bytes"#, "ocp-apim-subscription-key", KEY.clone())
+            ("litellm", "ces", r#"{"text":" Dobrý den. "}"#, " Dobrý den. ", "ces"
+                "model=scribe&response_format=json&language=cs&file=48 bytes", "authorization", "Bearer $KEY")
+        ] {
+            let service = Service.start("[{\"body\":${std.json.encode(answer)}}]", [])?
+            defer service.stop()
+            let h = transcribe(setup(provider, service.address, language), [1u8, 2, 3, 4])?
+            assert h.text == text
+            assert h.language == spoken
+            assert h.id == (if provider == "elevenlabs" && language == "ces" { .Some("t-1") } else { .None })
+            let request = service.request()?
+            assert request.get("method")?.as_str() == .Some("POST")
+            assert fields(request)? == form
+            assert request.get("headers")?.get(header)?.as_str() == .Some(value.clone())
+            assert request.get("headers")?.get("user-agent")?.as_str() == .Some(user_agent())
+        }
+    }
+}
+
+test "a refusal is one fixed sentence and a redirect is not followed" {
+    provide { std.sys.Host, Socket } {
+        for (provider, status, message) in [
+            ("elevenlabs", 302i32, "ElevenLabs transcription failed with HTTP 302.")
+            ("elevenlabs", 429, "ElevenLabs transcription failed with HTTP 429.")
+            ("litellm", 307, "Provider request failed (HTTP 307). Check model and credentials.")
+            ("litellm", 401, "Provider request failed (HTTP 401). Check model and credentials.")
+            ("microsoft", 403, "Microsoft rejected the Azure Speech key or region.")
+            ("microsoft", 500, "Microsoft transcription failed with HTTP 500.")
+            ("xai", 401, "xAI rejected the API key.")
+            ("xai", 429, "xAI transcription is rate limited. Try again shortly.")
+            ("xai", 500, "xAI transcription failed with HTTP 500.")
+            ("mistral", 403, "Mistral rejected the API key.")
+            ("mistral", 500, "Mistral transcription failed with HTTP 500.")
+        ] {
+            // The second answer would be the words, were the redirect followed. The body never ends.
+            let service = Service.start("[{\"status\":$status,\"cut\":true,\"body\":\"private\",\"headers\":{\"Location\":\"/again\"}},{\"body\":\"{}\"}]", [])?
+            defer service.stop()
+            let began = std.sys.Clock.now()
+            assert outcome(setup(provider, service.address, "eng")) == message
+            assert std.sys.Clock.now() - began < 2_000_000_000
+        }
+    }
+}
+
+test "answers without words are told apart from answers that make no sense" {
+    provide { std.sys.Host, Socket } {
+        for (provider, answer, expected) in [
+            ("elevenlabs", r#"{"text":"","language_code":"eng"}"#, "")
+            ("elevenlabs", "not json", "ElevenLabs returned an invalid transcription response.")
+            ("xai", r#"{"text":""}"#, "")
+            ("xai", r#"{"words":[]}"#, "xAI returned an invalid transcription response.")
+            ("mistral", r#"{"text":""}"#, "")
+            ("mistral", r#"{"segments":[]}"#, "Mistral returned an invalid transcription response.")
+            ("microsoft", r#"{"combinedPhrases":[]}"#, "")
+            ("microsoft", r#"{"phrases":[]}"#, "Microsoft returned an invalid transcription response.")
+            ("microsoft", r#"{"combinedPhrases":[{"nothing":1}]}"#, "Microsoft returned an invalid transcription response.")
+            ("litellm", r#"{"text":7}"#, "The provider did not return a complete transcript.")
+        ] {
+            let service = Service.start("[{\"body\":${std.json.encode(answer)}}]", [])?
+            defer service.stop()
+            assert outcome(setup(provider, service.address, "eng")) == expected
+        }
+    }
+}
+
+test "a full service is asked again with the same upload, three times at most" {
+    provide { std.sys.Host, Socket } {
+        let full = r#"{"status":429,"headers":{"Retry-After":"0"}}"#
+        for (provider, answer, limited) in [
+            ("mistral", r#"{"text":"After the wait."}"#, "Mistral transcription is rate limited. The entry tier allows only short bursts; try again shortly.")
+            ("microsoft", r#"{"combinedPhrases":[{"text":"After the wait."}]}"#, "Microsoft Azure Speech is rate limited. The free tier allows one request at a time; try again shortly.")
+        ] {
+            let service = Service.start("[$full,$full,{\"body\":${std.json.encode(answer)}}]", [])?
+            defer service.stop()
+            assert outcome(setup(provider, service.address, "eng")) == "After the wait."
+            let first = service.request()?.encode()
+            assert service.request()?.encode() == first
+            assert service.request()?.encode() == first
+            let busy = Service.start("[$full,$full,$full,$full,{\"body\":${std.json.encode(answer)}}]", [])?
+            defer busy.stop()
+            assert outcome(setup(provider, busy.address, "eng")) == limited
+        }
+    }
+}
+
+test "an answer that is too long is refused, except long ElevenLabs recordings" {
+    provide { std.sys.Host, Socket } {
+        for (provider, expected) in [
+            ("litellm", "The provider did not return a complete transcript.")
+            ("elevenlabs", "Long.")
+        ] {
+            let service = Service.start(r#"[{"body":"{\"text\":\"Long.\",\"language_code\":\"eng\"}","padding":2000000}]"#, [])?
+            defer service.stop()
+            assert outcome(setup(provider, service.address, "eng")) == expected
+        }
+    }
+}
+
+test "another thread can stop a request while it waits, half answered or between two tries" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Socket } {
+        for (provider, answer, expected) in [
+            ("litellm", r#"{"stall":true}"#, "Request cancelled.")
+            ("elevenlabs", r#"{"cut":true,"body":"{\"text\":\"private partial\""}"#, "ElevenLabs transcription could not reach the service.")
+            ("mistral", r#"{"status":429,"headers":{"Retry-After":"9"}}"#, "Mistral transcription could not reach the service.")
+        ] {
+            let service = Service.start("[$answer]", [])?
+            defer service.stop()
+            let stop = std.sync.Atomic.new(false)
+            let s = setup(provider, service.address, "eng")
+            scope {
+                let worker = fork { transcribe_until(s, [0u8, 0], stop)? }
+                let received: Option<std.json.Value> = try service.request()
+                std.sys.Clock.sleep(std.time.millis(150))
+                let asked = std.sys.Clock.now()
+                stop.store(true, .Release)
+                let result = worker.join()
+                assert received.is_some()
+                assert std.sys.Clock.now() - asked < 1_000_000_000
+                if result is .Err(Error { message }) { assert message == expected } else { assert false }
+            }
+        }
+    }
+}
+
+test "a silent or missing service ends the request" {
+    provide { std.sys.Host, Socket } {
+        let service = Service.start(r#"[{"stall":true}]"#, [])?
+        defer service.stop()
+        let request = Request { address: service.address.clone(), headers: [], limit: 10, quiet_s: 1 }
+        assert exchange(request, std.sync.Atomic.new(false)) is .Unreachable
+        assert outcome(setup("xai", "http://127.0.0.1:1", "eng")) == "xAI transcription could not reach the service."
+    }
+}
+
+test "keys and addresses that must not be used never reach the network" {
+    provide { std.sys.Host, Socket } {
+        for (address, allowed) in [
+            ("https://service.example/v1", true), ("http://localhost:4000/v1", true), ("http://127.0.0.1", true), ("http://[::1]:80/", true)
+            ("HTTP://LOCALHOST/", true), ("http://service.example", false), ("http://127.1", false), ("http://localhost.example", false)
+            ("https://user:password@service.example", false), ("https://", false), ("ftp://localhost", false), ("localhost", false)
+        ] { assert allowed_address(address) == allowed }
+        let service = Service.start(r#"[{"body":"{\"text\":\"reached\",\"language_code\":\"eng\"}"}]"#, [])?
+        defer service.stop()
+        for (provider, message) in [
+            ("litellm", "Could not connect to the configured provider.")
+            ("elevenlabs", "ElevenLabs transcription could not reach the service.")
+            ("microsoft", "Microsoft transcription could not reach the service.")
+        ] {
+            let s = setup(provider, service.address, "eng")
+            s.key = .Ok("$KEY\nInjected: header")
+            assert outcome(s) == message
+        }
+        // The first request the stand-in sees is this one.
+        assert outcome(setup("elevenlabs", service.address, "ces")) == "reached"
+        assert fields(service.request()?)?.contains("language_code=ces")
+    }
+}
+
+test "a server is asked for its models" {
+    provide { std.sys.Host, Socket } {
+        let service = Service.start(r#"[{"body":"{\"data\":[{\"id\":\"scribe\"},{\"id\":\"chat\",\"mode\":\"chat\"}]}"},{"body":"[]"},{"padding":2000001}]"#, [])?
+        defer service.stop()
+        assert server_models(service.address, KEY, .Some("scribe"))? == [Model { id: "scribe", name: "scribe", is_default: true }]
+        let request = service.request()?
+        assert request.get("method")?.as_str() == .Some("GET")
+        assert request.get("path")?.as_str() == .Some("/models")
+        assert request.get("headers")?.get("authorization")?.as_str() == .Some("Bearer $KEY")
+        for _ in 0..2 {
+            let failure = try server_models(service.address, "", .None)
+            if failure is .Err(Error { message }) { assert message == "The provider returned an invalid model catalog." } else { assert false }
+        }
+    }
+}
+
+test "a live stand-in's address serves the finished recording too" {
+    assert batch_address("ws://127.0.0.1:7/realtime", SCRIBE_ENDPOINT) == "http://127.0.0.1:7/realtime"
+    assert batch_address("wss://service.example", SCRIBE_ENDPOINT) == "https://service.example"
+    assert batch_address("", SCRIBE_ENDPOINT) == "https://api.elevenlabs.io/v1/speech-to-text"
+}
+
+priv fn refused(s: Setup, key: str) -> str {
+    let u = upload(s, key) catch { Error { message } => return message }
+    u.address
+}
+
+test "what is missing is named before anything is sent" {
+    for (provider, message) in [
+        ("elevenlabs", "An ElevenLabs API key is required."), ("microsoft", "A Microsoft Azure Speech key is required.")
+        ("xai", "An xAI API key is required."), ("mistral", "A Mistral API key is required.")
+    ] { assert refused(setup(provider, "", "eng"), "") == message }
+    let azure = setup("microsoft", "", "eng")
+    assert refused(azure, KEY) == "Enter your Azure Speech region in Settings → Providers, or set AZURE_SPEECH_REGION in Mluva's launch environment."
+    for hostile in ["a", "Sweden", "evil.example.com/", "x@y", "sweden central", "eastus2/../"] {
+        azure.azure_region = hostile.clone()
+        assert refused(azure, KEY) == "The Azure Speech region must be a name such as swedencentral."
+    }
+    azure.azure_region = "swedencentral"
+    assert refused(azure, KEY) == "https://swedencentral.api.cognitive.microsoft.com/speechtotext/transcriptions:transcribe?api-version=2025-10-15"
+    let own = setup("litellm", "http://localhost:4000/v1", "eng")
+    own.model = ""
+    assert refused(own, "") == "Choose a LiteLLM model in Settings → Providers."
+    for bad in ["http://service.example/v1", "https://service.example/?a=b", "https://a:b@service.example"] {
+        assert refused(setup("litellm", bad, "eng"), "") == "Use HTTPS (or loopback HTTP) without credentials, query parameters or fragments"
+    }
+    assert refused(setup("litellm", " https://service.example", "eng"), "") == "Provider URL must be a plain HTTP(S) base URL"
+}
+
+/// `tests/tls.sh` runs this twice more: with the certificate trusted, and under a name it is not for.
+test "TLS needs a trusted certificate with the right name" {
+    provide { std.sys.Host, Socket } {
+        let made = std.r#test.TempDir.with_prefix("mluva-tls-")?
+        defer { let _ = try std.r#test.TempDir.close(move made) }
+        let host = std.sys.Env.var("MLUVA_TEST_TLS_HOST") ?? "localhost"
+        let trusted = std.sys.Env.var("MLUVA_TEST_TLS") is .Some(_) && host == "localhost"
+        let folder = std.sys.Env.var("MLUVA_TEST_TLS") ?? made.path().clone()
+        let service = Service.start(r#"[{"body":"{\"text\":\"Encrypted.\",\"language_code\":\"eng\"}"}]"#, [folder, host.clone()])?
+        defer service.stop()
+        assert service.address.starts_with("https://$host:")
+        let heard = outcome(setup("elevenlabs", service.address, "eng"))
+        assert heard == (if trusted { "Encrypted." } else { "ElevenLabs transcription could not reach the service." })
+    }
+}
+
+test "the times of the words come along" {
+    let scribe = heard("elevenlabs", "auto", std.json.Value.parse(r#"{"text":"Move this.","language_code":"eng","words":[{"type":"word","text":"Move","start":0.5,"end":0.72},{"type":"spacing","text":" ","start":0.72,"end":0.8},{"type":"word","text":"this.","start":0.8},{"type":"audio_event","text":"(laughs)","start":2,"end":3},{"type":"word","text":"late"}]}"#)?)
+    assert scribe is .Some(h) && h.words == [TimedWord { text: "Move", from_ms: 500, to_ms: 720 }, TimedWord { text: "this.", from_ms: 800, to_ms: 800 }]
+    let whole = r#"{"combinedPhrases":[{"text":"Move this."}],"phrases":[{"words":[{"text":"Move","offsetMilliseconds":500,"durationMilliseconds":220},{"text":"this.","offsetMilliseconds":800,"durationMilliseconds":90}]}]}"#
+    assert heard("microsoft", "auto", std.json.Value.parse(whole)?) is .Some(m) && m.words == [TimedWord { text: "Move", from_ms: 500, to_ms: 720 }, TimedWord { text: "this.", from_ms: 800, to_ms: 890 }]
+    // A word without a place would leave a gap in the text.
+    let gap = whole.replace(",\"durationMilliseconds\":90", "")
+    assert heard("microsoft", "auto", std.json.Value.parse(gap)?) is .Some(n) && n.words.is_empty()
+}

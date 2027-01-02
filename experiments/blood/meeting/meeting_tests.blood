@@ -1,0 +1,331 @@
+/// The archive against the installed app's own fixtures, and recordings with stand-ins for `pw-record` and the service.
+namespace meeting
+
+priv const ID: str = "11111111-1111-4111-8111-111111111111"
+
+/// A path in this checkout, whichever folder of the experiment the tests start in.
+priv fn checkout(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let here = std.sys.Fs.resolve(".")?
+    "${here[0..here.find("/experiments/blood")?]}/$path"
+}
+
+priv fn released(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
+    std.json.Value.parse(std.sys.Fs.read_text(checkout("rust/$name")?)?)?
+}
+
+/// Whether two documents say the same, in whatever order their names stand.
+priv fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.is_number() && b.is_number() { return a.as_f64() == b.as_f64() }
+    if a.is_array() && b.is_array() {
+        if a.len() != b.len() { return false }
+        for i in 0..a.len() { if a.at_view(i) is .Some(x) && b.at_view(i) is .Some(y) { if !same(x, y) { return false } } }
+        return true
+    }
+    if a is .Object { keys, values } {
+        if !b.is_object() || a.len() != b.len() { return false }
+        for i in 0..a.len() { if b.get_view(keys[i]) is .Some(y) { if !same(values[i], y) { return false } } else { return false } }
+        return true
+    }
+    a.encode() == b.encode()
+}
+
+priv fn word(v: std.json.Value, key: str) -> str { field(v, key) ?? "" }
+
+test "stored meetings read, write and export as released" {
+    provide { std.sys.Host } {
+        let all = released("mluva-core/tests/fixtures/released-meeting.json")?
+        let models = all.get("models")?
+        for i in 0..models.len() {
+            let row = models.at(i)?
+            let r = Record.read(row.get("payload")?)?
+            assert same(r.document(), row.get("expected")?)
+            assert r.markdown() == word(row, "markdown")
+        }
+        let bad = all.get("invalid")?
+        for i in 0..bad.len() {
+            let row = bad.at(i)?
+            let payload = row.get("payload")?
+            let read: Result<Record, store.Error> = try { Record.read(payload)? }
+            let said = if read is .Err(e) { e.text() } else { "accepted" }
+            assert said == word(row, "error")
+        }
+        let notes = all.get("insights")?
+        for i in 0..notes.len() {
+            let row = notes.at(i)?
+            let found = insights(word(row, "text"))
+            let expected = row.get("expected")?
+            assert found.summary == word(expected, "summary")
+            assert found.decisions == texts(expected, "decisions")?
+            assert found.actions == texts(expected, "action_items")?
+        }
+    }
+}
+
+priv fn mode_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { (std.sys.Fs.stat(path)?.mode % 512).to_u64() }
+
+/// Compares the archive folder with what the installed app left there.
+priv fn observed(a: Archive, root: str, expected: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let rows: Vec<std.json.Value> = []
+    for r in a.meetings { rows.push(r.document()) }
+    assert same(list_value(move rows), expected.get("meetings")?)
+    assert (a.damage is .Some(_)) == (expected.get("persistence_error")?.as_bool() ?? false)
+    let files = expected.get("files")?
+    if files is .Object { keys, .. } {
+        for i in 0..files.len() {
+            let file = files.get(keys[i])?
+            // The links are not files of the archive.
+            if file.get_view("bytes") is .None { continue }
+            let path = renamed(std.path.join(root, keys[i]))
+            // Input that the test wrote on one line and the archive has not touched yet.
+            if std.sys.Fs.read(path)?.view_of().starts_with(std.bytes.of_str("[{")) { continue }
+            assert std.enc.base64_str(std.sys.Fs.read(path)?, .Standard) == word(file, "bytes")
+        }
+    }
+    let modes = expected.get("modes")?
+    if modes is .Object { keys, .. } {
+        // A mode other than this one was given by the test itself, not by the archive.
+        for i in 0..modes.len() {
+            let wanted = modes.get(keys[i])?.as_u64() ?? 0
+            if keys[i].starts_with("archive/") && wanted == 0o600 { assert mode_of(renamed(std.path.join(root, keys[i])))? == wanted }
+        }
+    }
+}
+
+/// The fixtures call the archive folder `archive`; here it is always `meetings`.
+priv fn renamed(path: str) -> str { path.replace("/archive/", "/meetings/") }
+
+test "the archive goes through the released steps with the same files" {
+    provide { std.sys.Host } {
+        let cases = released("mluva-core/tests/fixtures/released-meeting.json")?.get("stores")?
+        let steps: u64 = 0
+        for i in 0..cases.len() {
+            let row = cases.at(i)?
+            let folder = std.r#test.TempDir.with_prefix("meeting")?
+            defer { let _ = try folder.close() }
+            let root = folder.path().clone()
+            let first = row.get("initial")?
+            let file = std.path.join(root, "meetings/meetings.json")
+            std.sys.Fs.make_dir_all(std.path.join(root, "meetings"))?
+            if first.get_view("records") is .Some(records) { std.sys.write_text(file, records.encode())? }
+            if field(first, "malformed") is .Some(text) { std.sys.write_text(file, text)? }
+            if first.get_view("files") is .Some(files) { if files is .Object { keys, .. } { for k in 0..files.len() {
+                let path = renamed(std.path.join(root, keys[k]))
+                std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+                std.sys.write_text(path, word(files, keys[k]))?
+            } } }
+            let a = Archive.open(root)
+            let stages = row.get("stages")?
+            for k in 0..stages.len() {
+                let stage = stages.at(k)?
+                let action = stage.get("action")?
+                let id = word(action, "id")
+                let wanted = stage.get("result")?
+                let done: Result<std.json.Value, store.Error> = try {
+                    match word(action, "op") {
+                        "observe" => .Null
+                        "save" => a.save(Record.read(action.get_view("record") ?? .Null)?)?.document()
+                        "rename" => a.rename(id, word(action, "title"))?.document()
+                        "delete" => { a.delete(id)?; .Null }
+                        "find" => a.find(id)?.document()
+                        "reopen" => { a = Archive.open(root); .Null }
+                        "export" => text_value(a.export(id, std.path.join(root, "exports"), if word(action, "format") == "json" { .Json } else { .Markdown })?.replace("$root/", ""))
+                        "path" => maybe_value(match a.recording(Record.read(action.get_view("record") ?? .Null)?) { .Some(p) => .Some(p.replace("$root/meetings/", "archive/")), .None => .None })
+                        "link" => {
+                            let at = renamed(std.path.join(root, word(action, "path")))
+                            let _ = try std.sys.Fs.make_dir_all(std.path.parent(at) ?? "")
+                            let _ = try std.sys.Fs.symlink(renamed(std.path.join(root, word(action, "target"))), at)
+                            .Null
+                        }
+                        // The page has no use for the rest: clearing, moving a sound file in, and plain lists.
+                        _ => break
+                    }
+                }
+                steps += 1
+                if done is .Ok(v) { assert same(v, wanted) } else { assert !word(wanted, "error").is_empty() || word(action, "format") == "xml" }
+                observed(a, root, stage.get("observed")?)?
+            }
+        }
+        assert steps > 25
+    }
+}
+
+test "a damaged archive is never written over" {
+    provide { std.sys.Host } {
+        let cases = released("mluva-core/tests/fixtures/released-meeting.json")?.get("loads")?
+        for i in 0..cases.len() {
+            let row = cases.at(i)?
+            let folder = std.r#test.TempDir.with_prefix("meeting")?
+            defer { let _ = try folder.close() }
+            let file = std.path.join(folder.path(), "meetings/meetings.json")
+            std.sys.Fs.make_dir_all(std.path.join(folder.path(), "meetings"))?
+            std.sys.write_text(file, word(row, "raw"))?
+            if row.get("sparse_size")?.as_u64() is .Some(size) {
+                let fd = std.sys.Fs.open(file, .ReadWrite)?
+                defer std.sys.close_quiet(move fd)
+                std.sys.Fs.truncate(fd, size)?
+            }
+            let a = Archive.open(folder.path())
+            let expected = row.get("expected")?
+            let damaged = expected.get("error")?.as_bool() ?? false
+            assert (a.damage is .Some(_)) == damaged
+            let before = std.sys.Fs.stat(file)?.len
+            let saved: Result<Record, store.Error> = try { a.save(Record { id: ID.clone(), transcript: "Words.", timestamp: "2026-09-28T12:34:56Z" })? }
+            assert (saved is .Err(_)) == damaged
+            if damaged { assert std.sys.Fs.stat(file)?.len == before }
+        }
+    }
+}
+
+priv fn program(sample: str, count: u64, delay: str, mode: str) -> std.sys.Command needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let c = std.sys.command(checkout("experiments/blood/meeting/tests/pw-record")?)
+    c.args = [sample.clone(), "$count", delay.clone(), mode.clone()]
+    c
+}
+
+/// Lets a recording run for a while.
+priv fn listen(mut c: Capture, ms: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < until { let _ = try c.pull() }
+}
+
+test "two tracks become one recording as released" {
+    provide { std.sys.Host, std.os.Libc } {
+        let folder = std.r#test.TempDir.with_prefix("meeting")?
+        defer { let _ = try folder.close() }
+        let sounds = std.path.join(folder.path(), "recordings")
+        // 1000 and 3000 make 2000; the longer microphone track keeps its tail. As in the released `capture-both`.
+        let c = capture(ID, sounds, program("1000", 8, "0", "stay")?, program("3000", 6, "0", "stay")?)?
+        listen(mut c, 600)
+        let running: Option<bool> = try { std.sys.Fs.exists("$sounds/.$ID.wav.microphone.part.wav")? && std.sys.Fs.exists("$sounds/.$ID.wav.system.part.wav")? }
+        assert running == .Some(true)
+        let r = c.finish()?
+        let cases = released("mluva-workflows/tests/fixtures/released-meeting-session.json")?.get("cases")?
+        assert std.enc.hex_str(std.sys.Fs.read(r.path)?) == word(cases.at(0)?.get("audio")?, "wav_hex")
+        assert r.sources == [Source.Microphone, Source.System] && r.warnings.is_empty() && r.seconds() == 0.0005
+        assert mode_of(r.path)? == 0o600 && mode_of(sounds)? == 0o700
+        assert std.sys.Fs.list(sounds)?.len() == 1
+
+        let alone = capture(ID.replace("1", "2"), sounds, program("1000", 8, "0", "stay")?, program("0", 0, "0", "fail")?)?
+        listen(mut alone, 600)
+        let kept = alone.finish()?
+        assert kept.sources == [Source.Microphone] && kept.warnings == ["System audio was unavailable; this meeting contains microphone audio only."]
+        assert sample(kept.pcm, 0) == 1000 && kept.pcm.len() == 16
+
+        // One that broke off keeps its sound, and the person hears about it.
+        let broken = capture(ID.replace("1", "4"), "", program("1000", 8, "0", "stay")?, program("3000", 6, "0", "fail")?)?
+        listen(mut broken, 600)
+        let part = broken.finish()?
+        assert part.sources.len() == 2 && part.warnings == ["System audio ended before the meeting did."]
+
+        let none = capture(ID.replace("1", "3"), sounds, program("0", 0, "0", "fail")?, program("0", 0, "0", "fail")?)?
+        listen(mut none, 300)
+        let empty = try none.finish()
+        assert empty is .Err(e) && e.message == "Meeting capture produced no usable microphone or system audio."
+        assert std.sys.Fs.list(sounds)?.len() == 2
+    }
+}
+
+test "tracks keep the same time when one starts late or pauses" {
+    provide { std.sys.Host, std.os.Libc } {
+        let c = capture(ID, "", program("1000", 32_000, "0", "stay")?, program("3000", 1_600, "0.4", "pause")?)?
+        listen(mut c, 1_900)
+        // The computer's sound came late and paused once: both times silence stands for the wait.
+        assert c.microphone.tape.len == 64_000
+        assert c.system.tape.len >= 64_000
+        assert sample(c.system.tape.memory, 0) == 0
+        assert sample(c.system.tape.memory, c.system.tape.len - 2) == 3000
+        c.cancel()
+    }
+}
+
+test "a cancelled or refused recording leaves nothing" {
+    provide { std.sys.Host, std.os.Libc } {
+        let folder = std.r#test.TempDir.with_prefix("meeting")?
+        defer { let _ = try folder.close() }
+        let sounds = std.path.join(folder.path(), "recordings")
+        let c = capture(ID, sounds, program("1000", 400_000, "0", "stay")?, program("3000", 400, "0", "stay")?)?
+        listen(mut c, 1_000)
+        // What a crash would leave: a file whose header already knows most of its sound.
+        let left = (try std.sys.Fs.read("$sounds/.$ID.wav.microphone.part.wav")).ok() ?? []
+        assert left[40].to_u64() + left[41].to_u64() * 256 + left[42].to_u64() * 65_536 >= 160_000
+        c.cancel()
+        assert std.sys.Fs.list(sounds)?.is_empty()
+        let refused = try capture(ID, sounds, program("1000", 8, "0", "stay")?, std.sys.command("/nowhere/pw-record"))
+        match move refused {
+            .Ok(open) => { open.cancel(); assert false }
+            .Err(e) => assert e.message == NOT_STARTED
+        }
+        assert std.sys.Fs.list(sounds)?.is_empty()
+    }
+}
+
+/// Runs one recognition against the stand-in service. Returns its first request.
+priv fn served(answers: str, body: Scribe -> ()) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound, std.Malformed } {
+    let command = std.sys.command("python3")
+    command.args = [checkout("experiments/blood/speech/tests/fake_services.py")?, answers.clone()]
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+    defer std.sys.IoChild.abort(move child)
+    let heard = std.bytes.Bytes.new()
+    while !heard.to_str()?.contains("\n") { let _ = child.read_stdout_some(mut heard)? }
+    body(Scribe { endpoint: heard.to_str()?.trim(), key: "synthetic-private-key", model: "scribe_v3", language: "ces" })
+    let first = heard.len()
+    while !heard.to_str()?[first..].contains("\n") { let _ = child.read_stdout_some(mut heard)? }
+    heard.to_str()?[first..].clone()
+}
+
+priv fn answer(status: u64, payload: str) -> str {
+    let o = std.json.object()
+    o.push("status", .from_u64(status))
+    o.push("body", text_value(payload))
+    o.finish().encode()
+}
+
+test "a meeting is recognised with speakers, kept, and tried again after a failure" {
+    provide { std.sys.Host, std.os.Libc, speech.Socket } {
+        let wanted = released("mluva-workflows/tests/fixtures/released-meeting-session.json")?.get("cases")?.at(0)?
+        let good = answer(200, wanted.get("responses")?.at(0)?.get("payload")?.encode())
+        let folder = std.r#test.TempDir.with_prefix("meeting")?
+        defer { let _ = try folder.close() }
+        let archive = std.sync.Mutex.new(Archive.open(folder.path()))
+        defer { let _ = std.sync.Mutex.into_inner(move archive) }
+        let stop = std.sync.Atomic.new(false)
+        let sounds = archive.with { mut a => a.recordings.clone() }
+        let c = capture(ID, sounds, program("1000", 8, "0", "stay")?, program("3000", 6, "0", "stay")?)?
+        listen(mut c, 600)
+        let r = c.finish()?
+        r.started = "2026-09-28T12:34:56.123456Z"
+        let request = served("[${answer(500, "")}, $good]") { scribe =>
+            let lost = complete(archive, r, scribe, stop)
+            assert lost.status == "Meeting could not complete: Meeting transcription failed. Its private recording is retained for explicit retry. The private recording remains available at ${r.path}."
+            archive.with { mut a => assert a.meetings.len() == 1 && a.meetings[0].failed && a.recording(a.meetings[0]) is .Some(_) }
+            let found = retry(archive, ID, scribe, stop)
+            assert found.status == "Meeting transcription recovered. Review or copy it explicitly from Meeting."
+        }?
+        assert request.contains("[\"diarize\", \"true\"]") && request.contains("[\"language_code\", \"ces\"]") && request.contains("[\"model_id\", \"scribe_v3\"]")
+        assert request.contains(std.enc.hex_str(std.sys.Fs.read(r.path)?))
+        let row = archive.with { mut a => a.meetings[0].document() }
+        assert same(row, wanted.get("result")?.get("meeting")?)
+
+        // Incognito: the words come back once and nothing is kept.
+        let _ = served("[$good, ${answer(200, "{}")}]") { scribe =>
+            let secret = Recording { id: ID.replace("1", "2"), pcm: r.pcm.clone(), sources: [.Microphone], warnings: ["System audio was unavailable; this meeting contains microphone audio only."], started: r.started.clone() }
+            let done = complete(archive, secret, scribe, stop)
+            assert done.succeeded && done.unsaved.starts_with("We decided to ship.")
+            assert done.status == "Meeting transcribed in memory. Incognito audio and metadata were erased. System audio was unavailable; this meeting contains microphone audio only."
+            let lost = complete(archive, secret, scribe, stop)
+            assert lost.status == "Meeting could not complete: Meeting transcription failed and Incognito audio was erased. No Meeting audio was retained."
+        }?
+        archive.with { mut a => assert a.meetings.len() == 1 }
+        assert std.sys.Fs.list(sounds)?.len() == 1
+
+        // An index that cannot be written: the words are handed back, the sound stays.
+        archive.with { mut a => a.damage = .Some("broken") }
+        let _ = served("[$good]") { scribe =>
+            let done = complete(archive, r, scribe, stop)
+            assert done.status == "Meeting could not complete: Meeting transcript completed, but the private archive index could not be saved. The completed transcript is available in the Capture editor for manual review. The private recording remains available at ${r.path}."
+            assert !done.unsaved.is_empty()
+        }?
+        stop.store(true, .Release)
+        assert Scribe { endpoint: "http://192.0.2.1/", key: "k", model: "m", language: "auto" }.hear([], stop) is .None
+    }
+}

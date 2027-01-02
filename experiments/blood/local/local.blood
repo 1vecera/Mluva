@@ -1,0 +1,152 @@
+/// One way in for speech recognition on this computer. The thread that records keeps one `Recogniser`
+/// for as long as the app runs; a model is loaded when a recording needs it.
+namespace local
+
+/// Which model hears the speech, and where its files are. Start with `Options.new` and set the rest.
+pub struct Options {
+    /// Mluva's data folder, such as `~/.local/share/mluva`.
+    pub data: str
+    /// `qwen3-1.7b`, `whisper-tiny` or `parakeet-v3`.
+    pub model: str = "qwen3-1.7b"
+    /// `cpu`, or `cuda` for an NVIDIA card.
+    pub device: str = "cpu"
+    /// How long an unused model stays loaded; 0 unloads it after each recording, as the present app does.
+    pub keep_ns: u64 = 0
+    /// The program `mluva-asr-worker`, which runs Whisper and Parakeet.
+    pub worker: str = ""
+    /// The sound-model library for the processor that came with the app; empty for the one in the data folder.
+    pub library: str = ""
+    /// A private folder for the recording the worker program reads. It is deleted at once afterwards.
+    pub scratch: str = ""
+    /// `PATH`, `LANG` and `HOME` as `NAME=value`, for the programs started here. Read them on the main thread.
+    pub environ: Vec<str> = []
+    /// A test's program instead of Qwen's server.
+    priv stand_in: Vec<str> = []
+    priv largest_memory: u64 = LARGEST_MEMORY
+}
+
+/// Qwen on the processor, unloaded after each recording.
+pub fn Options.new(data: str) -> Options { Options { data: data.clone() } }
+
+@derive(Copy, Eq) pub enum State {
+    /// This computer cannot run local models.
+    Unavailable
+    /// Something still has to be downloaded.
+    Missing
+    /// The model is being loaded for a recording.
+    Loading
+    Ready
+}
+
+priv const QWEN: str = "qwen3-1.7b"
+priv const NOT_HERE: str = "Local models are not available on this computer."
+priv const CANCELLED: str = "Local transcription cancelled."
+priv const MEMORY_LIMIT: str = "Local model exceeded 5 GB RAM. Choose a smaller model."
+priv const LARGEST_MEMORY: u64 = 5_000_000_000
+priv const LONGEST_ANSWER_NS: u64 = 180_000_000_000
+priv const STEP_MS: i32 = 50
+
+/// Whether the chosen model can be used. `loading` is the flag given to `transcribe`.
+pub fn state(o: Options, loading: std.sync.Atomic<bool>) -> State needs { std.sys.Fs } {
+    if !available() { return .Unavailable }
+    let .Ok(m) = (try model(o.model)) else { return .Missing }
+    let runtime = if o.model == QWEN {
+        runtime_ready(o.data, o.device)
+    } else if o.device == "cuda" {
+        onnx_ready(o.data, "cuda")
+    } else if o.library.is_empty() {
+        onnx_ready(o.data, "cpu")
+    } else {
+        (try std.sys.Fs.exists(library(o))).ok() ?? false
+    }
+    if !runtime || !model_ready(o.data, m) { .Missing } else if loading.load(.Acquire) { .Loading } else { .Ready }
+}
+
+/// A started model program.
+priv linear struct Loaded {
+    child: std.sys.IoChild
+    /// Where Qwen's server listens and what it wants to be told; unused by the worker program.
+    port: u16 = 0
+    token: str = ""
+    largest: u64
+}
+
+/// Recognises recordings with one model. End it with `close`.
+pub linear struct Recogniser { priv o: Options, priv loaded: Option<Loaded>, priv used_at: u64 }
+
+/// Loads nothing yet.
+pub fn Recogniser.new(move o: Options) -> Recogniser { Recogniser { o, loaded: .None, used_at: 0 } }
+
+/// Fails with what is missing: this computer, the model, its program or the language.
+pub fn Recogniser.check(r: Recogniser, language: str) needs { std.sys.Fs } fails { speech.Error } {
+    if !available() { fail failure(NOT_HERE) }
+    let m = model(r.o.model)?
+    if r.o.model == QWEN { qwen_preflight(r.o, m, language)? } else { worker_preflight(r.o, m, language)? }
+}
+
+/// Recognises a finished recording: 16 kHz, 16-bit mono samples. Another thread sets `stop` to end it
+/// and sees in `loading` that the model is being loaded. A failure unloads the model.
+pub fn Recogniser.transcribe(mut r: Recogniser, pcm: [u8], language: str, stop: std.sync.Atomic<bool>, loading: std.sync.Atomic<bool>) -> speech.Heard
+    needs { speech.Socket, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } fails { speech.Error } {
+    // A refusal here leaves a loaded model alone.
+    r.check(language)?
+    let m = model(r.o.model)?
+    let qwen = r.o.model == QWEN
+    if stop.load(.Acquire) {
+        r.unload()
+        fail failure(CANCELLED)
+    }
+    let l = r.take_or_start(m, stop, loading)?
+    let heard: Result<speech.Heard, speech.Error> = if qwen { try hear(mut l, pcm, language, stop) } else { try ask_worker(mut l, r.o, pcm, language, stop) }
+    r.used_at = std.sys.Clock.now()
+    if heard is .Err(_) || r.o.keep_ns == 0 { end_model(move l) } else if std.mem.replace(mut r.loaded, .Some(l)) is .Some(old) { end_model(move old) }
+    heard?
+}
+
+/// The model that is still loaded, or a newly started one.
+priv fn Recogniser.take_or_start(mut r: Recogniser, m: Model, stop: std.sync.Atomic<bool>, loading: std.sync.Atomic<bool>) -> Loaded
+    needs { speech.Socket, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } fails { speech.Error } {
+    if std.mem.replace(mut r.loaded, .None) is .Some(kept) {
+        // It may have ended meanwhile.
+        if (try kept.child.try_wait()).ok() == .Some(.None) { return kept }
+        end_model(move kept)
+    }
+    loading.store(true, .Release)
+    defer loading.store(false, .Release)
+    if r.o.model == QWEN { start_server(r.o, m, stop)? } else { start_worker(r.o, m)? }
+}
+
+/// Unloads a model that was not used for `keep_ns` or has grown too large. Call it now and then between recordings.
+pub fn Recogniser.rest(mut r: Recogniser) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let over = std.sys.Clock.now() - r.used_at >= r.o.keep_ns
+    let large = if r.loaded is .Some(l) { resident_bytes(l.child.pid()) > r.o.largest_memory } else { false }
+    if over || large { r.unload() }
+}
+
+/// Whether a model is in memory now.
+pub fn Recogniser.is_loaded(r: Recogniser) -> bool { r.loaded.is_some() }
+
+/// Unloads the model; the next recording loads it again. For a changed model, close this and make a new one.
+pub fn Recogniser.unload(mut r: Recogniser) needs { std.sys.Process } {
+    if std.mem.replace(mut r.loaded, .None) is .Some(l) { end_model(move l) }
+}
+
+pub fn Recogniser.close(move r: Recogniser) needs { std.sys.Process } {
+    let Recogniser { loaded, .. } = move r
+    if move loaded is .Some(l) { end_model(move l) }
+}
+
+/// Asks the program and everything it started to end, and insists after two seconds.
+priv fn end_model(move l: Loaded) needs { std.sys.Process } {
+    let Loaded { child, .. } = move l
+    let _ = try std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM)
+    let _ = try child.wait_within(2_000_000_000)
+    std.sys.IoChild.abort(move child)
+}
+
+/// Fails when the program must not go on: the person cancelled, it holds too much memory, or it has ended.
+priv fn watch(mut l: Loaded, stop: std.sync.Atomic<bool>, ended: str) needs { std.sys.Fs } fails { speech.Error } {
+    if stop.load(.Acquire) { fail failure(CANCELLED) }
+    if resident_bytes(l.child.pid()) > l.largest { fail failure(MEMORY_LIMIT) }
+    if (try l.child.try_wait()).ok() != .Some(.None) { fail failure(ended) }
+}

@@ -1,0 +1,160 @@
+/// The package's front door: find the sessions, ask about one, bring it to the front, and send it a
+/// text once. Everything here may block for a moment, so call it from one worker thread.
+namespace agents
+
+/// Finds the sessions. Keep one for the life of the app: it remembers what it has already read.
+pub struct Finder {
+    priv places: Places,
+    /// The one Herdr socket the person chose in the settings, or empty for all of them.
+    priv chosen: str,
+    priv titles: Titles = Titles {},
+    priv registry: Registry = Registry {},
+    priv threads: Map<str, Thread> = Map.new<str, Thread>(),
+    /// Whether the Claude desktop app opens links, and when that is asked again.
+    priv desktop: bool = false,
+    priv desktop_until: u64 = 0,
+}
+
+pub fn Finder.new(places: Places, herdr_socket: str) -> Finder { Finder { places: places.clone(), chosen: herdr_socket.clone() } }
+
+/// What one look around found.
+pub struct Found {
+    /// Herdr's sessions in Herdr's order, then Claude Code's by age, Codex's, Antigravity's, and a new Claude chat.
+    targets: Vec<Target>,
+    /// Some Herdr server answered, and some of them can send.
+    herdr: bool, guarded: bool,
+    /// What Herdr calls this computer; empty when it does not say.
+    machine: str,
+    errors: Vec<str>,
+}
+
+/// Every session on this computer now. It only reads and asks for lists. A Herdr server that does not
+/// answer costs at most 2 seconds a question, and setting `stop` ends the wait.
+pub fn Finder.discover(mut f: Finder, codex: Codex, stop: std.sync.Atomic<bool>) -> Found
+needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    f.titles.refresh(f.places)
+    let found = Found { targets: [], herdr: false, guarded: false, machine: "", errors: [] }
+    let sockets = herdr_sockets(f.places, f.chosen)
+    sockets.truncate(16)
+    for socket in sockets {
+        if stop.load(.Relaxed) { break }
+        match try list_herdr(socket, f.titles, stop) {
+            .Ok(listing) => {
+                found.herdr = true
+                found.guarded = found.guarded || listing.guarded
+                if found.machine.is_empty() { found.machine = listing.machine.clone() }
+                for t in listing.targets { found.targets.push(t.clone()) }
+            },
+            .Err(e) => found.errors.push(e.message.clone()),
+        }
+    }
+    merge_claude(mut found.targets, f.registry.sessions(f.places.claude, std.sys.Process.pid().to_u64()))
+    merge_codex(mut found.targets, codex_threads(mut f.threads, f.places, codex, f.titles))
+    merge_antigravity(mut found.targets, antigravity_sessions(f.places.antigravity))
+    if f.has_desktop() { found.targets.push(new_chat()) }
+    found
+}
+
+/// The one session that is not running yet: a new chat in the Claude desktop app.
+priv fn new_chat() -> Target { Target { kind: .ClaudeDesktop, name: "claude-new-chat", title: "New chat", status: .Idle, new_chat: true } }
+
+/// Asked at most every five minutes, because it starts a program.
+priv fn Finder.has_desktop(mut f: Finder) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let now = std.sys.Clock.now()
+    if now >= f.desktop_until {
+        f.desktop = there(claude_desktop_folder(f.places)) && opens_claude_links()
+        f.desktop_until = now + 300 * SECOND
+    }
+    f.desktop
+}
+
+/// One line about what was found; it names a way of sending only when that matters.
+pub fn Found.summary(f: Found) -> str {
+    if f.targets.is_empty() {
+        if f.errors.is_empty() { return "No sessions found. Start Claude Code, Codex, Antigravity, or OpenCode, then refresh." }
+        return f.errors[f.errors.len() - 1].clone()
+    }
+    if f.targets.any({ t => !(t.route() is .DraftOnly) }) { return "Local agents · press to start and again to stop and deliver" }
+    if f.herdr && !f.guarded { return "Herdr needs the guarded prompt integration. Sending is unavailable." }
+    "No session can be reached yet, so dictation keeps a draft in Mluva."
+}
+
+/// The chosen session as it is now, under the name it was chosen by. `missing` is set when it is gone.
+pub fn Found.current(f: Found, chosen: Target) -> Target {
+    for t in f.targets { if chosen.same_instance(t) { return Target { name: chosen.name.clone(), title: chosen.title.clone(), ..t.clone() } } }
+    Target { missing: true, ..chosen.clone() }
+}
+
+/// What became of one message.
+pub struct Sent {
+    outcome: Outcome,
+    /// The whole sentence for the person.
+    message: str,
+    /// History's word: `sent`, `queued`, `prefilled`, `delivered`, `held`, `unconfirmed`, `busy` or `draft-kept`.
+    history: str,
+    /// For a queued message: ask `Watch.taken` now and then whether the agent took it.
+    watch: Option<Watch>,
+}
+
+/// Sends `text` to exactly this session, at most once. The session is checked again right before the
+/// text goes out, and a message that may have arrived is reported as unconfirmed, never sent again.
+/// Herdr first waits for the person's own half-written input, so this can take up to two minutes.
+pub fn Finder.send(f: Finder, codex: Codex, target: Target, text: str, stop: std.sync.Atomic<bool>) -> Sent
+needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let route = target.route()
+    if text.trim().is_empty() { return kept("No words recognized. Nothing was sent.") }
+    if text.len() > MAX_MESSAGE || text.char_count() > (route.max_characters() ?? MAX_MESSAGE) {
+        return kept("Message is too long. Split it into smaller messages; nothing was sent.")
+    }
+    if stop.load(.Relaxed) { return kept("Cancelled. Nothing was sent.") }
+    if !target.can_receive() { return kept(CHANGED) }
+    let (outcome, watch) = match route {
+        .Herdr => (send_herdr(target, target.herdr.clone() ?? Pane {}, text, stop), Option.None<Watch>),
+        .ClaudeInbox => send_inbox(f.places, target, target.inbox.clone() ?? Inbox {}, text, stop, 2_500),
+        .CodexQueue => (send_codex(codex, f.places, target, text, stop, Patience {}), Option.None<Watch>),
+        .AntigravityQueue => send_antigravity(f.places.antigravity, target, text),
+        .ClaudeNewChat => (send_new_chat(link_openers(), text), Option.None<Watch>),
+        .DraftOnly => (Outcome.Rejected, Option.None<Watch>),
+    }
+    let history = match outcome {
+        .Accepted => target.delivery().outcome(), .Taken => "delivered", .Held => "held", .Unconfirmed => "unconfirmed", .Busy => "busy", .Rejected => "draft-kept",
+    }
+    Sent { outcome, message: sent_sentence(target, outcome), history, watch: move watch }
+}
+
+priv const CHANGED: str = "Recipient changed or unavailable. Nothing was submitted; your text stays here."
+
+priv fn kept(message: str) -> Sent { Sent { outcome: .Rejected, message: message.clone(), history: "draft-kept", watch: .None } }
+
+/// The sentence for an outcome. Use it with `.Taken` when `Watch.taken` turns true.
+pub fn sent_sentence(target: Target, outcome: Outcome) -> str {
+    let name = target.display_name()
+    match outcome {
+        .Taken => "Delivered to $name · it took the message into a turn",
+        .Held => "$name holds your message until you approve it there. It is never sent again; your draft is here.",
+        .Unconfirmed => "Delivery unconfirmed. Check ${target.place_to_check()} before sending again; your draft is here.",
+        .Busy => "$name was busy or not open, so nothing was sent. Your draft is here; send it when the session is idle.",
+        .Rejected => CHANGED.clone(),
+        .Accepted => match target.delivery() {
+            .Queue => "Queued for $name · it takes the message when it is ready",
+            .Prefill => "In $name's composer · press Enter there to send",
+            _ => "Sent to $name · agent completion is separate",
+        },
+    }
+}
+
+/// Opens a new Claude desktop chat with the text in its composer; the person sends it there.
+priv fn send_new_chat(openers: [Vec<str>], text: str) -> Outcome needs { std.sys.Process } {
+    let link = "claude://claude.ai/new?q="
+    std.url.encode_component(mut link, text)
+    // Linux passes at most 128 KiB in one argument.
+    if link.len() > 120_000 { return .Rejected }
+    match open_link(openers, link) { .Handed => .Accepted, .NotStarted => .Rejected, .Uncertain => .Unconfirmed }
+}
+
+/// Brings the session to the front in Herdr's window; false when it is not in the new Herdr or the
+/// window did not take it. A session in a plain terminal cannot be brought forward.
+pub fn focus(target: Target) -> bool needs { std.sys.Process } {
+    let .Some(pane) = target.herdr else { return false }
+    pane.epoch.starts_with("core:") && open_link([herdr_focus()], pane.id) is .Handed
+}

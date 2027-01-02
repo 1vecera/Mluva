@@ -1,0 +1,59 @@
+/// Turns a browser's sound file into the sound Mluva recognises, with the system's `ffmpeg`.
+namespace phone
+
+/// The name ffmpeg has for a browser's kind of file.
+priv fn format_of(media_type: str) -> Option<str> {
+    let end = std.text.find(media_type, ";") ?? media_type.len()
+    match std.text.trim(media_type[0..end]) {
+        "audio/webm" => .Some("matroska")
+        "audio/mp4" | "video/mp4" => .Some("mov")
+        "audio/ogg" => .Some("ogg")
+        "audio/wav" => .Some("wav")
+        _ => .None
+    }
+}
+
+/// The folder for the two passing files. It must be the person's alone, and in memory (`XDG_RUNTIME_DIR` is).
+priv fn open_runtime(folder: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.create_dir_mode(folder, 0o700) ?? ()
+    let found = std.sys.Fs.lstat(folder) catch { _ => fail Error { message: "Private runtime required." } }
+    if !(found.kind is .Dir) || found.mode & 0o077 != 0 { fail Error { message: "Private runtime required." } }
+    forget(folder)
+}
+
+/// Removes both files, also those of a run that crashed.
+priv fn forget(folder: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove("$folder/received") ?? ()
+    std.sys.Fs.remove("$folder/sound") ?? ()
+}
+
+priv fn convert(folder: str, format: str, received: [u8]) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    forget(folder)
+    defer forget(folder)
+    keep(folder, received) catch { _ => fail Error { message: "Could not receive audio." } }
+    // Two seconds past the limit, so that a longer recording is noticed instead of silently cut.
+    let command = std.sys.Command {
+        program: "ffmpeg"
+        args: ["-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-f", format.clone(), "-i", "file:$folder/received", "-vn",
+            "-t", "${MAX_SECONDS + 2}", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", "-f", "s16le", "file:$folder/sound"]
+        cwd: ""
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 300 * SECOND
+    }
+    let done = std.sys.Process.run_status(command) catch { _ => fail Error { message: "Could not convert the recording." } }
+    if done.timed_out { fail Error { message: "Audio conversion timed out. Download the recording and retry." } }
+    if !(done.status is .Code { code: 0 }) { fail Error { message: "The audio could not be read. Download the recording before retrying." } }
+    let sound = std.sys.Fs.read("$folder/sound") catch { _ => fail Error { message: "Could not read the converted audio." } }
+    // The browser's clock and the last frame may run a little past Stop.
+    if sound.len() > (MAX_SECONDS + 1) * BYTES_PER_SECOND {
+        fail Error { message: "Recordings are limited to 2 hours. Download this audio and split it before retrying." }
+    }
+    sound
+}
+
+priv fn keep(folder: str, received: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open("$folder/received", .CreateNew)?
+    defer std.sys.Fs.close(move file) ?? ()
+    std.sys.Fs.write_all(file, received)?
+}

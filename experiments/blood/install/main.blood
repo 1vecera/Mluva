@@ -1,0 +1,82 @@
+/// `mluva-blood-install`: installs the bundle it lies in, removes it again, or makes a bundle from a build.
+namespace install
+
+priv const USAGE: str = """
+usage: mluva-blood-install install [BUNDLE] [--widget|--no-widget] [--gnome|--no-gnome] [--autostart|--no-autostart]
+       mluva-blood-install uninstall [--delete-data]
+       mluva-blood-install pack BUILD WIDGET GNOME ICON BUNDLE
+
+An installation over an older one keeps its widget, its GNOME extension and its autostart unless you say otherwise.
+"""
+
+/// One request from the command line.
+@derive(Eq, Show)
+enum Request { Install { from: str, widget: Option<bool>, gnome: Option<bool>, autostart: Option<bool> }, Uninstall { delete_data: bool }, Pack { build: str, widget: str, gnome: str, icon: str, out: str }, Unknown }
+
+priv fn parse(args: [str]) -> Request {
+    if args.is_empty() { return .Unknown }
+    let from = ""
+    let widget: Option<bool> = .None
+    let gnome: Option<bool> = .None
+    let autostart: Option<bool> = .None
+    match args[0] {
+        "install" => {
+            for a in args[1..args.len()] {
+                match a {
+                    "--widget" => widget = .Some(true)
+                    "--no-widget" => widget = .Some(false)
+                    "--gnome" => gnome = .Some(true)
+                    "--no-gnome" => gnome = .Some(false)
+                    "--autostart" => autostart = .Some(true)
+                    "--no-autostart" => autostart = .Some(false)
+                    _ => {
+                        if a.starts_with("-") || !from.is_empty() { return .Unknown }
+                        from = a.clone()
+                    }
+                }
+            }
+            .Install { from, widget, gnome, autostart }
+        }
+        "uninstall" => match args.len() {
+            1 => .Uninstall { delete_data: false }
+            2 => if args[1] == "--delete-data" { .Uninstall { delete_data: true } } else { .Unknown }
+            _ => .Unknown
+        }
+        "pack" => if args.len() == 6 { .Pack { build: args[1].clone(), widget: args[2].clone(), gnome: args[3].clone(), icon: args[4].clone(), out: args[5].clone() } } else { .Unknown }
+        _ => .Unknown
+    }
+}
+
+/// The folder this program lies in, which is a bundle.
+priv fn own_folder() -> str needs { std.sys.Process } fails { Trouble } {
+    let path = std.sys.Process.self_path() catch { e => fail io(e) }
+    std.path.parent(path) catch { NotFound { .. } => fail trouble("The bundle is missing.") }
+}
+
+priv fn obey(r: Request) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Trouble } {
+    match r {
+        .Install { from, widget, gnome, autostart } => {
+            let bundle = if from.is_empty() { own_folder()? } else { from.clone() }
+            install(Places.read(std.sys.Env.vars())?, bundle, Options { widget, gnome, autostart })?
+        }
+        .Uninstall { delete_data } => uninstall(Places.read(std.sys.Env.vars())?, delete_data)?
+        .Pack { build, widget, gnome, icon, out } => ["Packed Mluva Blood ${pack(build, widget, gnome, icon, out)?} into $out."]
+        .Unknown => []
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let request = parse(std.os.args())
+        if request is .Unknown {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let said = obey(request) catch { e => {
+            std.sys.Stdio.eprintln(e.text)
+            return 1
+        } }
+        for line in said { let _ = try std.sys.Stdio.write_out("$line\n") }
+        0
+    }
+}

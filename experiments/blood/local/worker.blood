@@ -1,0 +1,65 @@
+/// Whisper and Parakeet in the program `mluva-asr-worker`: one line of JSON names a recording, one line brings its text.
+namespace local
+
+priv const WORKER_FAILED: str = "Local transcription failed. Try a smaller model or download it again."
+priv const GPU_FAILED: str = "GPU transcription failed. Try CPU or reinstall GPU support."
+priv const LONGEST_REPLY: u64 = 8_000_000
+
+priv fn worker_failed(o: Options) -> str { if o.device == "cuda" { GPU_FAILED.clone() } else { WORKER_FAILED.clone() } }
+
+priv fn worker_preflight(o: Options, m: Model, language: str) needs { std.sys.Fs } fails { speech.Error } {
+    if o.model == "parakeet-v3" && !speech.supports(o.model, language) {
+        fail failure("Parakeet does not support this language. Choose a multilingual Whisper model.")
+    }
+    if o.device == "cuda" && !onnx_ready(o.data, "cuda") { fail failure("Download GPU support in Settings → Providers first, or choose CPU.") }
+    if !model_ready(o.data, m) { fail failure("Download your local model in Settings → Providers first.") }
+}
+
+priv fn library(o: Options) -> str {
+    if o.device == "cuda" || o.library.is_empty() { worker_library(o.data, o.device) } else { o.library.clone() }
+}
+
+/// Starts the program. It loads the model before it reads its first line and ends itself when this app ends.
+priv fn start_worker(o: Options, m: Model) -> Loaded needs { std.sys.Fs, std.sys.Process } fails { speech.Error } {
+    let command = std.sys.command(o.worker)
+    command.args = [library(o), o.model.clone(), model_folder(o.data, m), o.device.clone()]
+    let environ: Vec<str> = ["HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1", "OMP_NUM_THREADS=1", "OPENBLAS_NUM_THREADS=1"]
+    for line in o.environ { if !line.starts_with("HOME=") { environ.push(line.clone()) } }
+    if o.device == "cuda" {
+        private_folder("${o.data}/qwen-cache")?
+        environ.push("CUDA_CACHE_PATH=${o.data}/qwen-cache")
+        environ.push("LD_LIBRARY_PATH=${o.data}/gpu-runtime/lib")
+    }
+    command.env = .Some(environ)
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, options) catch { _ => fail failure(worker_failed(o)) }
+    Loaded { child, largest: o.largest_memory }
+}
+
+/// Sends one recording to the program and waits for its text.
+priv fn ask_worker(mut l: Loaded, o: Options, pcm: [u8], language: str, stop: std.sync.Atomic<bool>) -> speech.Heard
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { speech.Error } {
+    let failed = worker_failed(o)
+    let mark = std.sys.Random.bytes(8) catch { _ => fail failure(failed) }
+    let path = "${if o.scratch.is_empty() { o.data.clone() } else { o.scratch.clone() }}/mluva-local-${std.enc.hex_str(mark)}.wav"
+    defer { let _ = try std.sys.Fs.remove(path) }
+    write_new(path, speech.wav(pcm), 0o600) catch { _ => fail failure(failed) }
+    let iso = language.clone()
+    for known in speech.languages(o.model) { if language == known.code { iso = known.iso.clone() } }
+    let _ = l.child.write_all(std.bytes.of_str("{\"path\":${std.json.encode(path)},\"language\":${std.json.encode(iso)}}\n")) catch { _ => fail failure(failed) }
+    let until = std.sys.Clock.now() + LONGEST_ANSWER_NS
+    let line = std.bytes.Bytes.new()
+    while line.is_empty() || line.byte(line.len() - 1) != '\n' {
+        match try l.child.read_stdout_within(mut line, 100_000_000) {
+            .Ok(0) => fail failure(failed)
+            .Ok(_) => {}
+            .Err(e) => { if !(e.kind is .TimedOut) { fail failure(failed) } }
+        }
+        watch(mut l, stop, failed)?
+        if line.len() > LONGEST_REPLY { fail failure(failed) }
+        if std.sys.Clock.now() > until { fail failure("Local transcription timed out. Try a smaller model.") }
+    }
+    let reply = std.json.Value.parse_bytes(line) catch { _ => fail failure(failed) }
+    let .Some(text) = reply.get_view("text") else { fail failure(failed) }
+    speech.Heard { text: text.as_str() ?? fail failure(failed), language: language.clone() }
+}

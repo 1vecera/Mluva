@@ -1,0 +1,245 @@
+/// Characters, casing and folding as Mluva's released recogniser sees them. Text is worked on as
+/// scalars: one `u32` for each Unicode character.
+namespace words
+
+/// A failure in words a user can read.
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+/// The characters of `text`, one number each.
+pub fn scalars(text: str) -> Vec<u32> {
+    let result = Vec.with_capacity<u32>(text.len())
+    for character in text.chars() {
+        let code: u32 = character
+        result.push(code)
+    }
+    result
+}
+
+/// The text that `characters` spell.
+pub fn text_of(characters: [u32]) -> str {
+    let result = ""
+    for code in characters { push_scalar(mut result, code) }
+    result
+}
+
+priv fn push_scalar(mut text: str, code: u32) {
+    if std.text.Char.check(code) is .Some(character) { std.text.push_char(mut text, character) }
+}
+
+/// The first code point of the range in `ranges` that holds `code`.
+priv fn range_start(ranges: [u32], code: u32) -> Option<u32> {
+    let low: u64 = 0
+    let high = ranges.len / 2
+    while low < high {
+        let middle = (low + high) / 2
+        if ranges[middle * 2 + 1] < code { low = middle + 1 } else { high = middle }
+    }
+    if low * 2 < ranges.len && ranges[low * 2] <= code { .Some(ranges[low * 2]) } else { .None }
+}
+
+priv fn in_ranges(ranges: [u32], code: u32) -> bool { range_start(ranges, code).is_some() }
+
+priv fn special(table: [Special], code: u32) -> Option<view str> {
+    if code < 128 { return .None }
+    let at = table.partition_point({ entry => entry.code < code })
+    if at < table.len && table[at].code == code { .Some(table[at].text) } else { .None }
+}
+
+/// Whether a character belongs to a word: a letter, a number or `_`.
+pub fn word_character(code: u32) -> bool { in_ranges(WORD_RANGES, code) }
+
+pub fn alphabetic(code: u32) -> bool {
+    code != '_' && word_character(code) && !in_ranges(NUMBER_RANGES, code)
+}
+
+pub fn decimal(code: u32) -> bool { in_ranges(DECIMAL_RANGES, code) }
+
+/// The value of a decimal digit of any script.
+pub fn decimal_value(code: u32) -> Option<u32> {
+    if range_start(DECIMAL_RANGES, code) is .Some(first) { .Some((code - first) % 10) } else { .None }
+}
+
+/// Whitespace, to which the reference adds the four Unicode information separators.
+pub fn whitespace(code: u32) -> bool {
+    if code < 128 { return code == ' ' || (code >= 9 && code <= 13) || (code >= 28 && code <= 31) }
+    std.text.is_whitespace(std.text.Char(code))
+}
+
+priv fn single_upper(code: u32) -> u32 { std.text.upper_char(std.text.Char(code)) }
+
+priv fn single_lower(code: u32) -> u32 { std.text.lower_char(std.text.Char(code)) }
+
+pub fn uppercase(code: u32) -> bool {
+    ((code == 0x130 || single_lower(code) != code) && !in_ranges(TITLECASE_RANGES, code)) || in_ranges(UPPERCASE_ONLY, code)
+}
+
+pub fn lowercase(code: u32) -> bool {
+    let changes = single_upper(code) != code || special(UPPER_SPECIALS, code).is_some()
+    (changes && !in_ranges(TITLECASE_RANGES, code)) || in_ranges(LOWERCASE_ONLY, code)
+}
+
+priv fn cased(code: u32) -> bool { uppercase(code) || lowercase(code) || in_ranges(TITLECASE_RANGES, code) }
+
+priv fn ignorable(code: u32) -> bool { in_ranges(IGNORABLE_RANGES, code) }
+
+priv fn push_upper(mut result: str, code: u32) {
+    if special(UPPER_SPECIALS, code) is .Some(text) { result.push(text) } else { push_scalar(mut result, single_upper(code)) }
+}
+
+/// Uppercase, with expansions such as `ß` to `SS`.
+pub fn upper(text: str) -> str {
+    let result = ""
+    for character in text.chars() { push_upper(mut result, character) }
+    result
+}
+
+/// Lowercase, with the Greek sigma that ends a word.
+pub fn lower(text: str) -> str { lower_or_title(text, false) }
+
+/// Title case: a word starts after every uncased character, `_` included.
+pub fn title(text: str) -> str { lower_or_title(text, true) }
+
+priv fn lower_or_title(text: str, titled: bool) -> str {
+    let characters = scalars(text)
+    // Both sides of a sigma are found in one pass each, whatever the number of marks.
+    let followed = Vec.filled<bool>(characters.len(), false)
+    let next_cased = false
+    for step in 0..characters.len() {
+        let at = characters.len() - 1 - step
+        followed[at] = next_cased
+        if !ignorable(characters[at]) { next_cased = cased(characters[at]) }
+    }
+    let result = ""
+    let preceded = false
+    let previous = false
+    for at in 0..characters.len() {
+        let code = characters[at]
+        if titled && !previous {
+            if special(TITLE_SPECIALS, code) is .Some(form) { result.push(form) } else { push_upper(mut result, code) }
+        } else if code == 'Σ' {
+            result.push(if preceded && !followed[at] { "ς" } else { "σ" })
+        } else if code == 0x130 {
+            result.push("i\u{307}")
+        } else {
+            push_scalar(mut result, single_lower(code))
+        }
+        previous = cased(code)
+        if !ignorable(code) { preceded = previous }
+    }
+    result
+}
+
+/// Full Unicode case folding, for comparing text without regard to case.
+pub fn fold(text: str) -> str {
+    let result = ""
+    for character in text.chars() {
+        if special(FOLD_SPECIALS, character) is .Some(form) { result.push(form) } else {
+            std.text.push_char(mut result, std.text.fold_char(character))
+        }
+    }
+    result
+}
+
+/// A number that characters share when a phrase treats them as the same letter. The released
+/// recogniser counts the dotted and dotless Turkish I among the forms of `i`.
+priv fn letter_class(code: u32) -> u32 {
+    if code == 0x130 || code == 0x131 { return 'i' }
+    std.text.fold_char(std.text.Char(code))
+}
+
+priv fn trimmed(characters: [u32]) -> [u32] {
+    let start: u64 = 0
+    let end = characters.len
+    while start < end && whitespace(characters[start]) { start += 1 }
+    while end > start && whitespace(characters[end - 1]) { end -= 1 }
+    characters[start..end]
+}
+
+/// `text` without the whitespace around it.
+pub fn trim(text: str) -> str { text_of(trimmed(scalars(text))) }
+
+/// The parts of `characters` between `separator`s, one more than there are separators.
+priv fn split_at(characters: [u32], separator: u32 -> bool) -> Vec<Vec<u32>> {
+    let parts: Vec<Vec<u32>> = []
+    let start: u64 = 0
+    for at in 0..characters.len {
+        if separator(characters[at]) {
+            parts.push(characters[start..at].to_vec())
+            start = at + 1
+        }
+    }
+    parts.push(characters[start..characters.len].to_vec())
+    parts
+}
+
+/// `text` with every run of whitespace made one space and none around it.
+priv fn single_spaced(text: str) -> str {
+    let result = ""
+    for part in split_at(scalars(text), { code => whitespace(code) }) {
+        if part.is_empty() { continue }
+        if !result.is_empty() { result.push(" ") }
+        result.push(text_of(part))
+    }
+    result
+}
+
+/// Where a mark stands among others on one letter; 0 for a character that is no such mark.
+priv fn mark_order(code: u32) -> u8 { std.text.combining_class(std.text.Char(code)) }
+
+/// Canonical decomposition, without the final ordering of marks.
+priv fn push_decomposed(mut out: Vec<u32>, code: u32) {
+    match std.text.decompose(std.text.Char(code)) {
+        .Some(.Single(only)) => push_decomposed(mut out, only)
+        .Some(.Pair(first, second)) => {
+            push_decomposed(mut out, first)
+            push_decomposed(mut out, second)
+        }
+        .None => out.push(code)
+    }
+}
+
+/// `text` folded and without accents, the form in which two spoken phrases are the same.
+priv fn without_accents(text: str) -> str {
+    let parts: Vec<u32> = []
+    for character in fold(text).chars() { push_decomposed(mut parts, character) }
+    parts.retain({ code => mark_order(code) == 0 })
+    text_of(parts)
+}
+
+/// Unicode's composed form (NFC), in which equal text has equal characters.
+priv fn composed(text: str) -> str {
+    let parts: Vec<u32> = []
+    for character in text.chars() {
+        let from = parts.len()
+        push_decomposed(mut parts, character)
+        for at in from..parts.len() { settle_mark(mut parts, at) }
+    }
+    let out: Vec<u32> = []
+    let starter: Option<u64> = .None
+    let last: u8 = 0
+    for code in parts {
+        let class = mark_order(code)
+        if starter is .Some(at) && (at + 1 == out.len() || last < class) {
+            if std.text.compose(std.text.Char(out[at]), std.text.Char(code)) is .Some(joined) {
+                let code: u32 = joined
+                out[at] = code
+                continue
+            }
+        }
+        if class == 0 { starter = .Some(out.len()) }
+        last = class
+        out.push(code)
+    }
+    text_of(out)
+}
+
+/// Moves the mark at `at` before marks of a higher class, Unicode's canonical order.
+priv fn settle_mark(mut parts: Vec<u32>, at: u64) {
+    let class = mark_order(parts[at])
+    let place = at
+    while class != 0 && place > 0 && mark_order(parts[place - 1]) > class {
+        parts.swap(place, place - 1)
+        place -= 1
+    }
+}

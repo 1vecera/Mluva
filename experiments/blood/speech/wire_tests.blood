@@ -1,0 +1,150 @@
+/// The live protocols without a network, against the Rust tests `microsoft.rs`, `xai.rs` and `mistral.rs`.
+namespace speech
+
+priv const NOW: str = "2026-12-31T09:05:07.042Z"
+
+priv fn way(provider: str, language: str, endpoint: str) -> Door fails { Error } {
+    door(Setup { provider: provider.clone(), language: language.clone(), endpoint: endpoint.clone(), azure_region: "eastus2" }, "secret", "id-1")?
+}
+
+test "every service has its address and its header for the key" {
+    let m = way("microsoft", "ces", "")?
+    assert m.address == "wss://eastus2.stt.speech.microsoft.com/stt/speech/universal/v2"
+    assert m.headers == ["Ocp-Apim-Subscription-Key: secret", "X-ConnectionId: id-1"]
+    let grok = "model=grok-voice-transcribe-2.0&encoding=pcm&sample_rate=16000&interim_results=true"
+    let x = way("xai", "ces", "")?
+    assert x.address == "wss://api.x.ai/v1/stt?$grok&language=cs"
+    assert x.headers == ["Authorization: Bearer secret"]
+    assert way("xai", "auto", "wss://api.x.ai/v1/stt?language=de&extra=1")?.address == "wss://api.x.ai/v1/stt?$grok"
+    let v = "wss://api.mistral.ai/v1/audio/transcriptions/realtime"
+    assert way("mistral", "ces", "")?.address == "$v?model=voxtral-mini-transcribe-realtime-3"
+    assert way("mistral", "ces", "$v?model=other&x=1")?.address == "$v?model=voxtral-mini-transcribe-realtime-3"
+    assert way("mistral", "ces", "")?.headers == ["Authorization: Bearer secret"]
+    assert way("elevenlabs", "ces", "")?.headers == ["xi-api-key: secret"]
+}
+
+test "exactly the cloud services give live words" {
+    for p in providers() { assert Setup { provider: p.id.clone() }.live() == p.pricing.is_some() }
+}
+
+test "a hostile region and a missing key are refused" {
+    for place in ["", "a.b", "evil.example/", "EastUS2", "x@y"] { assert (try microsoft_realtime_endpoint(place)).is_err() }
+    for p in ["microsoft", "xai", "mistral", "elevenlabs"] {
+        let r = try door(Setup { provider: p.clone(), azure_region: "eastus2" }, "", "id")
+        if r is .Err(Error { message }) { assert message == missing_key(p) } else { assert false }
+    }
+}
+
+priv fn as_text(f: Frame) -> str { std.text.from_utf8_lossy(f.bytes) }
+
+test "Microsoft gets its setup, a WAV header, sound and an empty end" {
+    let wire = way("microsoft", "ces", "")?.wire
+    let first = opening(wire, NOW)
+    assert first.len() == 2 && !first[0].binary
+    assert as_text(first[0]) == "Path: speech.config\r\nX-RequestId: id-1\r\nX-Timestamp: $NOW\r\nContent-Type: application/json\r\n\r\n{\"context\":{\"system\":{\"name\":\"Mluva\",\"version\":\"$VERSION\"},\"audio\":{\"source\":{\"type\":\"Stream\",\"samplerate\":\"16000\",\"bitspersample\":\"16\",\"channelcount\":\"1\"}}}}"
+    let rest = r#"},"model":{"name":"mai-transcribe-2-streaming"},"audio":{"streams":{"1":null}}}"#
+    assert as_text(first[1]).ends_with("{\"phraseDetection\":{\"mode\":\"CONVERSATION\",\"language\":\"cs-CZ\"$rest")
+    assert as_text(opening(way("microsoft", "auto", "")?.wire, NOW)[1]).ends_with("{\"phraseDetection\":{\"mode\":\"CONVERSATION\"$rest")
+    let head = "Path: audio\r\nX-RequestId: id-1\r\nX-Timestamp: $NOW\r\nContent-Type: audio/x-wav\r\n"
+    let sound = sound_frames(wire, [1u8, 2], true, NOW)
+    assert sound.len() == 2 && sound[0].binary
+    assert sound[0].bytes.len() == 2 + head.len() + 44
+    // Both sizes in the header are unknown, so zero.
+    assert std.enc.hex_str(sound[0].bytes[2 + head.len()..sound[0].bytes.len()])
+        == "524946460000000057415645666d74201000000001000100803e0000007d0000020010006461746100000000"
+    let end = end_frame(wire, NOW)
+    assert end.bytes[0] == 0 && end.bytes[1].to_u64() == head.len()
+    assert std.text.from_utf8_lossy(end.bytes[2..end.bytes.len()]) == head
+    assert sound[1].bytes.len() == end.bytes.len() + 2 && sound[1].bytes[end.bytes.len()..end.bytes.len() + 2] == [1u8, 2]
+    assert sound_frames(wire, [1u8, 2], false, NOW).len() == 1
+}
+
+test "Mistral and xAI get their formats" {
+    let m = way("mistral", "ces", "")?.wire
+    assert as_text(opening(m, NOW)[0]) == r#"{"type":"session.update","session":{"audio_format":{"encoding":"pcm_s16le","sample_rate":16000},"language":"cs"}}"#
+    assert !as_text(opening(way("mistral", "auto", "")?.wire, NOW)[0]).contains("language")
+    assert as_text(sound_frames(m, [0u8, 1, 254, 255], true, NOW)[0]) == r#"{"type":"input_audio.append","audio":"AAH+/w=="}"#
+    assert as_text(end_frame(m, NOW)) == r#"{"type":"input_audio.end"}"#
+    let x = way("xai", "ces", "")?.wire
+    assert opening(x, NOW).is_empty()
+    assert sound_frames(x, [1u8, 2], true, NOW) == [Frame { binary: true, bytes: [1, 2] }]
+    assert as_text(end_frame(x, NOW)) == r#"{"type":"audio.done"}"#
+}
+
+test "the time has three digits after the second" {
+    assert timestamp(1_798_707_907_042) == "2026-12-31T09:05:07.042Z"
+    assert timestamp(1_798_707_907_000) == "2026-12-31T09:05:07.000Z"
+}
+
+priv fn m(path: str, body: str) -> Option<Heeded> { microsoft_heed(std.bytes.of_str("X-RequestId: 1\r\npATH : $path\r\n\r\n$body")) }
+
+test "Microsoft's messages" {
+    assert m("speech.hypothesis", r#"{"Text":"dobrý"}"#) == .Some(.Interim("dobrý"))
+    assert m("speech.phrase", r#"{"RecognitionStatus":"Success","DisplayText":"Dobrý.","Offset":7}"#) == .Some(.Segment { key: .Some(7), text: "Dobrý." })
+    assert m("speech.phrase", r#"{"RecognitionStatus":"Success","DisplayText":"Den."}"#) == .Some(.Segment { key: .None, text: "Den." })
+    assert m("speech.phrase", r#"{"RecognitionStatus":"EndOfDictation"}"#) == .None
+    for status in ["NoMatch", "InitialSilenceTimeout", "BabbleTimeout"] { assert m("speech.phrase", "{\"RecognitionStatus\":\"$status\"}") == .Some(.Discard) }
+    let failed = Option.Some(Heeded.Failed("Microsoft realtime transcription reported an error."))
+    assert m("speech.phrase", r#"{"RecognitionStatus":"Error","private":"x"}"#) == failed
+    assert m("speech.phrase", "not json") == failed
+    assert m("turn.end", "{}") == .Some(.Done)
+    assert m("speech.startDetected", "{}") == .None
+    assert microsoft_heed(std.bytes.of_str("no headers")) == .None
+}
+
+priv fn x(message: str) -> Option<Heeded> { xai_heed(std.bytes.of_str(message)) }
+
+test "xAI's messages" {
+    assert x(r#"{"type":"transcript.created"}"#) == .Some(.Ready)
+    assert x(r#"{"type":"transcript.partial","text":"a","is_final":false,"start":0.04}"#) == .Some(.Interim("a"))
+    assert x(r#"{"type":"transcript.partial","text":"a","is_final":true,"start":0.5}"#) == .Some(.Segment { key: .Some(500), text: "a" })
+    assert x(r#"{"type":"transcript.partial","text":"a","speech_final":true,"start":"soon"}"#) == .Some(.Segment { key: .None, text: "a" })
+    assert x(r#"{"type":"transcript.done","text":""}"#) == .Some(.Done)
+    assert x(r#"{"type":"error","message":"private"}"#) == .Some(.Failed("xAI realtime transcription reported an error."))
+    let invalid = Option.Some(Heeded.Failed("xAI returned an invalid realtime transcription event."))
+    assert x("not json") == invalid && x(r#"{"type":"transcript.partial"}"#) == invalid
+    assert x(r#"{"type":"new"}"#) == .None && x("[]") == .None
+}
+
+priv fn v(message: str) -> Option<Heeded> { mistral_heed(std.bytes.of_str(message)) }
+
+test "Mistral's messages" {
+    assert v(r#"{"type":"session.created"}"#) == .Some(.Ready)
+    assert v(r#"{"type":"transcription.text.delta","text":" den"}"#) == .Some(.Append(" den"))
+    assert v(r#"{"type":"transcription.text.delta"}"#) == .None
+    assert v(r#"{"type":"transcription.done","text":"Dobrý den."}"#) == .Some(.Complete("Dobrý den."))
+    assert v(r#"{"text":"Dobrý den.","usage":{}}"#) == .Some(.Complete("Dobrý den."))
+    assert v(r#"{"type":"other","text":"no usage"}"#) == .None
+    assert v(r#"{"type":"error","message":"private"}"#) == .Some(.Failed("Mistral realtime transcription reported an error."))
+    let invalid = Option.Some(Heeded.Failed("Mistral returned an invalid realtime transcription event."))
+    assert v("not json") == invalid && v(r#"{"type":"transcription.done"}"#) == invalid
+}
+
+test "a repeated segment counts once and a changed one replaces itself" {
+    let t = Turn { name: "xAI" }
+    let shown = Transcript.new()
+    for heeded in [
+        Heeded.Interim("fir"), .Segment { key: .Some(0), text: " First. " }, .Segment { key: .None, text: "Second." },
+        .Segment { key: .None, text: "Second." }, .Interim("thi"), .Segment { key: .Some(0), text: "First." }
+    ] {
+        if follow(mut t, heeded) is .Some(event) { shown.apply(event) }
+    }
+    assert shown == Transcript { committed: "First. Second. Second.", volatile: "" }
+    if follow(mut t, .Segment { key: .Some(0), text: "Fixed." }) is .Some(event) { shown.apply(event) }
+    assert shown.text() == "Fixed. Second. Second."
+    t.finishing = true
+    assert follow(mut t, .Done) == .None && t.done
+}
+
+test "previews never become text" {
+    let t = Turn { name: "Mistral", finishing: true }
+    follow(mut t, .Append("unfinished"))
+    let lost = Option.Some(Event.Failed("Mistral did not return final text for the last words."))
+    assert follow(mut t, .Done) == lost && follow(mut t, .Complete(" ")) == lost && !t.done
+    let early = Turn { name: "xAI" }
+    assert follow(mut early, .Done) == .Some(.Failed("xAI ended the realtime stream before recording stopped."))
+    let silent = Turn { name: "Microsoft", finishing: true, sent: EXPECTS_TEXT_BYTES }
+    assert follow(mut silent, .Done) == .Some(.Failed("Microsoft returned no realtime text for the recording."))
+    let short = Turn { name: "Microsoft", finishing: true, sent: EXPECTS_TEXT_BYTES - 2 }
+    assert follow(mut short, .Done) == .None && short.done
+}

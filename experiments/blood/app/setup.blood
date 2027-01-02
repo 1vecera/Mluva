@@ -1,0 +1,17 @@
+/// From the user's settings to what the speech package needs.
+namespace mluva.setup
+
+pub fn speech_setup(c: store.Config, keys: speech.Keys) -> speech.Setup {
+    speech.Setup {
+        provider: c.transcription_provider.clone()
+        model: match c.transcription_provider {
+            "local" => c.local_model.clone()
+            "litellm" => if c.transcription_remote_model is .Some(m) { m.clone() } else { "" }
+            _ => c.transcription_model.clone()
+        }
+        language: c.language_code.clone()
+        endpoint: if c.transcription_provider == "litellm" { c.transcription_base_url.clone() } else { keys.endpoint.clone() }
+        azure_region: keys.region(c.microsoft_region)
+        key: if c.transcription_provider == "litellm" { keys.for_server(c.transcription_api_key_env) } else { keys.for_provider(c.transcription_provider) }
+    }
+}

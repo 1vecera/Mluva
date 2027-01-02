@@ -1,0 +1,53 @@
+/// Word wrapping for the monospaced transcript. A row is a range of bytes, so changed words can be found in it.
+namespace mluva.wrap
+
+@derive(Copy, Eq, Show)
+pub struct Row { pub start: u64, pub end: u64 }
+
+/// Splits `text` into rows of at most `width` cells (a wide character takes two), breaking inside a word only when it is longer than a row.
+pub fn rows(text: str, width: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let row = Row { start: 0, end: 0 }
+    let used: u64 = 0
+    // The word being read: where it starts and how many cells it takes.
+    let word: u64 = 0
+    let cells: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text.byte(at)
+        let (next, wide) = mluva.editor.character(text, at)
+        if c == 32 || c == 10 || c == 13 {
+            place(mut out, mut row, mut used, word, at, cells, width)
+            if c != 32 && used > 0 {
+                out.push(row)
+                used = 0
+            }
+            word = next
+            cells = 0
+        } else {
+            if cells + wide > width {
+                place(mut out, mut row, mut used, word, at, cells, width)
+                word = at
+                cells = 0
+            }
+            cells += wide
+        }
+        at = next
+    }
+    place(mut out, mut row, mut used, word, text.len(), cells, width)
+    if used > 0 { out.push(row) }
+    out
+}
+
+/// Adds a finished word to the row, or starts the next row with it.
+priv fn place(mut out: Vec<Row>, mut row: Row, mut used: u64, start: u64, end: u64, cells: u64, width: u64) {
+    if cells == 0 { return }
+    if used > 0 && used + 1 + cells <= width {
+        row.end = end
+        used += 1 + cells
+        return
+    }
+    if used > 0 { out.push(row) }
+    row = Row { start, end }
+    used = cells
+}

@@ -1,0 +1,156 @@
+/// The list of parts that follows the scrolled page, jumps to a part or a row, and the rows that the command list knows.
+namespace mluva.settings
+
+/// A row that the command list can go to: the node names below its part, its title with its group, and words to find it by.
+pub struct Place { pub section: Section, row: Vec<str>, pub title: str, pub words: str }
+
+priv fn put(mut all: Vec<Place>, section: Section, row: str, title: str, words: str) {
+    let names: Vec<str> = []
+    for name in row.split("/") { names.push(name.clone()) }
+    all.push(Place { section, row: names, title: "${section.name()} · $title", words: words.clone() })
+}
+
+pub fn State.places(s: State) -> Vec<Place> {
+    let all: Vec<Place> = []
+    for p in SECTIONS { all.push(Place { section: p, row: [], title: p.name(), words: "" }) }
+    let c = s.config
+    put(mut all, .Account, "account/name", "One account, your devices · This device’s name", "sync sign in")
+    put(mut all, .Account, "account/new", "One account, your devices · Sync new recordings automatically", "share cloud")
+    put(mut all, .Account, "account/send", "Send live words to", "receivers other computer")
+    put(mut all, .Workspace, "place", "Your recorder · Where should it sit?", "floating widget overlay position left center right")
+    put(mut all, .Workspace, "lines", "Your recorder · Visible lines", "widget transcript height")
+    put(mut all, .Workspace, "opacity", "Your recorder · Background opacity", "widget contrast transparent")
+    put(mut all, .Workspace, "sidebar", "Appearance · Show history sidebar by default", "navigation")
+    put(mut all, .Workspace, "time", "Appearance · History time format", "clock 24-hour 12-hour")
+    put(mut all, .Speech, "providers", "Speech recognition · Provider", "elevenlabs scribe microsoft azure mistral voxtral xai grok litellm local whisper parakeet qwen price")
+    if c.is_cloud_provider() {
+        put(mut all, .Speech, "key", "Speech recognition · API key", "secret keyring token")
+        put(mut all, .Speech, "mode", "Speech recognition · Realtime or batch", "mode streaming preview price")
+    }
+    match c.transcription_provider {
+        "elevenlabs" => put(mut all, .Speech, "model", "Speech recognition · Model", "scribe v3 v2")
+        "microsoft" => put(mut all, .Speech, "azure", "Speech recognition · Azure Speech region", "swedencentral")
+        "litellm" => {
+            put(mut all, .Speech, "remote", "Speech recognition · Model ID / deployment alias", "server")
+            put(mut all, .Speech, "address", "Connection details · API base URL", "endpoint server litellm openai")
+            put(mut all, .Speech, "variable", "Connection details · API key environment variable", "")
+            put(mut all, .Speech, "seconds", "Live speech previews · Seconds per audio chunk", "")
+        }
+        "local" => put(mut all, .Speech, "models", "Speech recognition · Local models", "download whisper parakeet qwen gpu nvidia")
+        _ => ()
+    }
+    put(mut all, .Speech, "why", "Why these providers", "benchmark comparison price accuracy")
+    put(mut all, .Recording, "language", "Capture defaults · Transcription language", "detect czech english")
+    put(mut all, .Recording, "key", "Global shortcuts · Recording key", "hotkey shortcut function")
+    put(mut all, .Recording, "structure", "Behavior · Spoken structure", "punctuation new line paragraph scratch that")
+    put(mut all, .Recording, "agent/enabled", "Agent routing · Enable agent dictation", "herdr")
+    put(mut all, .Recording, "agent/agent-key", "Agent routing · Agent dictation key", "hotkey shortcut")
+    put(mut all, .Recording, "agent/draft-key", "Agent routing · Keep agent draft", "hotkey shortcut")
+    put(mut all, .Recording, "agent/socket", "Agent routing · Herdr socket", "")
+    put(mut all, .Recording, "agent/spoken", "Agent routing · Speak a brief agent status update", "voice")
+    put(mut all, .Recording, "agent/voice", "Agent routing · ElevenLabs voice ID", "")
+    put(mut all, .Recording, "ink", "Annotate the screen while dictating", "draw pin screenshot")
+    put(mut all, .Recording, "phone/phone", "Phone recorder", "browser cloudflare tunnel")
+    put(mut all, .Audio, "microphones", "Audio routing · Microphone", "input device")
+    put(mut all, .Audio, "outputs", "Audio routing · Meeting system output", "speakers sink device")
+    put(mut all, .Audio, "snapshot", "Audio routing · Refresh devices", "pipewire")
+    put(mut all, .Words, "dictionary", "Dictionary", "replacement own words vocabulary")
+    put(mut all, .Words, "suggestions", "Suggestions from your edits", "corrections vocabulary")
+    put(mut all, .Words, "snippets", "Snippets", "trigger expansion template")
+    put(mut all, .Privacy, "incognito", "Privacy and retention · Incognito", "private history")
+    put(mut all, .Privacy, "audio", "Privacy and retention · Keep audio", "recordings retention")
+    put(mut all, .Privacy, "history", "Privacy and retention · Keep history", "retention days forever")
+    put(mut all, .Advanced, "timings", "Diagnostics · Privacy-safe timing export", "log performance")
+    all
+}
+
+/// Changes that the command list makes without opening the page.
+pub const QUICK: [str; 7] = ["Welcome and provider setup", "Workspace · Floating widget position", "Widget position: Lower left", "Widget position: Bottom", "Widget position: Lower right", "Time format: 24-hour · 14:30", "Time format: 12-hour · 2:30 PM"]
+
+pub fn quick(s: State, i: u64) -> Msg {
+    match i {
+        0 => .Welcome
+        1 => .Find(s.places().find_index({ p => p.section == .Workspace && p.row == ["place"] }) ?? 0)
+        2 => .Set(.Position(0))
+        3 => .Set(.Position(1))
+        4 => .Set(.Position(2))
+        5 => .Set(.TwelveHours(false))
+        _ => .Set(.TwelveHours(true))
+    }
+}
+
+/// How far below the top edge a part lands, and how close to it a part's top has to be to count as the one in sight.
+priv const LANDING: f32 = 16.0
+/// The empty space above the first part and below the last one.
+const OVER: f32 = 4.0
+const UNDER: f32 = 24.0
+priv const NEAR: f32 = 24.0
+
+/// The part whose top is the last one at or above the top edge; the last part as soon as the page's end is in view.
+/// `tops` are measured from the top edge, in the order of `SECTIONS`.
+fn in_sight(tops: [f32], at_end: bool) -> u64 {
+    if at_end && tops.len() > 0 { return tops.len() - 1 }
+    let found: u64 = 0
+    for i in 0..tops.len() { if tops[i] <= NEAR { found = i } }
+    found
+}
+
+/// Call this after every turn of the window loop while the page is open. `page` is the node of the whole page.
+/// Returns whether the key field has just lost the keyboard.
+pub fn tend<Win: std.Eq, M>(mut r: ui.app.Runner<Win, M>, win: Win, page: ui.Id, mut s: State) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    let .Some(slot) = r.find_slot(win) else { return false }
+    let .Some(w) = r.take_slot(slot) else { return false }
+    let scroll = page.child("scroll")
+    let column = scroll.child("column")
+    let view = w.session.scene.rect_of(scroll)
+    let body = w.session.scene.rect_of(column)
+    let typing = w.session.scene.focused() == column.child("providers").child("key").child("new")
+    let left = s.key_focus && !typing
+    s.key_focus = typing
+    let stale = false
+    if view is .Some(seen) && body is .Some(whole) {
+        if seen.w != s.width { stale = true }
+        s.width = seen.w
+        let offset = seen.y + OVER - whole.y
+        let most = std.f32.max(0.0, whole.h + OVER + UNDER - seen.h)
+        let now_ns = std.sys.Clock.now()
+        // Devices and models are found after the page has opened and push the rows below them down.
+        if s.jump.is_empty() && now_ns < s.landed_until && s.held is .Some(there) && std.f32.abs(offset - there) < 2.0 {
+            let id = column
+            for name in s.landed { id = id.child(name) }
+            if w.session.scene.rect_of(id) is .Some(at) {
+                let wanted = std.f32.max(0.0, std.f32.min(most, offset + at.y - seen.y - LANDING))
+                if std.f32.abs(wanted - offset) > 2.0 { s.jump = s.landed.clone(); s.patience = 8 }
+            }
+        }
+        if !s.jump.is_empty() {
+            let id = column
+            for name in s.jump { id = id.child(name) }
+            if w.session.scene.rect_of(id) is .Some(at) {
+                let by = at.y - seen.y - LANDING
+                let _ = w.session.scene.eph.scroll_by(scroll, by, most, now_ns)
+                s.held = .Some(std.f32.max(0.0, std.f32.min(most, offset + by)))
+                if s.jump != s.landed || now_ns >= s.landed_until { s.landed_until = now_ns + 2_000_000_000 }
+                s.landed = std.mem.replace(mut s.jump, [])
+                s.patience = 8
+            } else if s.patience == 0 { s.jump = [] } else { s.patience -= 1 }
+            stale = true
+        } else {
+            let waits = false
+            if s.held is .Some(there) {
+                if std.f32.abs(offset - there) < 2.0 { s.patience = 0; waits = true }
+                else if s.patience > 0 { s.patience -= 1; stale = true; waits = true }
+                else { s.held = .None }
+            }
+            if !waits {
+                let tops: Vec<f32> = []
+                for p in SECTIONS { tops.push(if w.session.scene.rect_of(column.child(p.key())) is .Some(at) { at.y - seen.y } else { 1.0e9 }) }
+                let now = SECTIONS[in_sight(tops, most > 0.0 && offset >= most - 2.0)]
+                if now != s.section { s.section = now; stale = true }
+            }
+        }
+    }
+    r.restore_slot(slot, move w)
+    if stale { r.invalidate(win) }
+    left
+}

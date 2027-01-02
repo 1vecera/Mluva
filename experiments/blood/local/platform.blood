@@ -1,0 +1,39 @@
+/// Everything that differs between Linux and macOS. The managed runtimes are Linux programs, so on
+/// macOS no local model is available yet and nothing below is ever started there.
+namespace local
+
+/// Whether local models can run and be downloaded here.
+pub fn available() -> bool { std.os.target() is .Linux }
+
+/// `program`, made to end when the app ends, however that happens. Linux ties it to the thread that
+/// starts it, so that thread has to outlive the model.
+priv fn bound_to_us(program: str) -> std.sys.Command {
+    let command = std.sys.command("setpriv")
+    command.args = ["--pdeathsig", "KILL", "--", program.clone()]
+    command
+}
+
+/// Whether the file is a native program. A damaged download is refused before it is started.
+priv fn native_program(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(fd) = (try std.sys.Fs.open(path, .Read)) else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let start = std.bytes.Bytes.new()
+    let _ = try std.sys.Fs.read_at(fd, 0, 4, mut start)
+    std.enc.hex_str(start) == "7f454c46"
+}
+
+/// The memory a process holds, 0 when it is gone.
+priv fn resident_bytes(pid: u32) -> u64 needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text("/proc/$pid/status")
+    let .Some(status) = read else { return 0 }
+    for line in status.lines() {
+        if !line.starts_with("VmRSS:") { continue }
+        let words = line.split_whitespace()
+        let kilobytes: Option<u64> = try std.num.parse_u64(words.get_cloned(1) ?? "")
+        return (kilobytes ?? 0) * 1024
+    }
+    0
+}
+
+/// Whether the runtimes, which exist for 64-bit Intel and AMD processors only, fit this computer.
+priv fn intel() -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists("/lib64/ld-linux-x86-64.so.2")).ok() ?? false }

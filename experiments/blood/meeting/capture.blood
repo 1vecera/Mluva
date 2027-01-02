@@ -1,0 +1,147 @@
+/// One running meeting recording: the microphone and the computer's sound as two tracks that keep the same time.
+namespace meeting
+
+priv const NOT_STARTED: str = "Meeting capture could not start both PipeWire streams."
+/// A track this far behind the other had a pause, for example a device that went away; it is filled with silence.
+priv const GAP: u64 = PER_SECOND / 2
+/// Two hundredths of a second; a track that starts later than this gets silence in front.
+priv const LATE: u64 = PER_SECOND / 50
+/// How long a program that ignores the request to end may still add sound.
+priv const LAST_SOUND_NS: u64 = 500_000_000
+
+linear struct Track { child: std.sys.IoChild, tape: Tape, ended: bool }
+
+pub linear struct Capture { priv microphone: Track, priv system: Track, priv folder: str, priv id: str }
+
+/// The names of the sound devices, empty for the usual ones.
+pub struct Devices { pub microphone: str = "", pub output: str = "" }
+
+/// What a finished recording is: the sound of both tracks in one.
+pub struct Recording {
+    pub id: str
+    /// The sound file; empty in Incognito.
+    pub path: str = ""
+    pub pcm: Vec<u8> = []
+    pub sources: Vec<Source> = []
+    pub warnings: Vec<str> = []
+    pub started: str = ""
+}
+
+pub fn Recording.seconds(r: Recording) -> f64 { (r.pcm.len() / 2).to_f64() / 16_000.0 }
+
+/// Why there is no recording, in words for the person.
+@derive(Eq, Show)
+pub struct Trouble { pub message: str }
+
+priv fn trouble(message: str) -> Trouble { Trouble { message: message.clone() } }
+
+priv fn Track.open(command: std.sys.Command, path: str) -> Track needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { Trouble } {
+    let tape = Tape.open(path) catch { _ => fail trouble("Meeting audio could not be placed in the private archive.") }
+    let started = try std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })
+    match move started {
+        .Ok(child) => Track { child: move child, tape: move tape, ended: false }
+        .Err(_) => {
+            tape.close(false)
+            fail trouble(NOT_STARTED)
+        }
+    }
+}
+
+/// Starts both tracks. With an empty `folder` nothing is written to the disk.
+pub fn Capture.start(id: str, folder: str, devices: Devices) -> Capture needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { Trouble } {
+    let .Some(mic) = recorder(devices.microphone, false) else { fail trouble("Meeting capture is not available on this system yet.") }
+    let .Some(sink) = recorder(devices.output, true) else { fail trouble("Meeting capture is not available on this system yet.") }
+    capture(id, folder, mic, sink)?
+}
+
+/// `Capture.start` with the two programs already chosen.
+priv fn capture(id: str, folder: str, mic: std.sys.Command, sink: std.sys.Command) -> Capture needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { Trouble } {
+    if !folder.is_empty() { close_folder(folder) catch { _ => fail trouble("Meeting audio could not be placed in the private archive.") } }
+    let one = Track.open(mic, part_path(folder, id, "microphone"))?
+    errdefer one.close(false)
+    let two = Track.open(sink, part_path(folder, id, "system"))?
+    Capture { microphone: move one, system: move two, folder: folder.clone(), id: id.clone() }
+}
+
+/// The file of an unfinished track; a crash leaves it behind.
+priv fn part_path(folder: str, id: str, track: str) -> str { if folder.is_empty() { "" } else { std.path.join(folder, ".$id.wav.$track.part.wav") } }
+
+/// Takes in what one track has. `other` is the length of the other track.
+priv fn Track.pull(mut t: Track, other: u64, wait_ns: u64) needs { std.sys.Fs } fails { Trouble } {
+    if t.ended { return }
+    let chunk = std.bytes.Bytes.new()
+    let _ = try t.child.read_stdout_within(mut chunk, wait_ns)
+    if chunk.is_empty() {
+        t.ended = !((try t.child.try_wait()) is .Ok(.None))
+        return
+    }
+    let have = t.tape.len + chunk.len()
+    let gap = other - std.num.min(other, have)
+    let kept: Result<(), std.sys.IoError> = try {
+        if t.tape.len % 2 == 0 && gap > (if t.tape.len == 0 { LATE } else { GAP }) { t.tape.add(Vec.filled(gap / 2 * 2, 0u8))? }
+        t.tape.add(chunk.view_of())?
+    }
+    if kept is .Err(_) { fail trouble("Meeting audio could not be written to the private archive.") }
+}
+
+/// Call it again and again while the meeting runs; it waits a moment for sound.
+pub fn Capture.pull(mut c: Capture) needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    if c.microphone.ended && c.system.ended { std.sys.Clock.sleep(std.time.millis(20)); return }
+    c.microphone.pull(c.system.tape.len, 20_000_000)?
+    c.system.pull(c.microphone.tape.len, if c.microphone.ended { 20_000_000 } else { 1_000_000 })?
+}
+
+priv fn Track.close(move t: Track, keep: bool) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let Track { child, tape, .. } = move t
+    std.sys.IoChild.abort(move child)
+    tape.close(keep)
+}
+
+/// Ends the recording and erases both tracks.
+pub fn Capture.cancel(move c: Capture) needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let Capture { microphone, system, .. } = move c
+    microphone.close(false)
+    system.close(false)
+}
+
+/// Asks both programs to end and takes the sound they still hold.
+priv fn Capture.settle(mut c: Capture) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Trouble } {
+    for pid in [c.microphone.child.pid(), c.system.child.pid()] { let _ = try std.sys.Process.kill(pid.to_u64(), 2) }
+    let until = std.sys.Clock.now() + LAST_SOUND_NS
+    while !(c.microphone.ended && c.system.ended) && std.sys.Clock.now() < until { c.pull()? }
+}
+
+/// Stops both tracks and joins them. One track alone still makes a recording, with a warning.
+pub fn Capture.finish(move c: Capture) -> Recording needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process } fails { Trouble } {
+    let open = move c
+    defer open.cancel()
+    // One that ended by itself is missing something, even with sound.
+    let (mic_lost, sink_lost) = (open.microphone.ended, open.system.ended)
+    open.settle()?
+    let mic = open.microphone.tape.len >= 2
+    let sink = open.system.tape.len >= 2
+    if !mic && !sink { fail trouble("Meeting capture produced no usable microphone or system audio.") }
+    let r = Recording { id: open.id.clone(), path: if open.folder.is_empty() { "" } else { std.path.join(open.folder, "${open.id}.wav") } }
+    if mic { r.sources.push(.Microphone) } else { r.warnings.push("Microphone audio was unavailable; this meeting contains system audio only.") }
+    if mic && mic_lost { r.warnings.push("Microphone audio ended before the meeting did.") }
+    if sink { r.sources.push(.System) } else { r.warnings.push("System audio was unavailable; this meeting contains microphone audio only.") }
+    if sink && sink_lost { r.warnings.push("System audio ended before the meeting did.") }
+    let joined: Result<(), std.sys.IoError> = try {
+        let whole = Tape.open(r.path)?
+        let written: Result<(), std.sys.IoError> = try {
+            let at: u64 = 0
+            let longest = std.num.max(open.microphone.tape.len, open.system.tape.len)
+            while at < longest {
+                let both = mix(open.microphone.tape.part(at, 1_048_576)?, open.system.tape.part(at, 1_048_576)?)
+                if !r.path.is_empty() { whole.add(both)? }
+                r.pcm.push_bytes(both)
+                at += 1_048_576
+            }
+            whole.note()?
+        }
+        whole.close(written is .Ok(_))
+        written?
+    }
+    if joined is .Err(_) { fail trouble("Meeting audio could not be placed in the private archive.") }
+    r
+}

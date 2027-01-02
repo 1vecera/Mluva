@@ -1,0 +1,131 @@
+/// Where Mluva's files are, how they are written, and what a failed operation says.
+namespace store
+
+/// The folder name under each XDG root. It is never the installed app's `mluva`.
+pub const APP_FOLDER: str = "mluva-blood"
+
+/// Why an operation failed. `text` is the sentence for the user.
+@derive(Eq, Show)
+pub enum Error {
+    /// The request or the stored value is not acceptable.
+    Invalid { message: str },
+    /// The conversation was deleted.
+    NotFound,
+    /// The disk refused.
+    Io { message: str },
+    /// The database refused.
+    Database { message: str },
+}
+
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .Invalid(message) | .Io(message) | .Database(message) => message.clone()
+        .NotFound => "History entry no longer exists"
+    }
+}
+
+priv fn invalid(message: str) -> Error { .Invalid(message.clone()) }
+
+priv fn io(e: std.sys.IoError) -> Error {
+    let reason = match e.kind {
+        .NotFound => "No such file or directory"
+        .Denied | .NotPermitted => "Permission denied"
+        .Exists => "File exists"
+        .NotDir => "Not a directory"
+        .IsDir => "Is a directory"
+        _ => "The file operation failed"
+    }
+    .Io("$reason: ${e.path}")
+}
+
+/// The private folders of one user.
+@derive(Eq, Show, std.Json)
+pub struct Paths { pub config: str, pub data: str, pub runtime: str }
+
+/// The folders that `environ` selects by the XDG rules.
+pub fn Paths.from_environ(environ: Map<str, str>) -> Paths fails { Error } {
+    let config = xdg_root(environ, "XDG_CONFIG_HOME", ".config")?
+    let data = std.path.join(xdg_root(environ, "XDG_DATA_HOME", ".local/share")?, APP_FOLDER)
+    let runtime = match environ.get_view("XDG_RUNTIME_DIR") {
+        .Some(root) => std.path.join(root, APP_FOLDER)
+        .None => std.path.join(data, "runtime")
+    }
+    Paths { config: std.path.join(config, APP_FOLDER), data, runtime }
+}
+
+priv fn xdg_root(environ: Map<str, str>, name: str, fallback: str) -> str fails { Error } {
+    if environ.get_view(name) is .Some(root) { return root.to_owned() }
+    let .Some(home) = environ.get_view("HOME") else { fail invalid("HOME is required without an XDG root") }
+    std.path.join(home, fallback)
+}
+
+/// The folders of the running process. Call it on the main thread and hand the result to the worker.
+pub fn Paths.current() -> Paths needs { std.sys.Env } fails { Error } {
+    let environ = Map.new<str, str>()
+    for name in ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR"] {
+        if std.sys.Env.var(name) is .Some(value) { environ.insert(name.clone(), value.clone()) }
+    }
+    Paths.from_environ(environ)?
+}
+
+/// The settings file.
+pub fn Paths.settings_file(p: Paths) -> str { std.path.join(p.config, "config.json") }
+
+/// The history database.
+pub fn Paths.history_file(p: Paths) -> str { std.path.join(p.data, "history.sqlite3") }
+
+/// The timing ledger.
+pub fn Paths.diagnostics_file(p: Paths) -> str { std.path.join(p.data, "diagnostics.sqlite3") }
+
+/// Replaces `path` with `content` in one step, readable only by the owner. On failure the old
+/// document stays as it was. `durable` waits until the disk has the content.
+pub fn write_private(path: str, content: [u8], durable: bool) needs { std.sys.Fs } fails { Error } {
+    private_folder(folder_of(path))?
+    let written: Result<(), std.sys.IoError> = try {
+        let file = std.sys.AtomicFile.create(path, 0o600)?
+        if (try file.write_all(content)) is .Err(e) {
+            std.sys.AtomicFile.abort(move file)
+            fail e
+        }
+        std.sys.AtomicFile.commit_with(move file, if durable { .Some(.Stable) } else { .None })?
+    }
+    if written is .Err(e) { fail io(e) }
+}
+
+priv fn folder_of(path: str) -> str {
+    let folder = std.path.parent(path) ?? ""
+    if folder.is_empty() { "." } else { folder }
+}
+
+/// Creates `path` when it is missing and closes it to everyone but the owner.
+pub fn private_folder(path: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.make_dir_all(path) catch { e => fail io(e) }
+    set_mode(path, .Read, 0o700)?
+}
+
+priv fn set_mode(path: str, how: std.sys.OpenHow, mode: u32) needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, how) catch { e => fail io(e) }
+    defer std.sys.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode) catch { e => fail io(e) }
+}
+
+/// Removes a file that may already be gone.
+priv fn remove_file(path: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.remove(path) catch { e => if e.kind != .NotFound { fail io(e) } }
+}
+
+/// The current moment in the form every stored row uses.
+priv fn timestamp() -> str needs { std.sys.Clock } { stamp(std.sys.Clock.wall()) }
+
+/// A moment in that form.
+pub fn stamp(moment: std.time.Timestamp) -> str {
+    let utc = std.time.utc(moment)
+    let text = std.time.format_civil(utc, "%FT%T")
+    let micros = microseconds(utc)
+    if micros != "000000" { text.push(".$micros") }
+    text.push("+00:00")
+    text
+}
+
+/// The six digits of the microsecond within the second.
+priv fn microseconds(utc: std.time.DateTime) -> str { std.time.format_civil(utc, "%N")[0..6].clone() }

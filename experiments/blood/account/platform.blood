@@ -1,0 +1,47 @@
+/// Everything in this package that differs between operating systems.
+namespace account
+
+/// The programs this package starts: the desktop keyring and the browser. Tests name their own.
+pub struct Programs {
+    /// Empty where no key store is available yet, as on a Mac: a sign-in lasts there until Mluva closes.
+    pub keyring: Vec<str> = usual_keyring()
+    /// The browsers for a window of its own. Without one of them `browser` opens the sign-in, and the address it
+    /// returns to goes wherever the desktop sends it.
+    pub windows: Vec<str> = usual_windows()
+    pub browser: Vec<str> = usual_browser()
+}
+
+priv fn usual_keyring() -> Vec<str> { if std.os.target() is .Linux { ["secret-tool"] } else { [] } }
+priv fn usual_browser() -> Vec<str> { if std.os.target() is .MacOs { ["open"] } else { ["xdg-open"] } }
+
+/// The name under which this app keeps its sign-in. The installed Mluva uses `mluva`, so neither finds the other's.
+priv const KEYRING_NAME: str = "mluva-blood"
+
+@derive(Copy, Eq)
+priv enum KeyringAct { Store, Lookup, Clear }
+
+/// The keyring command for the sign-in at `origin`, or `.None` where no key store is available yet.
+fn Programs.keyring_command(p: Programs, act: KeyringAct, origin: str) -> Option<std.sys.Command> {
+    if p.keyring.is_empty() { return .None }
+    let words = p.keyring.clone()
+    match act {
+        .Store => { words.push("store"); words.push("--label=Mluva Blood account") }
+        .Lookup => words.push("lookup")
+        .Clear => words.push("clear")
+    }
+    for w in ["application", KEYRING_NAME, "origin", origin.clone()] { words.push(w.clone()) }
+    .Some(command_of(words))
+}
+
+/// The command that shows `url` in the person's browser.
+fn Programs.browser_command(p: Programs, url: str) -> std.sys.Command {
+    let words = p.browser.clone()
+    words.push(url.clone())
+    command_of(words)
+}
+
+priv fn command_of(words: Vec<str>) -> std.sys.Command {
+    let command = std.sys.command(words[0])
+    command.args = words.slice(1, words.len())
+    command
+}

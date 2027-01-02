@@ -1,0 +1,65 @@
+/// Reads the Rust client's fixtures from their own place, for every test in this package.
+namespace words
+
+priv const FIXTURES: str = "rust/mluva-core/tests/fixtures"
+
+/// A fixture as JSON. The checkout is looked for from the working folder upwards.
+priv fn fixture(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let root = "."
+    for _ in 0..8 {
+        if std.sys.Fs.exists("$root/$FIXTURES/$name")? { break }
+        root.push("/..")
+    }
+    std.json.Value.parse(std.sys.Fs.read_text("$root/$FIXTURES/$name")?)?
+}
+
+priv fn cases(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let found = elements(fixture(name)?)
+    assert found.len() > 0
+    found
+}
+
+priv fn elements(value: std.json.Value) -> Vec<std.json.Value> {
+    if value is .List { items } { items.view_of().to_vec() } else { [] }
+}
+
+priv fn text(value: std.json.Value, name: str) -> str { member(value, name).as_str() ?? "" }
+
+priv fn number(value: std.json.Value, name: str) -> u64 { member(value, name).as_u64() ?? 0 }
+
+priv fn flag(value: std.json.Value, name: str) -> bool { member(value, name).as_bool() ?? false }
+
+priv fn texts(value: std.json.Value) -> Vec<str> { elements(value).map({ item => item.as_str() ?? "" }) }
+
+/// Entries exactly as written in a fixture, without the checks that saving makes.
+priv fn raw_dictionary(value: std.json.Value) -> Vec<DictionaryReplacement> {
+    elements(value).map({ item => DictionaryReplacement {
+        identifier: text(item, "id"), spoken: text(item, "spoken"), written: text(item, "written"),
+        application: member(item, "bundleIdentifier").as_str(),
+        case_behavior: if text(item, "caseBehavior") == "matchSpoken" { .MatchSpoken } else { .Fixed }
+    } })
+}
+
+priv fn raw_snippets(value: std.json.Value) -> Vec<Snippet> {
+    elements(value).map({ item => Snippet {
+        identifier: text(item, "id"), trigger: text(item, "trigger"), expansion: text(item, "expansion"),
+        typed_trigger: member(item, "typedTrigger").as_str(), application: member(item, "bundleIdentifier").as_str()
+    } })
+}
+
+priv fn raw_variables(value: std.json.Value) -> Map<str, str> {
+    let result = Map.new<str, str>()
+    if value is .Object { keys, .. } { for key in keys.view_of() { result.insert(key.clone(), text(value, key)) } }
+    result
+}
+
+/// Counts the cases that came out differently and shows the first few.
+priv struct Tally { name: str, failed: u64 = 0 }
+
+priv fn check(mut tally: Tally, source: str, got: str, want: str) {
+    if got == want { return }
+    tally.failed += 1
+    if tally.failed <= 4 {
+        let _ = dbg("${tally.name}: ${std.text.fmt_quoted(source)} gave ${std.text.fmt_quoted(got)}, not ${std.text.fmt_quoted(want)}")
+    }
+}

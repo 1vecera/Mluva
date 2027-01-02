@@ -1,0 +1,44 @@
+/// Which part of the screen a picture keeps.
+namespace annotate
+
+/// Space kept around a window, and around ink so that its stroke stays inside.
+priv const WINDOW_MARGIN: f64 = 16.0
+priv const INK_MARGIN: f64 = 12.0
+
+priv fn union(a: Area, b: Area) -> Area {
+    Area { x0: std.f64.min(a.x0, b.x0), y0: std.f64.min(a.y0, b.y0), x1: std.f64.max(a.x1, b.x1), y1: std.f64.max(a.y1, b.y1) }
+}
+priv fn Area.meets(a: Area, b: Area) -> bool { a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1 }
+priv fn Area.holds(a: Area, x: f64, y: f64) -> bool { a.x0 <= x && x <= a.x1 && a.y0 <= y && y <= a.y1 }
+priv fn Area.size(a: Area) -> f64 { std.f64.max(a.x1 - a.x0, 0.0) * std.f64.max(a.y1 - a.y0, 0.0) }
+priv fn Area.grown(a: Area, by: f64) -> Area { Area { x0: a.x0 - by, y0: a.y0 - by, x1: a.x1 + by, y1: a.y1 + by } }
+
+/// The part to keep: whole windows, so that the marked thing stays in its context and no text is cut.
+/// Marks keep the smallest window under their centre, widened to hold every mark; marks over no window
+/// keep all windows they touch; without window boxes the whole screen stays.
+priv fn crop(keyframe: Keyframe, marks: [Mark], frame: Frame, screen: Screen) -> Area {
+    let w = std.f64.max(screen.width, 1.0)
+    let h = std.f64.max(screen.height, 1.0)
+    let whole = Area { x0: 0.0, y0: 0.0, x1: w, y1: h }
+    let drawn: Option<Area> = .None
+    for i in keyframe.marks {
+        if marks[i].screen != frame.screen { continue }
+        let area = marks[i].area.grown(INK_MARGIN)
+        drawn = .Some(if drawn is .Some(d) { union(d, area) } else { area })
+    }
+    let .Some(ink) = drawn else { return whole }
+    let x = (ink.x0 + ink.x1) / 2.0
+    let y = (ink.y0 + ink.y1) / 2.0
+    let under: Option<Area> = .None
+    let touched: Option<Area> = .None
+    for window in frame.windows {
+        let area = window.area
+        if area.holds(x, y) { if under is .Some(u) { if area.size() < u.size() { under = .Some(area) } } else { under = .Some(area) } }
+        if area.meets(ink) { touched = .Some(if touched is .Some(t) { union(t, area) } else { area }) }
+    }
+    let .Some(kept) = (if under.is_some() { under } else { touched }) else { return whole }
+    let wide = union(kept, ink).grown(WINDOW_MARGIN)
+    let x0 = std.f64.clamp(wide.x0, 0.0, w - 1.0)
+    let y0 = std.f64.clamp(wide.y0, 0.0, h - 1.0)
+    Area { x0, y0, x1: std.f64.clamp(wide.x1, x0 + 1.0, w), y1: std.f64.clamp(wide.y1, y0 + 1.0, h) }
+}

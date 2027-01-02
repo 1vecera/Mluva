@@ -1,0 +1,24 @@
+namespace mluva.wrap
+
+fn wrapped(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows(text, width) { out.push(text[r.start..r.end].clone()) }
+    out
+}
+
+test "breaks between words and at line ends, and keeps the rest" {
+    assert wrapped("one two three four\nfive", 9) == ["one two", "three", "four", "five"].to_vec()
+}
+
+test "counts characters, not bytes, and splits a word longer than a row" {
+    assert wrapped("příliš žluťoučký", 6) == ["příliš", "žluťou", "čký"].to_vec()
+}
+
+test "empty text has no rows" {
+    assert rows("  ", 5).len() == 0
+}
+
+test "a wide character takes two cells and an emoji stays whole" {
+    assert wrapped("今天下午 开会", 6) == ["今天下", "午", "开会"].to_vec()
+    assert wrapped("ab 👩‍💻 cd", 5) == ["ab 👩‍💻", "cd"].to_vec()
+}

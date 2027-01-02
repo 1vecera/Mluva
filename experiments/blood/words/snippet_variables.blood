@@ -1,0 +1,37 @@
+/// The values a snippet can ask for by name.
+namespace words
+
+pub shareable extern service LocalTime {
+    /// A moment in a `strftime` format on the local clock; returns its length.
+    priv fn moment(seconds: i64, own: i32, format: std.ffi.CStr, mut out: [u8]) -> i64 = "mluva_words_moment";
+}
+
+priv fn written(seconds: i64, own: i32, format: std.ffi.CStr) -> str needs { LocalTime } {
+    let buffer = Vec.filled<u8>(512, 0)
+    let length = LocalTime.moment(seconds, own, format, mut buffer.view_of_mut())
+    std.text.from_utf8_lossy(buffer.view_of()[0..length.to_u64()])
+}
+
+priv fn local_time(format: std.ffi.CStr) -> str needs { LocalTime } { written(-1, 1, format) }
+
+/// `Thu 31 Dec · 14:30` for a stored time; with `twelve_hours`, `Thu 31 Dec · 2:30 PM`.
+pub fn list_moment(stored: str, twelve_hours: bool) -> str needs { LocalTime } {
+    let text = if stored.contains("Z") || stored.contains("+") { stored.replace(" ", "T") } else { "${stored.replace(" ", "T")}Z" }
+    let at = std.time.parse_rfc3339(text) catch { _ => return "" }
+    let seconds = at.ns / 1_000_000_000
+    let day = written(seconds, 0, c"%a %d %b").replace(" 0", " ")
+    let clock = if twelve_hours { written(seconds, 0, c"%I:%M %p") } else { written(seconds, 0, c"%H:%M") }
+    "$day · ${if clock.starts_with("0") && twelve_hours { clock[1..clock.len()].clone() } else { clock }}"
+}
+
+/// `date`, `time`, `datetime` and `weekday` for now, in the user's own language.
+pub fn snippet_variables() -> Map<str, str> needs { LocalTime } {
+    let date = local_time(c"%x")
+    let time = local_time(c"%H:%M")
+    let values = Map.new<str, str>()
+    values.insert("datetime", "$date $time")
+    values.insert("date", date)
+    values.insert("time", time)
+    values.insert("weekday", local_time(c"%A"))
+    values
+}

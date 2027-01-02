@@ -1,0 +1,131 @@
+/// The kept meetings: `meetings.json` and a folder of recordings beside it, readable only by their owner.
+namespace meeting
+
+priv const MOST: u64 = 200
+priv const LARGEST: u64 = 100_000_000
+priv const NOT_A_LIST: str = "Meeting archive must be an array of objects."
+
+pub struct Archive {
+    priv path: str
+    /// Where the sound files are.
+    pub recordings: str
+    /// Why the file cannot be read. It is then never written, so that it can be repaired.
+    pub damage: Option<str> = .None
+    /// The newest first.
+    pub meetings: Vec<Record> = []
+}
+
+@derive(Copy, Eq)
+pub enum Format { Markdown, Json }
+
+/// Opens the archive of the data folder. One that cannot be read says so in `damage`.
+pub fn Archive.open(data: str) -> Archive needs { std.sys.Fs } {
+    let folder = std.path.join(data, "meetings")
+    let a = Archive { path: std.path.join(folder, "meetings.json"), recordings: std.path.join(folder, "recordings") }
+    if !((try std.sys.Fs.exists(a.path)).ok() ?? false) { return a }
+    let read: Result<Vec<Record>, store.Error> = try { load(a.path)? }
+    match read {
+        .Ok(rows) => {
+            a.meetings = rows
+            let _ = try close_folder(folder)
+            let _ = try set_mode(a.path, 0o600)
+        }
+        .Err(e) => a.damage = .Some(e.text())
+    }
+    a
+}
+
+priv fn load(path: str) -> Vec<Record> needs { std.sys.Fs } fails { store.Error } {
+    let stat = std.sys.Fs.stat(path) catch { _ => fail wrong("The Meeting archive cannot be read.") }
+    if stat.len > LARGEST { fail wrong("Meeting archive exceeds its supported size.") }
+    let bytes = std.sys.Fs.read(path) catch { _ => fail wrong("The Meeting archive cannot be read.") }
+    let v = std.json.Value.parse_bytes(bytes) catch { _ => fail wrong("The Meeting archive is not valid JSON.") }
+    if !v.is_array() { fail wrong(NOT_A_LIST) }
+    let rows: Vec<Record> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { rows.push(Record.read(x)?) } }
+    if rows.len() > MOST { fail wrong("Meeting archive supports at most $MOST records.") }
+    rows
+}
+
+priv fn set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+/// Creates the folder when it is missing and closes it to everyone but the owner.
+priv fn close_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+    set_mode(path, 0o700)?
+}
+
+priv fn written(v: std.json.Value) -> Vec<u8> { std.bytes.of_str("${std.json.encode_pretty(v)}\n") }
+
+priv fn Archive.persist(a: Archive, rows: [Record]) needs { std.sys.Fs } fails { store.Error } {
+    if a.damage is .Some(why) { fail wrong("Meeting changes are disabled until the malformed archive is repaired: $why") }
+    let items: Vec<std.json.Value> = []
+    for r in rows { items.push(r.document()) }
+    store.write_private(a.path, written(list_value(move items)), false)?
+}
+
+priv fn Archive.index(a: Archive, id: str) -> u64 fails { store.Error } {
+    for i in 0..a.meetings.len() { if a.meetings[i].id == id { return i } }
+    fail .NotFound
+}
+
+pub fn Archive.find(a: Archive, id: str) -> Record fails { store.Error } { a.meetings[a.index(id)?].clone() }
+
+/// Adds or replaces a meeting. The oldest ones over the limit go, with their recordings.
+pub fn Archive.save(mut a: Archive, r: Record) -> Record needs { std.sys.Fs } fails { store.Error } {
+    let row = r.settled()?
+    if words.trim(row.transcript).is_empty() && row.recording is .None { fail wrong("A meeting requires either a transcript or a retained recording.") }
+    let known: Option<u64> = (try a.index(row.id)).ok()
+    let rows: Vec<Record> = []
+    if known is .None { rows.push(row.clone()) }
+    for i in 0..a.meetings.len() { rows.push(if known == .Some(i) { row.clone() } else { a.meetings[i].clone() }) }
+    let gone: Vec<Record> = []
+    while rows.len() > MOST { if (try rows.pop()) is .Ok(oldest) { gone.push(oldest) } }
+    a.persist(rows)?
+    a.meetings = rows
+    for g in gone { a.erase_recording(g)? }
+    row
+}
+
+pub fn Archive.rename(mut a: Archive, id: str, title: str) -> Record needs { std.sys.Fs } fails { store.Error } {
+    a.save(Record { title: .Some(title.clone()), ..a.find(id)? })?
+}
+
+/// Removes a meeting and its recording for good.
+pub fn Archive.delete(mut a: Archive, id: str) needs { std.sys.Fs } fails { store.Error } {
+    let gone = a.find(id)?
+    let rows: Vec<Record> = []
+    for r in a.meetings { if r.id != id { rows.push(r.clone()) } }
+    a.persist(rows)?
+    a.meetings = rows
+    a.erase_recording(gone)?
+}
+
+/// The sound file of a meeting, when it is really a file in the recordings folder.
+pub fn Archive.recording(a: Archive, r: Record) -> Option<str> needs { std.sys.Fs } {
+    let name = r.recording ?? ""
+    if name.is_empty() || name is "." | ".." || name.contains("/") { return .None }
+    let .Ok(folder) = (try std.sys.Fs.resolve(a.recordings)) else { return .None }
+    let .Ok(file) = (try std.sys.Fs.resolve(std.path.join(folder, name))) else { return .None }
+    let .Ok(stat) = (try std.sys.Fs.stat(file)) else { return .None }
+    let parent = std.path.parent(file) ?? ""
+    if parent == folder && stat.kind is .File { .Some(file) } else { .None }
+}
+
+priv fn Archive.erase_recording(a: Archive, r: Record) needs { std.sys.Fs } fails { store.Error } {
+    if a.recording(r) is .Some(file) { std.sys.Fs.remove(file) catch { e => if e.kind != .NotFound { fail .Io("The Meeting recording could not be removed: $file") } } }
+}
+
+/// Writes a meeting into `folder` and returns the new file's path.
+pub fn Archive.export(a: Archive, id: str, folder: str, format: Format) -> str needs { std.sys.Fs } fails { store.Error } {
+    let r = a.find(id)?
+    let start = r.timestamp[0..r.timestamp.floor_char_boundary(19)].clone()
+    let (extension, content) = match format { .Json => ("json", written(r.document())), .Markdown => ("md", std.bytes.of_str(r.markdown())) }
+    let path = std.path.join(folder, "mluva-meeting-${start.replace(":", "")}-${r.id[0..8]}.$extension")
+    store.write_private(path, content, false)?
+    path
+}

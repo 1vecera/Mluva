@@ -1,0 +1,5 @@
+#!/bin/sh
+# Clang with the user-folder wgpu-native 29 on its paths (Blood clears CPATH).
+prefix="${MLUVA_BLOOD_WGPU:-$HOME/.local/share/blood/wgpu-29}"
+# Clang before 23.1.8 miscompiles some vectorised loops, so vectorising stays off.
+exec clang -fno-vectorize -fno-slp-vectorize -Wno-unused-command-line-argument -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" "$@"

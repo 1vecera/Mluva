@@ -1,0 +1,85 @@
+/// Finds spoken phrases in text the way the released recogniser does: any case, any amount of
+/// whitespace between words, and only whole words.
+namespace words
+
+/// In a phrase, a number from here on stands for whitespace: at least as many characters as it exceeds this.
+priv const SPACES: u32 = 0x1000_0000
+
+/// A phrase ready for matching: one `letter_class` per character, or a number above `SPACES`.
+priv struct Phrase { parts: Vec<u32> }
+
+priv fn phrase_of(text: str) -> Phrase {
+    let parts: Vec<u32> = []
+    for code in scalars(text) {
+        let last = parts.len()
+        if code != ' ' {
+            parts.push(letter_class(code))
+        } else if last > 0 && parts[last - 1] > SPACES {
+            parts[last - 1] += 1
+        } else {
+            parts.push(SPACES + 1)
+        }
+    }
+    Phrase { parts }
+}
+
+/// Where the phrase ends when `parts` start at `from`; the longest whitespace that fits wins.
+priv fn match_end(parts: [u32], characters: [u32], from: u64) -> Option<u64> {
+    let at = from
+    for index in 0..parts.len {
+        let part = parts[index]
+        if part <= SPACES {
+            if at >= characters.len || (characters[at] != part && letter_class(characters[at]) != part) { return .None }
+            at += 1
+            continue
+        }
+        let least = at + (part - SPACES).to_u64()
+        while at < characters.len && whitespace(characters[at]) { at += 1 }
+        let rest = parts[index + 1..parts.len]
+        while at >= least {
+            if match_end(rest, characters, at) is .Some(end) { return .Some(end) }
+            at -= 1
+        }
+        return .None
+    }
+    .Some(at)
+}
+
+priv fn word_at(characters: [u32], at: u64) -> bool { at < characters.len && word_character(characters[at]) }
+
+/// The end of the whole-word match at `from`. A phrase that ends in whitespace may give some of
+/// it back to reach the end of a word.
+priv fn whole_word_end(parts: [u32], characters: [u32], from: u64) -> Option<u64> {
+    let .Some(end) = match_end(parts, characters, from) else { return .None }
+    if from > 0 && word_character(characters[from - 1]) { return .None }
+    if !word_at(characters, end) { return .Some(end) }
+    let shorter = end
+    while shorter > from {
+        shorter -= 1
+        if word_character(characters[shorter]) { continue }
+        if match_end(parts, characters[0..shorter], from) == .Some(shorter) { return .Some(shorter) }
+    }
+    .None
+}
+
+/// Puts `written(matched)` in place of every whole-word occurrence of `phrase`.
+priv fn replace_phrase(mut characters: Vec<u32>, phrase: Phrase, written: [u32] -> Vec<u32>) {
+    let result: Vec<u32> = []
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at <= characters.len() {
+        let .Some(end) = whole_word_end(phrase.parts, characters, at) else {
+            at += 1
+            continue
+        }
+        append(mut result, characters.view_of()[copied..at])
+        append(mut result, written(characters.view_of()[at..end]))
+        copied = end
+        at = std.num.max(end, at + 1)
+    }
+    if copied == 0 && result.is_empty() { return }
+    append(mut result, characters.view_of()[copied..characters.len()])
+    characters = move result
+}
+
+priv fn append(mut out: Vec<u32>, more: [u32]) { for code in more { out.push(code) } }

@@ -1,0 +1,67 @@
+/// Short labels for conversations, made on this computer from the first sentence.
+namespace store
+
+pub const MAX_TITLE_CHARACTERS: u64 = 64
+
+/// The first sentence of `text` without opening hesitation, at most eight words.
+pub fn fallback_title(text: str) -> str {
+    let spoken = std.text.join(words_of(text), " ")
+    let start = after_hesitation(spoken)
+    let end = start
+    while end < spoken.len() && !ends_sentence(spoken, end) { end += 1 }
+    let first = words_of(spoken[start..end])
+    first.truncate(8)
+    let title = ""
+    let count: u64 = 0
+    for character in std.text.join(first, " ").chars() {
+        if count < MAX_TITLE_CHARACTERS { std.text.push_char(mut title, character) }
+        count += 1
+    }
+    let kept = title.len()
+    while kept > 0 {
+        let last = std.text.char_start_before(title, kept)
+        if !" ,;:—-".contains(title[last..kept]) { break }
+        kept = last
+    }
+    if kept == 0 { "Untitled conversation" } else { title[0..kept].clone() }
+}
+
+/// The parts of `text` between whitespace.
+priv fn words_of(text: str) -> Vec<str> {
+    let result: Vec<str> = []
+    let word = ""
+    for character in text.chars() {
+        if !words.whitespace(character) { std.text.push_char(mut word, character) }
+        else if !word.is_empty() { result.push(std.mem.take(mut word)) }
+    }
+    if !word.is_empty() { result.push(word) }
+    result
+}
+
+priv fn ends_sentence(text: str, at: u64) -> bool {
+    text.byte(at) is '.' | '!' | '?' && (at + 1 == text.len() || text.byte(at + 1) == ' ')
+}
+
+/// Where the text starts once every opening "um, okay, so…" is skipped.
+priv fn after_hesitation(text: str) -> u64 {
+    let lowered = std.text.ascii_lower_str(text)
+    let start: u64 = 0
+    loop {
+        let next = start
+        for word in ["um", "uh", "okay", "so", "well"] {
+            let end = start + word.len()
+            if lowered[start..].starts_with(word) && after_separators(lowered, end) > end { next = after_separators(lowered, end) }
+        }
+        if next == start { return start }
+        start = next
+    }
+}
+
+/// The end of the separators that begin at `at`.
+priv fn after_separators(text: str, at: u64) -> u64 {
+    let end = at
+    while end < text.len() && ", .…".contains(text[end..end + std.text.decode_char(text, end).len]) {
+        end += std.text.decode_char(text, end).len
+    }
+    end
+}

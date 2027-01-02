@@ -1,0 +1,39 @@
+/// The lists of sound devices against the 99 cases of the Rust test for `catalog.rs`.
+namespace desktop
+
+priv fn same(found: Vec<Device>, expected: std.json.Value) -> bool {
+    if found.len() != expected.len() { return false }
+    for at in 0..found.len() {
+        let one = (try expected.at(at)).ok() ?? .Null
+        if found[at].name != text_at(one, "name") || found[at].target != text_at(one, "target") { return false }
+    }
+    true
+}
+
+test "every released device catalogue is read the same" {
+    provide { std.sys.Host } {
+        let cases = member(fixture("mluva-audio/tests/fixtures/released-audio.json")?, "catalogs")
+        assert cases.len() == 99
+        for at in 0..cases.len() {
+            let case = cases.at(at)?
+            let result = member(case, "result")
+            let bytes = std.enc.hex_decode_vec(text_at(case, "payload_hex"))?
+            let right = match try devices_in(bytes) {
+                .Ok((microphones, outputs)) => {
+                    let ok = member(result, "ok")
+                    same(microphones, member(ok, "microphones")) && same(outputs, member(ok, "system_outputs"))
+                }
+                .Err(e) => e.message == text_at(result, "error")
+            }
+            if !right { std.sys.Stdio.eprintln("${text_at(case, "payload_hex")}\n${result.encode()}") }
+            assert right
+        }
+    }
+}
+
+test "a chosen device keeps a name when it is away" {
+    let devices = with_automatic([Device { target: "alsa.usb", name: "Desk microphone" }])
+    assert device_name(devices, "") == "Default (automatic)"
+    assert device_name(devices, "alsa.usb") == "Desk microphone"
+    assert device_name(devices, "gone") == "Unavailable target: gone"
+}

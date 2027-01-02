@@ -1,0 +1,100 @@
+/// One short status sentence through ElevenLabs, played while it arrives. No recording is ever sent here.
+namespace speech
+
+pub const VOICE_ENDPOINT: str = "wss://api.elevenlabs.io/v1/text-to-dialogue/stream-input?model_id=eleven_v4_turbo&output_format=pcm_24000"
+priv const UNSPOKEN: str = "Spoken reply unavailable. The text is still here."
+/// Twenty-five seconds of 24 kHz sound.
+priv const LONGEST: u64 = 1_200_000
+
+/// The player's side of a spoken sentence: it takes 24 kHz, 16-bit mono sound.
+pub fn player() -> std.sys.IoChild needs { std.sys.Process } fails { Error } {
+    let c = if std.os.target() is .MacOs { std.sys.command(std.sys.Process.self_path() ?? "mluva-blood") } else { std.sys.command("pw-cat") }
+    // A Mac plays through this program again, see `desktop/mac.m`.
+    c.args = if std.os.target() is .MacOs { ["play"] } else { ["--playback", "--rate=24000", "--channels=1", "--format=s16", "-"] }
+    std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch { _ => fail Error { message: if std.os.target() is .MacOs { "The reply could not be played." } else { "Install PipeWire's pw-cat to hear spoken replies." } } }
+}
+
+/// What the service refused, in words the person can act on.
+priv fn spoken_refusal(code: str) -> str {
+    match code {
+        "missing_permissions" => "The ElevenLabs key needs text_to_speech permission. Text status is still available."
+        "quota_exceeded" => "ElevenLabs speech quota is exhausted. Text status is still available."
+        "invalid_api_key" => "ElevenLabs rejected the API key. Text status is still available."
+        "voice_not_found" => "That ElevenLabs voice is unavailable. Choose another voice ID."
+        _ => UNSPOKEN.clone()
+    }
+}
+
+@derive(Eq)
+priv struct Spoken { sound: Vec<u8> = [], last: bool = false }
+
+/// Reads one message of the service.
+priv fn spoken(message: [u8]) -> Spoken fails { Error } {
+    let text = std.text.from_utf8_slice(message) catch { _ => fail Error { message: UNSPOKEN.clone() } }
+    let .Ok(v) = (try std.json.Value.parse(text)) else { fail Error { message: UNSPOKEN.clone() } }
+    if v.get_view("error") is .Some(e) {
+        if e.as_str() is .Some(code) { fail Error { message: spoken_refusal(code) } }
+        if e.as_bool() ?? !e.is_null() { fail Error { message: UNSPOKEN.clone() } }
+    }
+    let out = Spoken { last: if v.get_view("is_final") is .Some(l) { l.as_bool() ?? false } else { false } }
+    if v.get_view("audio") is .Some(a) {
+        let coded = a.as_str() ?? ""
+        let sound = Vec.filled(coded.len() / 4 * 3 + 3, 0u8)
+        let n = std.enc.base64_decode_into(std.bytes.of_str(coded), .Standard, mut sound) catch { _ => fail Error { message: UNSPOKEN.clone() } }
+        sound.truncate(n)
+        out.sound = sound
+        if out.sound.len() % 2 != 0 { fail Error { message: UNSPOKEN.clone() } }
+    }
+    out
+}
+
+priv fn speakable(sentence: str, voice: str) -> bool {
+    if sentence.trim().is_empty() || sentence.char_count() > 320 || voice.is_empty() || voice.len() > 128 { return false }
+    for b in std.bytes.of_str(sentence) { if b < 32 { return false } }
+    for b in std.bytes.of_str(voice) { if !(b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b == '_' || b == '-') { return false } }
+    true
+}
+
+priv fn question(sentence: str, voice: str) -> Vec<str> {
+    let quoted = std.json.Value.Str { value: sentence.clone() }.encode()
+    ["{\"voices\":[\"$voice\"]}", "{\"inputs\":[{\"text\":$quoted,\"voice_id\":\"$voice\",\"new_turn\":true}]}", "{\"close_socket\":true}"]
+}
+
+/// One sentence, who says it and the ElevenLabs key.
+pub struct Line { pub text: str, pub voice: str, pub key: str }
+
+/// Says a sentence and returns when it has been heard, or stops as soon as `stop` is set.
+pub fn speak(endpoint: str, line: Line, stop: std.sync.Atomic<bool>) needs { Socket, std.sys.Clock, std.sys.Process } fails { Error } {
+    if !speakable(line.text, line.voice) { fail Error { message: "Choose a voice and a short status sentence." } }
+    check_url("ElevenLabs", endpoint)?
+    if line.key.is_empty() || !header_text(line.key) { fail Error { message: "An ElevenLabs API key is required." } }
+    let handle = Socket.open(std.bytes.of_str(endpoint), std.bytes.of_str("xi-api-key: ${line.key}\nUser-Agent: ${user_agent()}"), SESSION_TIMEOUT_MS)
+    defer Socket.close(handle)
+    if Socket.status(handle) != SWITCHED { fail Error { message: "ElevenLabs refused the voice connection. Check your key, voice and v4 Turbo access; the text is still here." } }
+    for part in question(line.text, line.voice) {
+        if Socket.send(handle, std.bytes.of_str(part), 0, SEND_TIMEOUT_MS) != 0 { fail Error { message: UNSPOKEN.clone() } }
+    }
+    let out = player()?
+    let end = std.sys.Clock.now() + 30_000_000_000
+    let heard: u64 = 0
+    let result: Result<(), Error> = try {
+        loop {
+            if stop.load(.Relaxed) { break }
+            if std.sys.Clock.now() > end { fail Error { message: UNSPOKEN.clone() } }
+            let length = Socket.receive(handle, 100)
+            if length == TIMED_OUT { continue }
+            if length < 0 { fail Error { message: UNSPOKEN.clone() } }
+            let part = spoken(received(handle, length))?
+            heard += part.sound.len()
+            if heard > LONGEST { fail Error { message: UNSPOKEN.clone() } }
+            if part.sound.len() > 0 { out.write_all(part.sound) catch { _ => fail Error { message: UNSPOKEN.clone() } } }
+            if part.last { break }
+        }
+        out.close_stdin()
+        while !stop.load(.Relaxed) && std.sys.Clock.now() < end {
+            if ((try out.wait_within(50_000_000)).ok() ?? .None) is .Some(_) { break }
+        }
+    }
+    std.sys.IoChild.abort(move out)
+    result?
+}

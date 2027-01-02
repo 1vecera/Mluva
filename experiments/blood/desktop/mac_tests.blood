@@ -1,0 +1,120 @@
+/// The Mac's side, as far as it is words and numbers. `mac.m` itself needs a Mac, a screen and permissions.
+namespace desktop
+
+test "a Mac's keys have their numbers and modifiers" {
+    assert mac_key("F1") == .Some("122:0")
+    assert mac_key("F9") == .Some("101:0")
+    assert mac_key("F20") == .Some("90:0")
+    assert mac_key(cancel_shortcut().key) == .Some("53:6144")
+    for absent in ["F21", "F24", "", "CTRL"] { assert mac_key(absent) is .None }
+}
+
+test "CoreAudio's devices come by name, once, and only with an identifier a recorder can take" {
+    let (microphones, outputs) = mac_devices("input\tBuiltIn\tMacBook Microphone\noutput\tSpeakers\tMacBook Speakers\ninput\tUSB:1\tDesk\ninput\tUSB:2\tDesk\ninput\tUSB:1\tDesk\ninput\t\tNothing\nbroken\n")
+    assert microphones == [
+        Device { target: "USB:1", name: "Desk (USB:1)" }, Device { target: "USB:2", name: "Desk (USB:2)" }
+        Device { target: "BuiltIn", name: "MacBook Microphone" }
+    ]
+    assert outputs == [Device { target: "Speakers", name: "MacBook Speakers" }]
+}
+
+priv const NOTES: str = "/Applications/Notes.app/Contents/MacOS/Notes\tNotes"
+/// Number, process, Accessibility, a password, a field.
+priv fn facts(number: i64, pid: i64, allowed: i64, secret: i64, field: i64) -> ([i64; 5], str) { ([number, pid, allowed, secret, field], NOTES.clone()) }
+
+/// What becomes of "Ahoj 😀" when a recording began at the first of `seen` and its words come at the second, and how often
+/// the paste was pressed. `carets` are the places of the caret, one for each look.
+priv fn pasted(seen: [([i64; 5], str)], same: i32, carets: [i64], copies: bool) -> (Receipt, u64) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    let folder = std.r#test.TempDir.with_prefix("mac")?
+    defer folder.close_quiet()
+    let file = std.sys.AtomicFile.create("${folder.path()}/wl-copy", 0o700)?
+    let filled = try file.write_all(std.bytes.of_str(if copies { "#!/bin/sh\nexec /bin/cat >/dev/null\n" } else { "#!/bin/sh\nexit 1\n" }))
+    std.sys.AtomicFile.commit(move file)?
+    filled?
+    let session = Session { env: std.sys.EnvMap.from([("PATH", folder.path().clone())])? }
+    let presses: u64 = 0
+    let looked: u64 = 0
+    let then = spot_from(seen[0].0, seen[0].1)
+    let receipt = paste_into(session, then, "Ahoj 😀", { => spot_from(seen[1].0, seen[1].1) }, { _now => same }, { =>
+        looked += 1
+        if carets.len == 0 { -1 } else { carets[std.num.min(looked, carets.len) - 1] }
+    }, { => presses += 1; true })
+    (receipt, presses)
+}
+
+test "a Mac pastes once, and only into the very field and window of the start" {
+    if !(std.os.target() is .Linux) { std.test.skip("the clipboard's stand-in is a Linux program"); return }
+    provide { std.sys.Host, std.os.Libc } {
+        let (sure, presses) = pasted([facts(1, 812, 1, 0, 1), facts(2, 812, 1, 0, 1)], 3, [10, 10, 17], true)?
+        assert presses == 1 && sure.outcome() == "pasted" && sure.guidance == "Pasted into Notes."
+        let (unsure, once) = pasted([facts(1, 812, 1, 0, 1), facts(2, 812, 1, 0, 1)], 3, [], true)?
+        assert once == 1 && unsure.outcome() == "paste-unconfirmed"
+        assert unsure.guidance == "Pasted into Notes; Mluva could not confirm it. The text is also on the clipboard."
+        let changed = "Copied. The original field changed, so Mluva did not paste."
+        let untrusted = "Copied. Allow Accessibility to paste automatically."
+        let refused: Vec<(Vec<([i64; 5], str)>, i32, str)> = [
+            ([facts(1, 812, 1, 0, 1), facts(2, 900, 1, 0, 1)], 3, changed.clone()), ([facts(1, 812, 1, 0, 1), facts(2, 812, 1, 0, 1)], 2, changed.clone())
+            ([facts(1, 812, 1, 0, 1), facts(2, 812, 1, 0, 1)], 1, changed.clone()), ([facts(1, 812, 1, 1, 1), facts(2, 812, 1, 0, 1)], 3, changed.clone())
+            ([facts(1, 812, 1, 0, 1), facts(2, 812, 1, 1, 1)], 3, changed.clone()), ([facts(1, 812, 1, 0, 0), facts(2, 812, 1, 0, 1)], 3, changed.clone())
+            ([facts(1, 812, 1, 0, 1), ([0, 0, 0, 0, 0], "")], 3, changed.clone()), ([facts(1, 812, 0, 0, 0), facts(2, 812, 0, 0, 0)], 2, untrusted.clone())
+            ([([0, 0, 0, 0, 0], ""), facts(2, 812, 1, 0, 1)], 3, "Copied. Paste it where you need it.")
+        ]
+        for (seen, same, why) in refused {
+            let (receipt, none) = pasted(seen.clone(), same, [10, 10, 17], true)?
+            assert none == 0 && receipt.outcome() == "copied" && receipt.guidance == why
+        }
+        // What could not be copied is not pasted either: Command+V would insert something else.
+        let (lost, never) = pasted([facts(1, 812, 1, 0, 1), facts(2, 812, 1, 0, 1)], 3, [10, 17], false)?
+        assert never == 0 && lost.outcome() == "ready"
+    }
+}
+
+test "the menu's entries go as lines, with a function key and without stray breaks" {
+    let lines = menu_lines([Entry { title: "mluva · ready" }, Entry { word: "toggle", title: "Dictate", key: "F9" }, Entry {}, Entry { word: "session 0", title: "a\tb\nc", inner: true }])
+    assert lines == "0\t\t0\tmluva · ready\n0\ttoggle\t9\tDictate\n0\t\t0\t\n1\tsession 0\t0\ta b c\n"
+}
+
+test "the recorder stands over the bottom edge of the free part of the screen" {
+    let free: [f32; 4] = [100.0, 70.0, 1000.0, 800.0]
+    assert corner_in(free, "bottom-center", 400.0) == (400.0, 118.0)
+    assert corner_in(free, "bottom-left", 400.0) == (124.0, 118.0)
+    assert corner_in(free, "bottom-right", 400.0) == (676.0, 118.0)
+}
+
+/// Keeps keys through a stand-in for the word `keys` and tells what is heard.
+priv fn heard_from(script: str, wanted: Vec<Shortcut>) -> Vec<str> needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, std.Malformed } {
+    let folder = std.r#test.TempDir.with_prefix("keys")?
+    defer folder.close_quiet()
+    let program = "${folder.path()}/program"
+    let file = std.sys.AtomicFile.create(program, 0o700)?
+    let written = try file.write_all(std.bytes.of_str("#!/bin/sh\n$script\n"))
+    std.sys.AtomicFile.commit(move file)?
+    written?
+    let keys = Shortcuts.new(Session { env: std.sys.EnvMap.from([])?, own: program })?
+    let said = std.sync.Mutex.new<Vec<str>>([])
+    keys.set(wanted)
+    let next = keys.serve_mac(wanted, { event => said.with { mut all => all.push(match event {
+        .Pressed(name) => "pressed $name"
+        .Released(name) => "released $name"
+        .Failed(why) => why.clone()
+        .Bound(list) => "bound ${std.text.join(list.map({ b => "${b.name}=${b.trigger}" }), ",")}"
+    }) } })
+    assert next is .None
+    Shortcuts.release(move keys)
+    std.sync.Mutex.into_inner(move said)
+}
+
+test "presses of a Mac's keys arrive once, a refused key is named, and lost keys go up" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let wanted: Vec<Shortcut> = [recording_shortcut("F9")?, Shortcut { name: "agent", description: "", key: "F22" }]
+        let all = heard_from("[ \"$$*\" = 'keys toggle-recording=101:0' ] || exit 1; printf 'bound\\ttoggle-recording\\npressed\\ttoggle-rec'; printf 'ording\\npressed\\ttoggle-recording\\n'", wanted)?
+        assert all == [
+            "pressed toggle-recording"
+            "F22 is not available on this Mac. Choose another key in Settings → Recording."
+            "bound toggle-recording=F9"
+            "released toggle-recording"
+            "Global shortcuts ended."
+            "bound "
+        ]
+    }
+}

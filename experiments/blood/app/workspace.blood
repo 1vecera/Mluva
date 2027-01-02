@@ -1,0 +1,427 @@
+/// The conversation page: its title, its text, and the live words while recording.
+namespace mluva.workspace
+
+pub struct State {
+    /// Empty for a new conversation.
+    pub open: mluva.desk.Conversation = mluva.desk.Conversation {}
+    /// The text in view: the original, or the saved reply `at - 1`.
+    pub editor: mluva.editor.State = mluva.editor.State {}
+    pub at: u64 = 0
+    /// The state of the text that the desk has, and when it was last changed here.
+    saved: u64 = 0
+    changed: u64 = 0
+    pub changed_ns: u64 = 0
+    pub keeping: Keeping = .Nothing
+    /// The title while it is being changed, and when the last letter of it came.
+    pub title: Option<str> = .None
+    title_ns: u64 = 0
+    /// Whether the conversation's actions are folded out.
+    pub actions: bool = false
+    /// The conversation that is about to be merged or deleted, with what is looked for and chosen.
+    pub asked: Question = .Nothing
+    pub targets: Vec<mluva.desk.Row> = []
+    pub pictures: mluva.diagram.State = mluva.diagram.State {}
+    /// The words as they come, and whether the person looks at them or at a saved conversation meanwhile.
+    pub heard: mluva.editor.State = mluva.editor.listening()
+    pub watching: bool = true
+    pub take: u64 = 0
+    pace: Vec<words.PaceSample> = []
+    /// The conversation that is being continued, and its text before this recording.
+    base: str = ""
+    base_text: str = ""
+}
+
+/// Whether a recording is under way.
+pub fn busy(p: mluva.overlay.Phase) -> bool { !(p is .Idle | .Failed) }
+
+/// How the last edit fares.
+@derive(Copy, Eq)
+pub enum Keeping { Nothing, Saving, Saved, Failed }
+
+/// A question that lies over the window.
+pub enum Question {
+    Nothing
+    Merge { id: str, title: str, query: str, into: str }
+    Delete { id: str, title: str }
+}
+
+pub enum Msg {
+    Edit(mluva.editor.Msg)
+    Hear(mluva.editor.Msg)
+    /// Shows the original or one of the saved replies.
+    Turn(u64)
+    EditTitle
+    TitleText(str)
+    TitleDone(bool)
+    Continue
+    CopyPath
+    Copy
+    Save
+    Actions
+    /// Asks about a conversation, which need not be the open one.
+    Merge { id: str, title: str }
+    Delete { id: str, title: str }
+    FindTarget(str)
+    Choose(str)
+    MergeNow
+    DeleteNow
+    CloseSheet
+    StaySheet
+}
+
+/// Edits are saved when the typing has paused for this long.
+priv const PAUSE_NS: u64 = 500_000_000
+
+/// Where the field for the title is in the main window.
+priv fn title_place() -> ui.Id { ui.key("main").child("window").child("frame").child("body").child("page").child("content").child("workspace").child("workspace").child("heading").child("title-edit") }
+
+priv fn sheet_place(which: str, name: str) -> ui.Id { ui.key("main").child("window").child("workspace-sheet").child(which).child("sheet").child(name) }
+
+/// Which saved reply is in view; none for the original.
+priv fn State.reply(s: State) -> Option<i64> { if s.at > 0 && s.at <= s.open.replies.len() { .Some(s.open.replies[s.at - 1].identifier) } else { .None } }
+
+/// The text that belongs to place `at`, as it was last saved.
+priv fn State.text_at(s: State, at: u64) -> str { if at > 0 && at <= s.open.replies.len() { s.open.replies[at - 1].text.clone() } else { s.open.text.clone() } }
+
+/// Hands the edited text to the desk once the typing pauses, or at once with `now`.
+pub fn State.save(mut s: State, now_ns: u64, now: bool, mut asks: Vec<mluva.window.Ask>) {
+    if s.title_ns > 0 && (now || now_ns >= s.title_ns + PAUSE_NS) { s.keep_title(mut asks) }
+    if s.changed_ns == 0 || (!now && now_ns < s.changed_ns + PAUSE_NS) { return }
+    s.changed_ns = 0
+    s.saved = s.editor.revision()
+    let text = s.editor.words()
+    if s.at > 0 && s.at <= s.open.replies.len() { s.open.replies[s.at - 1].text = text.clone() } else { s.open.text = text.clone() }
+    asks.push(.Library(.SaveText { id: s.open.id.clone(), text, reply: s.reply() }))
+}
+
+/// Saves the title that is being typed. An empty one keeps what was there.
+priv fn State.keep_title(mut s: State, mut asks: Vec<mluva.window.Ask>) {
+    s.title_ns = 0
+    let .Some(typed) = s.title else { return }
+    let title = typed.trim().clone()
+    if title.is_empty() || title == s.open.title { return }
+    s.open.title = title.clone()
+    s.keeping = .Saved
+    asks.push(.Library(.Rename { id: s.open.id.clone(), title }))
+}
+
+/// Notes an edit, and passes on what the editor wants from the clipboard.
+priv fn State.after_edit(mut s: State, now_ns: u64, mut asks: Vec<mluva.window.Ask>) {
+    let revision = s.editor.revision()
+    if revision != s.changed && revision != s.saved && !s.open.id.is_empty() {
+        s.changed_ns = now_ns
+        s.keeping = .Saving
+    }
+    s.changed = revision
+    clipboard(mut s.editor, mut asks)
+}
+
+/// Passes on what an editor put on the clipboard or wants from it.
+pub fn clipboard(mut e: mluva.editor.State, mut asks: Vec<mluva.window.Ask>) {
+    if e.take_copy() is .Some(text) { asks.push(.Copy { text: text.clone(), said: "Copied." }) }
+    if e.take_chosen() is .Some(text) { asks.push(.Mark(text.clone())) }
+    if e.take_paste() is .Some(board) { asks.push(.Paste(board)) }
+}
+
+pub fn State.paste(mut s: State, text: str, now_ns: u64, mut asks: Vec<mluva.window.Ask>) {
+    s.editor.paste(text)
+    s.after_edit(now_ns, mut asks)
+}
+
+/// Shows a conversation, at its newest text. The one that is open keeps its cursor and any newer edit.
+pub fn State.show(mut s: State, move c: mluva.desk.Conversation) {
+    let same = c.id == s.open.id && !c.id.is_empty()
+    let grew = c.replies.len() != s.open.replies.len()
+    s.open = move c
+    if same && !grew { s.editor.follow(s.text_at(s.at)) } else {
+        s.at = s.open.replies.len()
+        s.load()
+    }
+    s.settle()
+    if same { return }
+    s.keeping = .Nothing
+    s.title = .None
+    s.title_ns = 0
+    s.actions = false
+    s.asked = .Nothing
+}
+
+/// Puts the chosen text into the editor.
+priv fn State.load(mut s: State) {
+    s.editor.open(s.text_at(s.at))
+    s.editor.to_end()
+}
+
+/// What the editor holds now is what the desk has.
+priv fn State.settle(mut s: State) {
+    s.saved = s.editor.revision()
+    s.changed = s.saved
+    s.changed_ns = 0
+    s.pictures.clear()
+}
+
+/// Whether the live words are on the page instead of a saved conversation.
+pub fn State.live(s: State, phase: mluva.overlay.Phase) -> bool { s.watching && busy(phase) }
+
+priv const PACE_MS: f64 = 4_000.0
+priv const HORIZON_S: f64 = 1.05
+priv const LOOK_AHEAD: f64 = 2.0
+
+/// Takes in the newest words. A recording that begins turns the page to them.
+pub fn State.listen(mut s: State, live: mluva.engine.Shown, begins: bool, now_ns: u64) {
+    if begins {
+        s.watching = true
+        s.take += 1
+        s.pace = []
+        s.heard = mluva.editor.State { place: s.heard.place, cell: s.heard.cell, awake: s.heard.awake, live: true }
+    }
+    if !busy(live.phase) { return }
+    if live.conversation.len() > 0 && live.conversation == s.open.id { s.base = s.open.id.clone(); s.base_text = s.open.text.clone() }
+    let text = s.live_text(live)
+    if text == s.heard.words() { return }
+    let now = now_ns.to_f64() / 1_000_000.0
+    let said = text.char_count().to_f64()
+    s.pace = s.pace.filter({ p => p.milliseconds > now - PACE_MS })
+    let most = if s.pace.is_empty() { said } else { std.num.max(s.pace[s.pace.len() - 1].characters, said) }
+    s.pace.push(words.PaceSample { milliseconds: now, characters: most })
+    s.heard.hear(text, words.forecast(s.pace, s.heard.columns().to_f64(), s.heard.fill(), HORIZON_S, LOOK_AHEAD).to_f32())
+}
+
+/// What the page shows while recording: the words so far, after the text that is being continued.
+priv fn State.live_text(s: State, live: mluva.engine.Shown) -> str {
+    if live.conversation.is_empty() || live.conversation != s.base {
+        if live.preview.len() > 0 { return live.preview.clone() }
+        return match live.phase { .Preparing => "Preparing recognition…", .Recording => "Waiting for speech…", _ => s.heard.words() }
+    }
+    let earlier = s.base_text.trim_end()
+    if live.preview.is_empty() { earlier.clone() } else { "$earlier\n\n${live.preview}" }
+}
+
+priv fn heading(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, secret: bool, busy: bool, narrow: bool) {
+    v.row("heading", ui.Box { gap: 4.0, align: .Center, min_h: 32.0 }) { mut v =>
+        if s.title is .Some(typed) {
+            mluva.look.field(mut v, l, "title-edit", "Conversation title", typed, .Fill, { move t => .TitleText(move t) })
+            v.key(.Enter, ui.Mods {}, .TitleDone(true))
+            v.key(.Escape, ui.Mods {}, .TitleDone(false))
+            mluva.look.icon_button(mut v, l, "title-close", mluva.icon.CLOSE, "Close title editor", false, .TitleDone(true))
+        } else if s.open.id.is_empty() || secret {
+            mluva.look.heading(mut v, l, "title", if s.open.title.is_empty() { "New conversation" } else { s.open.title }, .Strong)
+        } else {
+            let st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear()), color: .Some(l.c.ink), hover_bg: .Some(l.wash(0.065)), radius: mluva.look.RADIUS, pad: ui.Insets.xy(8.0, 4.0)
+                font: mluva.look.font(15.5, mluva.look.BOLD), text_align: .Some(.Left), ..ui.Style.plain()
+            })
+            v.button_box("title", s.open.title, .Fill, .Fixed(30.0), st, .EditTitle)
+            v.describe_click_label("Rename conversation")
+            if s.open.dictation && !busy {
+                if narrow { mluva.look.icon_button(mut v, l, "continue", mluva.icon.MIC, "Continue recording", false, .Continue) } else { mluva.look.button(mut v, l, "continue", "Continue recording", .Plain, .Continue) }
+            }
+            if narrow { mluva.look.icon_button(mut v, l, "path", mluva.icon.DOWNLOAD, "Copy as path", false, .CopyPath) } else { mluva.look.button(mut v, l, "path", "Copy as path", .Plain, .CopyPath) }
+            if !busy { mluva.look.icon_button(mut v, l, "more", mluva.icon.MORE, "Conversation actions", s.actions, .Actions) }
+        }
+    }
+    if s.actions && !busy && !secret {
+        v.row("actions", ui.Box { gap: 4.0, justify: .End }) { mut v =>
+            mluva.look.button(mut v, l, "rename", "Rename", .Plain, .EditTitle)
+            if s.open.dictation { mluva.look.button(mut v, l, "merge", "Merge with…", .Plain, .Merge { id: s.open.id.clone(), title: s.open.title.clone() }) }
+            mluva.look.icon_text_button(mut v, l, "delete", mluva.icon.TRASH, "Delete…", .Danger, .Delete { id: s.open.id.clone(), title: s.open.title.clone() })
+        }
+    }
+}
+
+/// The name of the text in view, the way to the others, and Copy.
+priv fn document_head(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+    v.row("document", ui.Box { gap: 4.0, align: .Center, h: .Fixed(30.0) }) { mut v =>
+        if s.open.replies.is_empty() { mluva.look.line(mut v, l, "name", " Original", .Strong) } else {
+            for i in 0..s.open.replies.len() + 1 {
+                v.row_at("text", i, ui.Box { w: .Hug }) { mut v => mluva.look.button(mut v, l, "name", s.name_of(i), if i == s.at { .Primary } else { .Plain }, .Turn(i)) }
+            }
+        }
+        v.space()
+        mluva.look.icon_button(mut v, l, "copy", mluva.icon.COPY, "Copy ${s.name_of(s.at).lower()}", false, .Copy)
+    }
+    if s.at > 0 && s.at <= s.open.replies.len() {
+        let asked = s.open.replies[s.at - 1].instruction
+        if !asked.is_empty() { mluva.look.text(mut v, l, "instruction", asked, .Quiet) }
+    }
+}
+
+priv fn State.name_of(s: State, at: u64) -> str {
+    if at == 0 || at > s.open.replies.len() { return "Original" }
+    if s.open.replies[at - 1].model == store.MERGE_MODEL { return "Merged text" }
+    let rewrites = s.open.replies.filter({ r => r.model != store.MERGE_MODEL }).len()
+    if rewrites < 2 { "Rewrite" } else { "Rewrite ${s.open.replies.view_of()[0..at].to_vec().filter({ r => r.model != store.MERGE_MODEL }).len()}" }
+}
+
+/// The questions that lie over the window: which conversation to merge with, and whether to delete this one.
+pub fn sheets(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+    match s.asked {
+        .Nothing => ()
+        .Merge { title, query, into, .. } => mluva.look.sheet(mut v, l, "merge", .CloseSheet, .StaySheet) { mut v =>
+            mluva.look.heading(mut v, l, "title", "Merge conversations", .Title)
+            mluva.look.text(mut v, l, "about", "Choose the chat to keep. “$title” is added after it, using its title. Originals and saved rewrites are kept. This cannot be undone.", .Small)
+            mluva.look.field(mut v, l, "query", "Find a conversation", query, .Fill, { move t => .FindTarget(move t) })
+            v.key(.Escape, ui.Mods {}, .CloseSheet)
+            v.scroll("targets", ui.Box { h: .Fill, max_h: 320.0, gap: 2.0 }) { mut v =>
+                for i in 0..s.targets.len() {
+                    let row = s.targets[i]
+                    let on = row.id == into
+                    let st = v.style(ui.Style { bg: .Some(if on { l.c.action.with_alpha(0.14) } else { ui.Color.clear() }), hover_bg: .Some(l.wash(0.065)), radius: mluva.look.RADIUS, pad: ui.Insets.xy(10.0, 6.0), ..ui.Style.plain() })
+                    v.col(row.id, ui.Box { style: st, gap: 1.0 }) { mut v =>
+                        v.on_click(.Choose(row.id.clone()))
+                        v.describe_label(row.title)
+                        mluva.look.clipped(mut v, l, "title", row.title, if on { .Action } else { .Body })
+                        mluva.look.clipped(mut v, l, "when", row.when, .Small)
+                    }
+                }
+                if s.targets.is_empty() { mluva.look.text(mut v, l, "none", "No other matching conversations", .Quiet) }
+            }
+            v.row("answer", ui.Box { gap: 4.0, justify: .End }) { mut v =>
+                mluva.look.button(mut v, l, "keep", "Cancel", .Plain, .CloseSheet)
+                if !into.is_empty() { mluva.look.button(mut v, l, "merge", "Merge", .Primary, .MergeNow) }
+            }
+        }
+        .Delete { title, .. } => mluva.look.sheet(mut v, l, "delete", .CloseSheet, .StaySheet) { mut v =>
+            mluva.look.heading(mut v, l, "title", "Delete conversation?", .Title)
+            mluva.look.text(mut v, l, "about", "“$title” and all its originals, saved rewrites and retained recordings will be permanently deleted.", .Body)
+            v.key(.Escape, ui.Mods {}, .CloseSheet)
+            v.row("answer", ui.Box { gap: 4.0, justify: .End }) { mut v =>
+                mluva.look.button(mut v, l, "keep", "Cancel", .Plain, .CloseSheet)
+                mluva.look.button(mut v, l, "delete", "Delete", .Danger, .DeleteNow)
+            }
+        }
+    }
+}
+
+priv fn welcome(mut v: ui.View<Msg>, l: mluva.look.Look) {
+    v.col("empty", ui.Box { gap: 10.0, h: .Fill, pad: ui.Insets { left: 0.0, top: 24.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        mluva.icon.draw(mut v, "mark", mluva.icon.MARK, 40.0, l.c.action)
+        mluva.look.heading(mut v, l, "title", "Your words, ready to use", .Title)
+        mluva.look.text(mut v, l, "one", "Dictate, then send your words where they belong.", .Quiet)
+        mluva.look.text(mut v, l, "two", "Use Dictate to agent to send to the selected session, or Dictate to paste into your app.", .Quiet)
+    }
+}
+
+/// The words as they are recognised, with the light and the time above them.
+priv fn listening(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, live: mluva.engine.Shown, now_ns: u64) {
+    let more = live.conversation.len() > 0
+    v.row("live-head", ui.Box { gap: 8.0, align: .Center, h: .Fixed(32.0) }) { mut v =>
+        mluva.overlay.light(mut v, live.phase, l.calm, if live.phase is .Recording | .Failed { l.c.danger } else { l.c.action })
+        mluva.look.line(mut v, l, "status", mluva.overlay.status(live.phase), .Quiet)
+        v.space()
+        let time = mluva.overlay.clock(now_ns - std.num.min(live.started_ns, now_ns))
+        if live.phase is .Recording { mluva.look.line(mut v, l, "time", if more { "Continuing · $time" } else { time }, .Small) } else if more && live.phase is .Preparing { mluva.look.line(mut v, l, "time", "Continuing…", .Small) }
+    }
+    v.scope("heard", .Hear) { mut v => mluva.editor.draw_live(mut v, l, s.heard, s.take, "") }
+}
+
+pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, live: mluva.engine.Shown, incognito: bool, narrow: bool, now_ns: u64) {
+    let busy = busy(live.phase)
+    v.col("workspace", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+        if s.live(live.phase) {
+            listening(mut v, l, s, live, now_ns)
+        } else if s.open.id.is_empty() && s.editor.words().is_empty() {
+            welcome(mut v, l)
+        } else {
+            heading(mut v, l, s, incognito, busy, narrow)
+            document_head(mut v, l, s)
+            v.scope("editor", .Edit) { mut v => mluva.editor.draw(mut v, l, s.editor, "This conversation has no text.") }
+            mluva.diagram.draw(mut v, l, s.pictures, s.editor.width(), 360.0)
+        }
+        mluva.look.text(mut v, l, "notice", s.told(s.live(live.phase), incognito), .Small)
+    }
+}
+
+/// The line under the text: what happens with it.
+priv fn State.told(s: State, live: bool, incognito: bool) -> str {
+    if live { return if incognito { "Incognito: this dictation is not saved." } else { "Text is delivered automatically when you stop." } }
+    if s.open.id.is_empty() {
+        if !s.open.text.is_empty() { return if incognito { "Incognito: this dictation is not saved." } else { "This conversation is not saved." } }
+        return if incognito { "Incognito: this dictation is not saved." } else { "Text is delivered automatically when you stop." }
+    }
+    match s.keeping {
+        .Nothing => "Edits save automatically."
+        .Saving => "Saving…"
+        .Saved => "Saved automatically"
+        .Failed => "Could not save yet. Retrying automatically; keep Mluva open or copy your text."
+    }
+}
+
+pub fn update(mut s: State, move m: Msg, now_ns: u64, mut asks: Vec<mluva.window.Ask>) {
+    match move m {
+        .Edit(e) => {
+            mluva.editor.update(mut s.editor, move e)
+            s.after_edit(now_ns, mut asks)
+        }
+        .Hear(e) => {
+            mluva.editor.update(mut s.heard, move e)
+            clipboard(mut s.heard, mut asks)
+        }
+        .Turn(at) => {
+            s.save(now_ns, true, mut asks)
+            s.at = at
+            s.load()
+            s.settle()
+        }
+        .EditTitle => {
+            s.title = .Some(s.open.title.clone())
+            s.actions = false
+            asks.push(.Focus(title_place()))
+        }
+        .TitleText(t) => {
+            s.title = .Some(move t)
+            s.title_ns = now_ns
+            s.keeping = .Saving
+        }
+        .TitleDone(keep) => {
+            if keep { s.keep_title(mut asks) } else if s.title_ns > 0 { s.keeping = .Nothing }
+            s.title = .None
+            s.title_ns = 0
+        }
+        .Copy => asks.push(.Copy { text: s.editor.words(), said: "Copied. Paste in the target application." })
+        .Save => s.save(now_ns, true, mut asks)
+        .Continue => {
+            s.save(now_ns, true, mut asks)
+            asks.push(.Continue(s.open.id.clone()))
+        }
+        .Actions => s.actions = !s.actions
+        .Merge { id, title } => {
+            s.save(now_ns, true, mut asks)
+            s.actions = false
+            s.targets = []
+            asks.push(.Library(.Targets { id: id.clone(), query: "" }))
+            s.asked = .Merge { id, title, query: "", into: "" }
+            asks.push(.Focus(sheet_place("merge", "query")))
+        }
+        .FindTarget(typed) => if s.asked is .Merge { id, title, .. } {
+            asks.push(.Library(.Targets { id: id.clone(), query: typed.clone() }))
+            s.asked = .Merge { id: id.clone(), title: title.clone(), query: move typed, into: "" }
+        }
+        .Choose(into) => if s.asked is .Merge { id, title, query, .. } { s.asked = .Merge { id: id.clone(), title: title.clone(), query: query.clone(), into: move into } }
+        .MergeNow => {
+            if s.asked is .Merge { id, into, .. } && !into.is_empty() {
+                s.save(now_ns, true, mut asks)
+                asks.push(.Library(.Merge { into: into.clone(), from: id.clone() }))
+            }
+            s.asked = .Nothing
+        }
+        .Delete { id, title } => {
+            s.actions = false
+            s.asked = .Delete { id, title }
+        }
+        .DeleteNow => {
+            if s.asked is .Delete { id, .. } {
+                // What is typed into a conversation that goes has nowhere to be saved.
+                if id == s.open.id { s.changed_ns = 0; s.title_ns = 0 }
+                asks.push(.Library(.Delete(id.clone())))
+            }
+            s.asked = .Nothing
+        }
+        .StaySheet => {}
+        .CloseSheet => s.asked = .Nothing
+        .CopyPath => {
+            s.save(now_ns, true, mut asks)
+            asks.push(.Library(.NotePath(s.open.id.clone())))
+        }
+    }
+}

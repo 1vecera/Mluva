@@ -1,0 +1,514 @@
+/// The worker of the account: it owns a connection to the history, signs in and out and keeps the shared notes the same.
+namespace account
+
+/// Where the worker keeps and finds things. Made on the main thread.
+pub struct Home {
+    /// The history database.
+    pub history: str
+    pub origin: str = "https://mluva.danielvecera.com"
+    /// Whether the app starts in Incognito.
+    pub secret: bool = false
+    pub programs: Programs = Programs {}
+    /// This program, which the sign-in window starts with the address it returned to, and the search path.
+    pub program: str = ""
+    pub path: str = ""
+}
+
+/// The home of the running app. `MLUVA_ACCOUNT_ORIGIN` names another server.
+pub fn Home.of(p: store.Paths, secret: bool, program: str) -> Home needs { std.sys.Env } {
+    let h = Home { history: p.history_file(), secret, program: program.clone(), path: std.sys.Env.var("PATH") ?? "" }
+    if std.sys.Env.var("MLUVA_ACCOUNT_ORIGIN") is .Some(other) { h.origin = other.clone() }
+    h
+}
+
+/// The public addresses of the account, kept beside the history while this device is signed in. Without this file a
+/// sign-in that is still in the keyring is not used.
+priv fn Home.cache(h: Home) -> str { std.path.join(std.path.parent(h.history) ?? "", "account-host.json") }
+
+/// Another device of the same account.
+pub struct Device { pub id: str, pub name: str, pub online: bool }
+
+/// Work for the worker, one after another.
+pub enum Order {
+    SignIn
+    /// The address the browser came back with, and what to call this device.
+    Callback { uri: str, name: str }
+    Share(str)
+    Sync
+    Choices(store.SyncChoices)
+    Rename(str)
+    Remove(str)
+    /// The person's choice after a conflict: the account's version, or the one here.
+    UseTheirs(store.Note)
+    KeepMine(store.Note)
+    /// These two end what runs; `at` is the number that `Shared.interrupt` returned.
+    SignOut { at: u64 }
+    Private { on: bool, at: u64 }
+    /// From the live connection.
+    Devices
+    Gone(str)
+    Revoked(u64)
+}
+
+/// What the page should know.
+pub enum Word {
+    Status(str)
+    /// The sign-in could begin or failed; the button works again.
+    Ready
+    /// The sign-in is in the person's own browser, from which the address may have to be pasted; or that is over.
+    ByHand(bool)
+    Connected(store.SyncChoices)
+    /// `clean` is false when downloaded notes could not be removed and signing out has to be tried again.
+    SignedOut { clean: bool }
+    Devices { name: str, others: Vec<Device> }
+    Conflict { theirs: store.Note, mine: str }
+    Settled(str)
+    /// The history changed. `id` is the conversation that was replaced; empty when one went away.
+    Changed { id: str }
+    /// A new recording was saved, with the recogniser's words.
+    Recorded(str)
+    Heard(Heard)
+}
+
+/// What the page, the worker and the live connection share.
+pub struct Shared {
+    pub orders: std.sync.Channel<Order>
+    pub words: std.sync.Channel<Word>
+    /// The conversation that has edits which are not saved yet; it is not replaced meanwhile.
+    pub unsaved: std.sync.Mutex<str>
+    priv calls: std.sync.Channel<u64>
+    priv lines: std.sync.Channel<Line>
+    priv epoch: std.sync.Atomic<u64>
+    priv session: std.sync.Mutex<Option<Session>>
+}
+
+pub fn Shared.new() -> Shared {
+    Shared {
+        orders: std.sync.Channel.unbounded<Order>(), words: std.sync.Channel.unbounded<Word>(), unsaved: std.sync.Mutex.new("")
+        calls: std.sync.Channel.unbounded<u64>(), lines: std.sync.Channel.new<Line>(WAITING), epoch: std.sync.Atomic.new(0u64)
+        session: std.sync.Mutex.new<Option<Session>>(.None)
+    }
+}
+
+/// Ends requests that run and the live connection at once. Send the order that follows with the number it returns.
+pub fn Shared.interrupt(a: Shared) -> u64 { a.epoch.fetch_add(1, .AcqRel) + 1 }
+
+/// Ends `run` and `listen`.
+pub fn Shared.close(a: Shared) {
+    let _ = a.interrupt()
+    a.orders.close()
+    a.calls.close()
+}
+
+pub fn Shared.release(move a: Shared) {
+    let Shared { orders, words, unsaved, calls, lines, session, .. } = move a
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move words)
+    std.sync.Channel.release(move calls)
+    std.sync.Channel.release(move lines)
+    let _ = std.sync.Mutex.into_inner(move unsaved)
+    let _ = std.sync.Mutex.into_inner(move session)
+}
+
+priv fn say(a: Shared, bell: std.os.Fd, move w: Word) needs { std.os.Libc } {
+    let _ = a.words.send(move w)
+    let _ = try std.os.write_all(bell, [1])
+}
+
+/// The time between two looks at the account, and how long the keyring may ask the person.
+priv const PAUSE_NS: u64 = 3_000_000_000
+priv const KEYRING_NS: u64 = 60_000_000_000
+
+/// What the worker knows between two orders.
+linear struct Worker {
+    home: Home
+    /// The window in which the person signs in.
+    window: Option<std.sys.IoChild> = .None
+    /// The last interruption it has dealt with.
+    at: u64 = 0
+    secret: bool
+    /// The records of the account that is or was last signed in; `.None` once they are cleaned up.
+    ledger: Option<store.AccountLedger> = .None
+    login: Option<Login> = .None
+    /// The renewal that the keyring has.
+    remembered: str = ""
+    connected: bool = false
+    choices: store.SyncChoices = store.SyncChoices {}
+    /// Conversations that are not new any more, and recordings the page was told about.
+    known: Set<str> = Set.new()
+    seen: Set<str> = Set.new()
+    due: u64 = 0
+}
+
+/// Works until `Shared.close`.
+pub fn run(home: Home, a: Shared, bell: std.os.Fd) needs { std.os.Libc, speech.Socket, Wire, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let h = match try store.History.open(home.history) {
+        .Ok(open) => move open
+        .Err(e) => {
+            say(a, bell, .Status(e.text()))
+            while (try a.orders.recv()) is .Ok(_) { say(a, bell, .Status(e.text())) }
+            return
+        }
+    }
+    let w = Worker { secret: home.secret, home: home.clone() }
+    // A window of a run that crashed is gone, but its folder is not.
+    forget_folder(home.window_folder())
+    w.restore(mut h, a, bell)
+    loop {
+        let now = std.sys.Clock.now()
+        let wait: u64 = if !w.connected || w.secret { 60_000_000_000 } else if w.due > now { w.due - now } else { 1 }
+        if w.window.is_some() { wait = std.num.min(wait, 300_000_000) }
+        let next = a.orders.recv_timeout(wait)
+        match next {
+            .Ok(order) => { w.obey(mut h, a, bell, order.clone()); if a.orders.len() > 0 { continue } }
+            .Err(.Timeout) => ()
+            .Err(.Closed) => break
+        }
+        w.watch_window(a, bell)
+        if w.connected && !w.secret && std.sys.Clock.now() >= w.due {
+            if (try w.sync(mut h, a, bell)) is .Err(e) && !w.halt(a).on() { say(a, bell, .Status(e.message.clone())) }
+            let _ = w.remember(a)
+            w.due = std.sys.Clock.now() + PAUSE_NS
+        }
+    }
+    w.close_window(a, bell)
+    let Worker { window, .. } = move w
+    if move window is .Some(left) { std.sys.IoChild.abort(move left) }
+    store.History.close(move h)
+}
+
+priv fn Worker.halt(w: Worker, a: Shared) -> Halt { Halt { now: a.epoch, at: w.at } }
+
+/// Runs `T` on the history and turns its failure into a sentence for the person.
+priv fn kept<T>(move r: Result<T, store.Error>) -> T fails { Trouble } {
+    match move r { .Ok(v) => move v, .Err(e) => fail Trouble { status: 0, message: e.text() } }
+}
+
+priv fn Worker.obey(mut w: Worker, mut h: store.History, a: Shared, bell: std.os.Fd, move order: Order)
+needs { std.os.Libc, speech.Socket, Wire, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let done: Result<(), Trouble> = try {
+        match move order {
+            .SignIn => w.sign_in(a, bell)?
+            .Callback { uri, name } => w.come_back(mut h, a, bell, uri, name)?
+            .Share(id) => w.share(mut h, id)?
+            .Sync => w.due = 0
+            .Choices(c) => {
+                w.choices = c.clone()
+                if w.ledger is .Some(l) && w.connected { kept(try l.save_choices(mut h, c))? }
+            }
+            .Rename(name) => {
+                if w.connected && !w.secret {
+                    w.register(a, name)?
+                    say(a, bell, .Status("Device name saved."))
+                }
+            }
+            .Remove(id) => if w.connected && !w.secret {
+                let _ = api(a, "DELETE", "/devices/$id", "", w.halt(a))?
+                w.devices(a, bell)
+            }
+            .UseTheirs(note) => if w.ledger is .Some(l) {
+                kept(try l.apply(mut h, note))?
+                w.meet(note)
+                say(a, bell, .Settled(note.id.clone()))
+                say(a, bell, .Changed { id: note.id.clone() })
+            }
+            .KeepMine(note) => if w.ledger is .Some(l) {
+                kept(try l.acknowledge(mut h, note))?
+                say(a, bell, .Settled(note.id.clone()))
+                w.due = 0
+            }
+            .SignOut { at } => { w.at = std.num.max(w.at, at); w.disconnect(mut h, a, bell) }
+            .Private { on, at } => { w.at = std.num.max(w.at, at); w.privacy(mut h, a, bell, on) }
+            .Devices => if w.connected && !w.secret { w.devices(a, bell) }
+            .Gone(id) => {
+                if w.ledger is .Some(l) && w.connected && !w.secret {
+                    kept(try l.delete(mut h, id))?
+                    say(a, bell, .Changed { id: "" })
+                }
+                w.due = 0
+            }
+            .Revoked(at) => if at == w.at { w.at = a.interrupt(); w.disconnect(mut h, a, bell) }
+        }
+    }
+    if done is .Err(e) { if !w.halt(a).on() { say(a, bell, .Status(e.message.clone())) } }
+}
+
+/// Signs in again after a restart, when this device was signed in.
+priv fn Worker.restore(mut w: Worker, mut h: store.History, a: Shared, bell: std.os.Fd)
+needs { std.os.Libc, speech.Socket, Wire, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if w.secret { return }
+    let text = std.sys.Fs.read_text(w.home.cache()) catch { _ => return }
+    let config = std.json.decode<Config>(text) catch { _ => return }
+    if (try config.check(w.home.origin)) is .Err(_) { return }
+    let .Some(found) = ask_keyring(w.home.programs.keyring_command(.Lookup, config.origin), "", KEYRING_NS, .Some(w.halt(a))) else { return }
+    let auth = std.json.decode<Auth>(found) catch { _ => return }
+    if auth.owner.is_empty() || !plain_id(auth.device_id) { return }
+    w.remembered = auth.refresh_token.clone()
+    if (try w.activate(mut h, a, bell, Session { config, auth })) is .Err(e) { say(a, bell, .Status(e.message.clone())) }
+}
+
+/// An identifier that can stand in an address.
+priv fn plain_id(id: str) -> bool { (try std.Uuid.parse(id)).is_ok() }
+
+priv fn Worker.sign_in(mut w: Worker, a: Shared, bell: std.os.Fd) needs { std.os.Libc, speech.Socket, Wire, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Trouble } {
+    if w.secret { return }
+    say(a, bell, .Status("Opening secure sign-in in your browser…"))
+    defer say(a, bell, .Ready)
+    let login = Login.new(Config.load(w.home.origin, w.halt(a))?)?
+    w.close_window(a, bell)
+    let command = (try w.home.window_command(login.url)).ok() ?? .None
+    if command is .Some(c) { if open_window(c) is .Some(child) { w.hold(move child) } }
+    let opened = w.window.is_some() || show(w.home.programs.browser_command(login.url))
+    w.login = .Some(login)
+    let by_hand = opened && w.window.is_none()
+    say(a, bell, .ByHand(by_hand))
+    say(a, bell, .Status(if by_hand { "Finish signing in in your browser, then paste the address it returns to." } else if opened { "Finish signing in in your browser, then allow it to open Mluva." } else { "Could not open the sign-in browser. Check your default browser." }))
+}
+
+/// Starts the browser. A command that still runs after two seconds is one that stays open.
+priv fn show(command: std.sys.Command) -> bool needs { std.sys.Process } {
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch { _ => return false }
+    match (try child.wait_within(2_000_000_000)) {
+        .Ok(.None) => match std.sys.IoChild.detach(move child) {
+            .Ok(_) => true
+            .Err(std.sys.IoDetachError { child: left, .. }) => { std.sys.IoChild.abort(move left); true }
+        }
+        // Not `abort`, which would end the whole group and with it the browser that was just started.
+        .Ok(.Some(_)) => (try std.sys.IoChild.wait(move child)) == .Ok(.Code { code: 0 })
+        .Err(_) => { std.sys.IoChild.abort(move child); false }
+    }
+}
+
+priv fn Worker.come_back(mut w: Worker, mut h: store.History, a: Shared, bell: std.os.Fd, uri: str, name: str)
+needs { std.os.Libc, speech.Socket, Wire, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Trouble } {
+    let .Some(login) = std.mem.take(mut w.login) else { fail Trouble { status: 0, message: "Start sign-in from Mluva before returning from the browser." } }
+    w.close_window(a, bell)
+    if w.secret { return }
+    let session = login.finish(uri, w.halt(a))?
+    a.session.with { mut s => s = .Some(session.clone()) }
+    errdefer if !w.connected { a.session.with { mut s => s = .None } }
+    w.register(a, name)?
+    // The token may have been renewed by now.
+    w.activate(mut h, a, bell, a.current()?)?
+    if !w.remember(a) { fail Trouble { status: 503, message: "Keyring unavailable. This sign-in lasts until Mluva closes." } }
+}
+
+/// Puts the sign-in into the keyring, and again when the server has given it another renewal. False when that failed.
+priv fn Worker.remember(mut w: Worker, a: Shared) -> bool needs { std.sys.Clock, std.sys.Process } {
+    let s = a.current() catch { _ => return true }
+    if s.auth.refresh_token == w.remembered { return true }
+    w.remembered = s.auth.refresh_token.clone()
+    ask_keyring(w.home.programs.keyring_command(.Store, s.config.origin), std.json.encode(s.auth), KEYRING_NS, .Some(w.halt(a))).is_some()
+}
+
+/// Tells the account what this device is called.
+priv fn Worker.register(w: Worker, a: Shared, name: str) needs { speech.Socket, Wire, std.sys.Clock } fails { Trouble } {
+    let s = fresh(a, w.halt(a))?
+    let _ = api(a, "POST", "/devices", "{\"id\":${std.json.encode(s.auth.device_id)},\"name\":${std.json.encode(name)},\"kind\":\"laptop\"}", w.halt(a))?
+}
+
+/// Starts keeping the notes the same. Whatever is in the history by now stays private until it is shared.
+priv fn Worker.activate(mut w: Worker, mut h: store.History, a: Shared, bell: std.os.Fd, session: Session)
+needs { std.os.Libc, std.sys.Fs } fails { Trouble } {
+    let ledger = kept(try store.AccountLedger.open(mut h, "${session.config.origin}|${session.auth.owner}"))?
+    w.known = Set.new<str>()
+    w.seen = Set.new<str>()
+    for id in kept(try h.identifiers())? {
+        let _ = w.known.insert(id.clone())
+        let _ = w.seen.insert(id.clone())
+    }
+    w.choices = kept(try ledger.choices(mut h))?
+    let _ = try store.write_private(w.home.cache(), std.bytes.of_str(std.json.encode(session.config)), false)
+    a.session.with { mut s => s = .Some(session.clone()) }
+    w.ledger = .Some(ledger)
+    w.connected = true
+    w.due = 0
+    say(a, bell, .Connected(w.choices.clone()))
+    let _ = a.calls.send(w.at)
+}
+
+priv fn Worker.share(mut w: Worker, mut h: store.History, id: str) needs { std.sys.Fs } fails { Trouble } {
+    if w.secret { fail Trouble { status: 0, message: "Account sharing is paused in Incognito." } }
+    let .Some(l) = w.ledger else { fail Trouble { status: 0, message: "Sign in before sharing a conversation." } }
+    kept(try l.track(mut h, id))?
+    w.due = 0
+}
+
+priv fn Worker.privacy(mut w: Worker, mut h: store.History, a: Shared, bell: std.os.Fd, on: bool)
+needs { std.os.Libc, speech.Socket, Wire, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    if w.secret == on { return }
+    w.secret = on
+    w.login = .None
+    w.close_window(a, bell)
+    if on { return }
+    let session = a.session.with { mut s => s.clone() }
+    if session is .Some(s) && w.connected {
+        // What was recorded meanwhile outside Incognito cannot exist; everything here counts as known again.
+        if (try w.activate(mut h, a, bell, s)) is .Err(e) { say(a, bell, .Status(e.message.clone())) }
+    } else { w.restore(mut h, a, bell) }
+}
+
+/// Signs this device out: here first, so that it also works offline, then at the server.
+priv fn Worker.disconnect(mut w: Worker, mut h: store.History, a: Shared, bell: std.os.Fd)
+needs { std.os.Libc, speech.Socket, Wire, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    w.login = .None
+    w.close_window(a, bell)
+    w.connected = false
+    w.remembered = ""
+    w.choices = store.SyncChoices {}
+    let _ = try std.sys.Fs.remove(w.home.cache())
+    let clean = true
+    if w.ledger is .Some(l) { clean = (try l.sign_out(mut h)).is_ok() }
+    if clean { w.ledger = .None }
+    say(a, bell, .SignedOut { clean })
+    say(a, bell, .Changed { id: "" })
+    let old = a.session.with { mut s => std.mem.take(mut s) }
+    let .Some(session) = old else { return }
+    let _ = ask_keyring(w.home.programs.keyring_command(.Clear, session.config.origin), "", 5_000_000_000, .None)
+    let halt = w.halt(a)
+    let gone = try exchange("DELETE", "${without_slash(session.config.api)}/devices/${session.auth.device_id}", session.headers(), "", halt)
+    let _ = try exchange("POST", "${without_slash(session.config.login)}/oauth2/revoke", ["Content-Type: application/x-www-form-urlencoded"], form([("token", session.auth.refresh_token.clone()), ("client_id", session.config.client_id.clone())]), halt)
+    let revoked = match gone { .Ok((status, _)) => status < 300 || status == 403, .Err(_) => false }
+    if !revoked { say(a, bell, .Status("Signed out here. Offline device revocation could not reach the account; remove this device from another signed-in device.")) }
+}
+
+/// Tells the page which devices there are.
+priv fn Worker.devices(mut w: Worker, a: Shared, bell: std.os.Fd) needs { std.os.Libc, speech.Socket, Wire, std.sys.Clock } {
+    let answer = api(a, "GET", "/devices", "", w.halt(a)) catch { _ => return }
+    let list = std.json.Value.parse(answer) catch { _ => return }
+    let .Some(rows) = list.get_view("devices") else { return }
+    let mine = a.session.with { mut s => if s is .Some(one) { one.auth.device_id.clone() } else { "" } }
+    let name = ""
+    let others: Vec<Device> = []
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { continue }
+        let id = word(row, "id")
+        let called = word(row, "name")
+        if id == mine { name = if called.is_empty() { "My Linux PC" } else { called }; continue }
+        // The identifier goes into addresses, so only one of the expected form is taken.
+        if plain_id(id) { others.push(Device { id, name: if called.is_empty() { "Device" } else { called }, online: row.get_view("online") is .Some(on) && on.as_bool() == .Some(true) }) }
+    }
+    say(a, bell, .Devices { name, others })
+}
+
+/// Marks a note that came from the account, so that it is not taken for a new recording.
+priv fn Worker.meet(mut w: Worker, note: store.Note) {
+    let _ = w.known.insert(note.id.clone())
+    let _ = w.seen.insert(note.id.clone())
+    for s in note.segments { let _ = w.seen.insert(s.id.clone()) }
+}
+
+/// Shares recordings that are new since the last look, when the person wants that.
+priv fn Worker.look(mut w: Worker, mut h: store.History, a: Shared, bell: std.os.Fd, l: store.AccountLedger) needs { std.os.Libc, std.sys.Fs } fails { store.Error } {
+    let fresh_ones: Vec<str> = []
+    for id in h.identifiers()? { if !w.known.contains(id) { fresh_ones.push(id.clone()) } }
+    for id in fresh_ones {
+        let entry = h.find(id)?
+        if entry.raw_text.trim().is_empty() && entry.delivered_text.trim().is_empty() { continue }
+        if w.seen.insert(id.clone()) { say(a, bell, .Recorded(entry.raw_text.clone())) }
+        if h.conversation_of(id)?.identifier != id { continue }
+        if w.choices.sync_new { l.track(mut h, id)? }
+        let _ = w.known.insert(id.clone())
+    }
+}
+
+/// One look at the account: sends what changed here, takes what changed there.
+priv fn Worker.sync(mut w: Worker, mut h: store.History, a: Shared, bell: std.os.Fd)
+needs { std.os.Libc, speech.Socket, Wire, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Trouble } {
+    let .Some(ledger) = w.ledger else { return }
+    let l = ledger.clone()
+    kept(try w.look(mut h, a, bell, l))?
+    let halt = w.halt(a)
+    let refused: Option<Trouble> = .None
+    for id in kept(try l.ids(mut h))? {
+        if halt.on() { return }
+        match try h.conversation_of(id) {
+            .Ok(parent) => if parent.identifier != id { continue }
+            .Err(.NotFound) => {
+                let _ = api(a, "DELETE", "/history/$id", "", halt)?
+                kept(try l.delete(mut h, id))?
+                continue
+            }
+            .Err(e) => fail Trouble { status: 0, message: e.text() }
+        }
+        let .Some(edit) = kept(try l.pending(mut h, id))? else { continue }
+        match try w.upload(mut h, a, l, edit, halt) {
+            .Ok(_) => ()
+            .Err(e) => match e.status {
+                410 => {
+                    kept(try l.delete(mut h, id))?
+                    say(a, bell, .Changed { id: "" })
+                }
+                409 => if (try api(a, "GET", "/history/$id", "", halt)) is .Ok(row) {
+                    if (try std.json.decode<store.Note>(row)) is .Ok(theirs) { conflict(mut h, a, bell, theirs) }
+                }
+                // This note does not fit. The others still go.
+                400 | 413 => {
+                    kept(try l.discard(mut h, id))?
+                    refused = .Some(e.clone())
+                }
+                _ => fail e.clone()
+            }
+        }
+    }
+    let there = w.download(mut h, a, bell, l, halt)?
+    for id in kept(try l.ids(mut h))? {
+        if there.contains(id) || kept(try l.baseline(mut h, id))? is .None { continue }
+        if (try api(a, "GET", "/history/$id", "", halt)) is .Err(e) && e.status == 410 && !halt.on() {
+            kept(try l.delete(mut h, id))?
+            say(a, bell, .Changed { id: "" })
+        }
+    }
+    if refused is .Some(e) { fail e.clone() }
+}
+
+/// Sends one edit and remembers the account's answer.
+priv fn Worker.upload(w: Worker, mut h: store.History, a: Shared, l: store.AccountLedger, edit: store.PendingEdit, halt: Halt)
+needs { speech.Socket, Wire, std.sys.Clock, std.sys.Fs } fails { Trouble } {
+    let _ = w
+    let note = std.json.encode(edit.note)
+    let body = "{\"operationId\":${std.json.encode(edit.operation_id)},\"baseRevision\":${edit.base_revision},\"mergedSources\":${std.json.encode(edit.merged_sources)},${note[1..]}"
+    let row = if edit.base_revision == 0 { api(a, "POST", "/history", body, halt)? } else { api(a, "PUT", "/history/${edit.note.id}", body, halt)? }
+    let saved = std.json.decode<store.Note>(row) catch { _ => fail network() }
+    if saved.id != edit.note.id { fail network() }
+    kept(try l.acknowledge(mut h, saved))?
+    for s in edit.merged_sources { kept(try l.delete(mut h, s.id))? }
+}
+
+/// Takes over what other devices changed, and returns the notes that the account has.
+priv fn Worker.download(mut w: Worker, mut h: store.History, a: Shared, bell: std.os.Fd, l: store.AccountLedger, halt: Halt) -> Set<str>
+needs { std.os.Libc, speech.Socket, Wire, std.sys.Clock, std.sys.Fs } fails { Trouble } {
+    let there = Set.new<str>()
+    let cursor = ""
+    loop {
+        let page = std.json.Value.parse(api(a, "GET", "/history$cursor", "", halt)?) catch { _ => fail network() }
+        let .Some(rows) = page.get_view("entries") else { fail Trouble { status: 0, message: "Invalid account history" } }
+        if !rows.is_array() { fail Trouble { status: 0, message: "Invalid account history" } }
+        for i in 0..rows.len() {
+            if halt.on() { fail network() }
+            let .Some(row) = rows.at_view(i) else { continue }
+            let note = std.json.decode<store.Note>(row.encode()) catch { _ => fail network() }
+            let _ = there.insert(note.id.clone())
+            let editing = a.unsaved.with { mut id => id.clone() }
+            if !editing.is_empty() && (note.id == editing || note.segments.any({ s => s.id == editing })) { continue }
+            match try l.receive(mut h, note) {
+                .Ok(false) => ()
+                .Ok(true) => {
+                    w.meet(note)
+                    say(a, bell, .Changed { id: note.id.clone() })
+                }
+                .Err(_) => conflict(mut h, a, bell, note)
+            }
+        }
+        let next = word(page, "cursor")
+        if next.is_empty() { return there }
+        cursor = "?cursor="
+        std.url.encode_component(mut cursor, next)
+    }
+}
+
+/// Lets the person compare both versions.
+priv fn conflict(mut h: store.History, a: Shared, bell: std.os.Fd, theirs: store.Note) needs { std.os.Libc, std.sys.Fs } {
+    let mine: Result<str, store.Error> = try { let entry = h.find(theirs.id)?; h.working_text(entry)? }
+    say(a, bell, .Conflict { mine: mine.unwrap_or(""), theirs: theirs.clone() })
+}

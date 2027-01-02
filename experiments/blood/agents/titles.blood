@@ -1,0 +1,135 @@
+/// The names agents give their own sessions, read from the agents' files.
+namespace agents
+
+/// The new end of a file that only grows, read a part at a time. A replaced or shortened file starts
+/// again near its end. Lines too long to matter are skipped.
+struct Tail { inode: u64 = 0, offset: u64 = 0, partial: std.bytes.Bytes = std.bytes.Bytes.new(), skipping: bool = false }
+
+priv const BLOCK: u64 = 1_048_576
+/// Files of this account that others cannot write to.
+priv const OTHERS_WRITE: u16 = 0o022
+
+/// Opens a file only when it is a plain file of this account that others cannot change.
+priv fn open_own(path: str) -> std.os.Fd needs { std.os.Libc, std.sys.Fs } fails { Refused } {
+    if !own_entry(path, .File, OTHERS_WRITE) { fail Refused {} }
+    try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch { std.sys.IoError { .. } => fail Refused {} }
+}
+
+/// Starts after everything the file holds now.
+fn Tail.at_end(path: str) -> Tail needs { std.os.Libc, std.sys.Fs } {
+    let .Ok(fd) = (try open_own(path)) else { return Tail {} }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(stat) = (try std.sys.Fs.stat_fd(fd)) else { return Tail {} }
+    Tail { inode: stat.inode, offset: stat.len }
+}
+
+/// The whole lines added since the last call, each at most `longest` bytes. The first call starts
+/// `first` bytes before the end. The flag says that earlier lines no longer count.
+fn Tail.read(mut t: Tail, path: str, first: u64, longest: u64) -> (bool, Vec<str>) needs { std.os.Libc, std.sys.Fs } {
+    let lines: Vec<str> = []
+    let .Ok(fd) = (try open_own(path)) else { return (false, lines) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(stat) = (try std.sys.Fs.stat_fd(fd)) else { return (false, lines) }
+    let restarted = stat.inode != t.inode || stat.len < t.offset
+    if restarted {
+        let from = if stat.len > first { stat.len - first } else { 0 }
+        // A start inside a line trusts only the lines after it.
+        t = Tail { inode: stat.inode, offset: from, skipping: from > 0 }
+    }
+    let end = std.num.min(stat.len, t.offset + std.num.max(first, BLOCK))
+    let block = std.bytes.Bytes.new()
+    while t.offset < end {
+        block.clear()
+        let got = (try std.sys.Fs.read_at(fd, t.offset, std.num.min(end - t.offset, BLOCK), mut block)).ok() ?? 0
+        if got == 0 { break }
+        t.offset += got
+        t.split(block.view_of(), longest, mut lines)
+    }
+    (restarted, lines)
+}
+
+/// Cuts a block into lines, keeping an unfinished one for later.
+priv fn Tail.split(mut t: Tail, block: [u8], longest: u64, mut lines: Vec<str>) {
+    let start: u64 = 0
+    for i in 0..block.len {
+        if block[i] != '\n' { continue }
+        if !t.skipping && t.partial.len() + (i - start) <= longest {
+            t.partial.push_bytes(block[start..i])
+            if (try t.partial.to_str()) is .Ok(line) { lines.push(line.clone()) }
+        }
+        t.partial.clear()
+        t.skipping = false
+        start = i + 1
+    }
+    if t.skipping { return }
+    if t.partial.len() + (block.len - start) > longest { t.partial.clear(); t.skipping = true } else { t.partial.push_bytes(block[start..block.len]) }
+}
+
+/// Titles by session ID for the agents whose terminals do not show them.
+struct Titles {
+    codex: Map<str, str> = Map.new<str, str>(),
+    codex_tail: Tail = Tail {},
+    antigravity: Map<str, str> = Map.new<str, str>(),
+    antigravity_seen: Stamp = Stamp {},
+    opencode: Map<str, str> = Map.new<str, str>(),
+    opencode_seen: Stamp = Stamp {},
+}
+
+/// What a database's files looked like when it was last read.
+@derive(Copy, Eq) struct Stamp { main: i64 = 0, log: i64 = 0, log_size: u64 = 0 }
+
+fn Titles.of(t: Titles, kind: Kind, session: str) -> str {
+    let map: view Map<str, str> = match kind { .CodexCli => t.codex, .OpenCode => t.opencode, _ => t.antigravity }
+    map.lookup(session) ?? ""
+}
+
+/// Reads what changed since the last call.
+fn Titles.refresh(mut t: Titles, places: Places) needs { std.os.Libc, std.sys.Fs } {
+    t.refresh_codex("${places.codex}/session_index.jsonl")
+    let opencode = "${places.data_home}/opencode/opencode.db"
+    if changed(opencode, mut t.opencode_seen) { if read_titles(opencode, "SELECT id, title FROM session WHERE title != ''") is .Some(map) { t.opencode = map.clone() } }
+    let antigravity = "${places.antigravity}/conversation_summaries.db"
+    if changed(antigravity, mut t.antigravity_seen) {
+        if read_titles(antigravity, "SELECT conversation_id, title FROM conversation_summaries WHERE title != ''") is .Some(map) { t.antigravity = map.clone() }
+    }
+}
+
+/// Codex appends a line for every name it gives; the last one for a thread counts.
+priv fn Titles.refresh_codex(mut t: Titles, path: str) needs { std.os.Libc, std.sys.Fs } {
+    let (restarted, lines) = t.codex_tail.read(path, 4 * BLOCK, 65_536)
+    if restarted { t.codex = Map.new<str, str>() }
+    for line in lines {
+        let .Ok(entry) = (try std.json.Value.parse(line)) else { continue }
+        let id = field(entry, "id")
+        let name = field(entry, "thread_name")
+        if name.trim().is_empty() { let _ = t.codex.remove(id) } else { t.codex.insert(id, name) }
+    }
+}
+
+/// True when a database or its write-ahead file differs from last time.
+priv fn changed(path: str, mut seen: Stamp) -> bool needs { std.sys.Fs } {
+    let .Ok(main) = (try std.sys.Fs.lstat(path)) else { return false }
+    let log = try std.sys.Fs.lstat("$path-wal")
+    let now = Stamp {
+        main: main.modified.ns, log: if log is .Ok(l) { l.modified.ns } else { 0 }, log_size: if log is .Ok(l) { l.len } else { 0 },
+    }
+    if now == seen { return false }
+    seen = now
+    true
+}
+
+/// Two text columns of a database as a map; `.None` when it cannot be read just now.
+priv fn read_titles(path: str, sql: str) -> Option<Map<str, str>> needs { std.sys.Fs } {
+    let .Ok(db) = (try bsqlite.Database.open(path)) else { return .None }
+    let rows = try db.query_params(sql, [])
+    bsqlite.Database.close(move db)
+    let .Ok(found) = rows else { return .None }
+    let map = Map.new<str, str>()
+    for row in 0..found.len() { map.insert(cell_text(found, row, 0), cell_text(found, row, 1)) }
+    .Some(map)
+}
+
+priv fn cell_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
+    let .Some(cell) = rows.cell(row, column) else { return "" }
+    cell.as_str() ?? ""
+}

@@ -1,0 +1,321 @@
+/// Recognises circles, underlines, lines, arrows, taps and pins in what was drawn.
+namespace annotate
+
+/// A longer pause between strokes starts a new mark.
+priv const MARK_GAP_MS: u64 = 1200
+/// Strokes one mark may hold.
+priv const MAX_MARK_STROKES: u64 = 6
+/// Places tried as a loop's ends, at most.
+priv const MAX_LOOP_POINTS: u64 = 512
+
+/// The box around points.
+priv fn bounds(points: [StrokePoint]) -> Area {
+    if points.is_empty() { return Area { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 } }
+    let b = Area { x0: points[0].x, y0: points[0].y, x1: points[0].x, y1: points[0].y }
+    for p in points { b = b.joined(p) }
+    b
+}
+
+/// The box widened to hold a point.
+priv fn Area.joined(b: Area, p: StrokePoint) -> Area {
+    Area { x0: std.f64.min(b.x0, p.x), y0: std.f64.min(b.y0, p.y), x1: std.f64.max(b.x1, p.x), y1: std.f64.max(b.y1, p.y) }
+}
+
+priv fn at(p: StrokePoint) -> Point { Point { x: p.x, y: p.y } }
+priv fn far(a: StrokePoint, b: StrokePoint) -> f64 { std.f64.hypot(a.x - b.x, a.y - b.y) }
+
+/// The length of a path.
+priv fn path_length(points: [StrokePoint]) -> f64 {
+    let sum = 0.0
+    for i in 1..points.len { sum += far(points[i - 1], points[i]) }
+    sum
+}
+
+/// What one stroke is.
+@derive(Copy) priv struct Ink {
+    shape: Shape,
+    /// What it covers: a circle's loop without its lead-in or tail, otherwise the whole stroke.
+    area: Area,
+    /// Where the tip of an arrow drawn in one stroke is.
+    tip: Option<u64> = .None,
+}
+
+priv fn ink_of(stroke: Stroke) -> Ink {
+    let points = stroke.points.view_of()
+    let area = bounds(points)
+    let w = area.x1 - area.x0
+    let h = area.y1 - area.y0
+    if std.f64.hypot(w, h) < 14.0 { return Ink { shape: .Tap, area } }
+    let length = path_length(points)
+    let first = points[0]
+    let last = points[points.len - 1]
+    let chord = far(first, last)
+    let twice = last.x * first.y - first.x * last.y
+    for i in 1..points.len { twice += points[i - 1].x * points[i].y - points[i].x * points[i - 1].y }
+    if encloses(chord, 0.35, length, area, 0.5 * std.f64.abs(twice)) {
+        // What was circled is the loop inside a short tail or lead-in. A stroke that goes round more
+        // than once keeps its whole box.
+        let inner: Option<Area> = if length <= 1.5 * round_of(area) { loop_in(points) } else { .None }
+        return Ink { shape: .Circle, area: inner ?? area }
+    }
+    if chord > 0.88 * length { return Ink { shape: if w > 2.5 * h { .Underline } else { .Line }, area } }
+    if loop_in(points) is .Some(inner) { return Ink { shape: .Circle, area: inner } }
+    let tip = arrow_tip(points, std.f64.max(w, h))
+    Ink { shape: if tip.is_some() { .Arrow } else { .Mark }, area, tip }
+}
+
+/// The length round the ellipse that fills a box, by Ramanujan's approximation.
+priv fn round_of(b: Area) -> f64 {
+    let w = b.x1 - b.x0
+    let h = b.y1 - b.y0
+    std.f64.PI / 2.0 * (3.0 * (w + h) - std.f64.sqrt((3.0 * w + h) * (w + 3.0 * h)))
+}
+
+/// Whether a path goes round something: it ends near where it began, is longer than twice its long
+/// side, fills a third of its box and is not too flat. Flatter loops, to 5:1, count when they also
+/// close well and go round at most three times, so that a scribble over a line of text does not.
+priv fn encloses(gap: f64, max_gap: f64, length: f64, b: Area, inside: f64) -> bool {
+    let w = b.x1 - b.x0
+    let h = b.y1 - b.y0
+    let big = std.f64.max(w, h)
+    let small = std.f64.min(w, h)
+    gap < max_gap * big && length > 2.0 * big && small >= 18.0 && inside > 0.32 * w * h
+        && (small > 0.42 * big || (small > 0.2 * big && gap < 0.6 * small && length <= 3.5 * round_of(b)))
+}
+
+/// The box of the loop inside a stroke that circles something once before or after a lead-in or tail:
+/// at least 0.6 of the stroke, with ends that nearly meet. Of several, the one whose ends are closest.
+priv fn loop_in(points: [StrokePoint]) -> Option<Area> {
+    let n = points.len
+    if n < 3 { return .None }
+    let run: Vec<f64> = [0.0]
+    let twice: Vec<f64> = [0.0]
+    for i in 1..n {
+        let a = points[i - 1]
+        let b = points[i]
+        run.push(run[i - 1] + far(a, b))
+        twice.push(twice[i - 1] + a.x * b.y - b.x * a.y)
+    }
+    let step = (n + MAX_LOOP_POINTS - 1) / MAX_LOOP_POINTS
+    let ends: Vec<u64> = []
+    let place: u64 = 0
+    while place < n { ends.push(place); place += step }
+    if ends[ends.len() - 1] != n - 1 { ends.push(n - 1) }
+    let best: Option<Area> = .None
+    let closest = std.f64.INFINITY
+    for k in 0..ends.len() {
+        let i = ends[k]
+        let a = points[i]
+        let b = Area { x0: a.x, y0: a.y, x1: a.x, y1: a.y }
+        for m in k + 1..ends.len() {
+            let j = ends[m]
+            let z = points[j]
+            b = b.joined(z)
+            let length = run[j] - run[i]
+            if length < 0.6 * run[n - 1] { continue }
+            let gap = far(a, z)
+            let closeness = gap / std.f64.max(b.x1 - b.x0, b.y1 - b.y0)
+            if closeness >= closest { continue }
+            let inside = 0.5 * std.f64.abs(twice[j] - twice[i] + z.x * a.y - a.x * z.y)
+            if length <= 1.5 * round_of(b) && encloses(gap, 0.15, length, b, inside) {
+                closest = closeness
+                best = .Some(bounds(points[i..j + 1]))
+            }
+        }
+    }
+    best
+}
+
+/// How far `p` is from the line through `a` and `b`.
+priv fn off_line(p: StrokePoint, a: StrokePoint, b: StrokePoint) -> f64 {
+    std.f64.abs((b.x - a.x) * (a.y - p.y) - (a.x - p.x) * (b.y - a.y)) / far(a, b)
+}
+
+/// One side of an arrow's head: the points from near the tip to its end.
+@derive(Copy) priv struct Barb { near: u64, out: u64 }
+
+/// The tip of an arrow drawn in one stroke (`big` is its box's long side): a straight shaft, then one or
+/// two straight barbs that end behind the tip on both sides of the shaft. Check marks, V's, zigzags and
+/// underlines that hook back to one side are none.
+priv fn arrow_tip(points: [StrokePoint], big: f64) -> Option<u64> {
+    let start = points[0]
+    let tip: u64 = 0
+    let turned = for i in 0..points.len {
+        let d = far(start, points[i])
+        let reached = far(start, points[tip])
+        if d >= reached { tip = i } else if reached >= 0.5 * big && d < 0.85 * reached { break true }
+    } else { false }
+    let t = points[tip]
+    let shaft = far(start, t)
+    if !turned { return .None }
+    for i in 0..tip { if off_line(points[i], start, t) > 0.1 * shaft { return .None } }
+    // The direction the shaft arrives in, over its last 30%.
+    let shaft_length = path_length(points[0..tip + 1])
+    let run = 0.0
+    let back: u64 = 0
+    for i in 0..tip {
+        run += far(points[i], points[i + 1])
+        if run >= 0.7 * shaft_length { back = i; break }
+    }
+    let along = far(points[back], t)
+    if along < 1.0 { return .None }
+    let dir = Point { x: (t.x - points[back].x) / along, y: (t.y - points[back].y) / along }
+    let slack = 0.15 * shaft
+    let .Some(barbs) = barbs_after(points, tip, dir, slack) else { return .None }
+    let lengths: Vec<f64> = []
+    let turns: Vec<f64> = []
+    for barb in barbs {
+        let a = points[barb.near]
+        let z = points[barb.out]
+        let span = far(a, z)
+        for i in barb.near..barb.out + 1 { if off_line(points[i], a, z) > 0.15 * span { return .None } }
+        let d = far(z, t)
+        let c = 0.0 - ((z.x - t.x) * dir.x + (z.y - t.y) * dir.y) / d
+        if d > 0.9 * shaft || c < cos_deg(75.0) { return .None }
+        lengths.push(d)
+        turns.push(c)
+    }
+    let head = match barbs.len() {
+        1 => lengths[0] <= 0.6 * shaft && turns[0] <= cos_deg(15.0)
+        2 => std.f64.max(turns[0], turns[1]) <= cos_deg(5.0)
+        _ => false
+    }
+    let left = 0.0
+    let right = 0.0
+    for i in tip..points.len {
+        let side = dir.x * (points[i].y - t.y) - dir.y * (points[i].x - t.x)
+        left = std.f64.max(left, side)
+        right = std.f64.max(right, 0.0 - side)
+    }
+    if head && std.f64.min(left, right) > 0.3 * std.f64.max(left, right) { .Some(tip) } else { .None }
+}
+
+priv fn cos_deg(degrees: f64) -> f64 { std.f64.cos(degrees * std.f64.PI / 180.0) }
+
+/// The runs away from the tip by at least `slack`; `.None` when the stroke goes on past the tip.
+priv fn barbs_after(points: [StrokePoint], tip: u64, dir: Point, slack: f64) -> Option<Vec<Barb>> {
+    let t = points[tip]
+    let barbs: Vec<Barb> = []
+    let out = tip
+    let near = tip
+    let rising = true
+    for i in tip + 1..points.len {
+        let p = points[i]
+        if (p.x - t.x) * dir.x + (p.y - t.y) * dir.y > slack { return .None }
+        let d = far(t, p)
+        if rising {
+            let reached = far(t, points[out])
+            if d >= reached { out = i } else if d < reached - slack { barbs.push(Barb { near, out }); near = i; rising = false }
+        } else {
+            let reached = far(t, points[near])
+            if d <= reached { near = i } else if d > reached + slack { out = i; rising = true }
+        }
+    }
+    if rising && far(t, points[out]) >= slack { barbs.push(Barb { near, out }) }
+    .Some(barbs)
+}
+
+/// Groups strokes drawn in quick succession on one screen into marks, and recognises each.
+priv fn marks_of(strokes: [Stroke]) -> Vec<Mark> {
+    let marks: Vec<Mark> = []
+    let group: Vec<u64> = []
+    for i in 0..strokes.len {
+        if strokes[i].points.is_empty() { continue }
+        if !group.is_empty() && !continues(strokes, group, i) {
+            marks.push(mark_of(strokes, marks.len(), group))
+            group.clear()
+        }
+        group.push(i)
+    }
+    if !group.is_empty() { marks.push(mark_of(strokes, marks.len(), group)) }
+    marks
+}
+
+/// Whether stroke `i` belongs to the same mark as the ones before it.
+priv fn continues(strokes: [Stroke], group: [u64], i: u64) -> bool {
+    let before = strokes[group[group.len - 1]]
+    let next = strokes[i]
+    before.pin.is_none() && next.pin.is_none() && before.screen == next.screen && less(next.t0, before.t1) <= MARK_GAP_MS && group.len < MAX_MARK_STROKES
+}
+
+priv fn mark_of(strokes: [Stroke], index: u64, group: [u64]) -> Mark {
+    let first = strokes[group[0]]
+    let area = bounds(first.points)
+    let t1 = first.t1
+    for i in group { area = union(area, bounds(strokes[i].points)); t1 = std.num.max(t1, strokes[i].t1) }
+    let mark = Mark { id: "m${index + 1}", strokes: group.to_vec(), t0: first.t0, t1, screen: first.screen.clone(), area, shape: .Mark, pin: first.pin }
+    if first.pin.is_some() { mark.shape = .Pin } else { recognise(mut mark, strokes) }
+    mark.description = describe(mark)
+    mark
+}
+
+/// Sets what a mark of drawn strokes means. Its largest stroke decides.
+priv fn recognise(mut mark: Mark, strokes: [Stroke]) {
+    let main: u64 = 0
+    let largest = -1.0
+    let inks: Vec<Ink> = []
+    for k in 0..mark.strokes.len() {
+        let stroke = strokes[mark.strokes[k]]
+        let b = bounds(stroke.points)
+        let size = b.x1 - b.x0 + b.y1 - b.y0
+        if size > largest { largest = size; main = k }
+        inks.push(ink_of(stroke))
+    }
+    let points = strokes[mark.strokes[main]].points.view_of()
+    let shape = inks[main].shape
+    let a = points[0]
+    let z = points[points.len - 1]
+    let alone = inks.len() == 1
+    // A line with one or two short strokes at one end is an arrow drawn in parts.
+    if shape is .Line | .Underline && !alone && inks.len() <= 3 {
+        let at_end = beside(strokes, mark.strokes, main, z, 0.35 * far(a, z))
+        if at_end || beside(strokes, mark.strokes, main, a, 0.35 * far(a, z)) {
+            mark.shape = .Arrow
+            mark.from_point = .Some(at(if at_end { a } else { z }))
+            mark.to_point = .Some(at(if at_end { z } else { a }))
+            return
+        }
+    }
+    let all = true
+    for ink in inks { if ink.shape != shape { all = false } }
+    match shape {
+        .Circle => {
+            mark.shape = .Circle
+            // What was circled: the loops, without any lead-in or tail.
+            mark.area = inks[main].area
+            if all { for ink in inks { mark.area = union(mark.area, ink.area) } }
+        }
+        .Line if alone => { mark.shape = .Line; mark.from_point = .Some(at(a)); mark.to_point = .Some(at(z)) }
+        .Arrow if alone => {
+            mark.shape = .Arrow
+            mark.from_point = .Some(at(a))
+            mark.to_point = .Some(at(points[inks[main].tip ?? 0]))
+        }
+        .Tap | .Underline if all => mark.shape = shape
+        _ => {}
+    }
+}
+
+/// Whether every other stroke of a mark lies within `reach` of `p`.
+priv fn beside(strokes: [Stroke], group: [u64], main: u64, p: StrokePoint, reach: f64) -> bool {
+    for k in 0..group.len {
+        if k == main { continue }
+        let b = bounds(strokes[group[k]].points)
+        if std.f64.hypot((b.x0 + b.x1) / 2.0 - p.x, (b.y0 + b.y1) / 2.0 - p.y) >= reach { return false }
+    }
+    true
+}
+
+/// A mark in the summary's words.
+priv fn describe(mark: Mark) -> str {
+    let many = if mark.strokes.len() > 1 { " (${mark.strokes.len()} strokes)" } else { "" }
+    match mark.shape {
+        .Circle => "circled$many"
+        .Underline => "underlined$many"
+        .Line => "drew a line"
+        .Arrow => "drew an arrow"
+        .Pin => "pin ${mark.pin ?? 1}"
+        .Tap => "tapped$many"
+        .Mark => "marked$many"
+    }
+}

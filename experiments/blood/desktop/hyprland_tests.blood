@@ -1,0 +1,15 @@
+namespace desktop
+
+priv fn record() -> Bind { Bind { key: "F8", about: "record", press: "press", release: "release" } }
+
+test "a key that another program uses is not taken, our own old binding does not count" {
+    let binds = "[{\"key\":\"f8\",\"modmask\":0,\"description\":\"Mluva Blood: record\"},{\"key\":\"F9\",\"modmask\":0,\"description\":\"Mluva\"},{\"key\":\"F6\",\"modmask\":64,\"description\":\"\"}]"
+    let wanted = [record(), Bind { key: "F9", about: "x", press: "agent" }, Bind { key: "F6", about: "y", press: "keep" }]
+    assert taken(std.bytes.of_str(binds), wanted) == ["F9"].to_vec()
+}
+
+test "names and paths cannot break out of the script" {
+    let lua = script([record()], "/home/o'brien/mluva", false)
+    assert lua.contains("exec_cmd('\"/home/o\\'brien/mluva\" press')")
+    assert !lua.contains("remove()") && script([record()], "x", true).starts_with(REMOVE)
+}

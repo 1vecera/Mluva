@@ -1,0 +1,177 @@
+/// Files, their checksums, and a journal that takes every step back.
+namespace install
+
+priv fn io(e: std.sys.IoError) -> Trouble { trouble("${e.kind.message()}: ${e.path}") }
+
+/// What is at a path itself; a link is not followed.
+priv fn kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(stat.kind)
+}
+
+priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Trouble } {
+    std.sys.Fs.read(path) catch { e => fail io(e) }
+}
+
+priv fn sha256(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
+
+/// What stands at a path in one line: `file HASH`, `link TARGET`, `folder HASH` or nothing.
+priv fn mark(path: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    match kind(path) {
+        .None => ""
+        .Some(.File) => "file ${sha256(read(path)?)}"
+        .Some(.Symlink) => "link ${std.sys.Fs.read_link(path) catch { e => fail io(e) }}"
+        .Some(.Dir) => {
+            let list = ""
+            for item in checksums(path)? { list.push("${item.sha256} ${item.path}\n") }
+            "folder ${sha256(std.bytes.of_str(list))}"
+        }
+        .Some(.Other) => fail trouble("Not an ordinary file: $path")
+    }
+}
+
+/// One file of a folder.
+@derive(Eq, Show, std.Json)
+pub struct Item { pub path: str, pub sha256: str }
+
+/// The checksums of all files of a folder, in the order of their names. Links and devices are refused.
+pub fn checksums(folder: str) -> Vec<Item> needs { std.sys.Fs } fails { Trouble } {
+    let items: Vec<Item> = []
+    gather(folder, "", mut items)?
+    items.sort_by { a, b => a.path.cmp(b.path) }
+    items
+}
+
+priv fn gather(root: str, below: str, mut items: Vec<Item>) needs { std.sys.Fs } fails { Trouble } {
+    for entry in std.sys.Fs.list("$root/$below") catch { e => fail io(e) } {
+        let path = "$below${entry.name}"
+        match kind("$root/$path") {
+            .Some(.File) => items.push(Item { sha256: sha256(read("$root/$path")?), path })
+            .Some(.Dir) => gather(root, "$path/", mut items)?
+            _ => fail trouble("Not an ordinary file: $root/$path")
+        }
+    }
+}
+
+/// Writes a file under its final name in one step.
+priv fn write(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { Trouble } {
+    try {
+        let file = std.sys.AtomicFile.create(path, mode)?
+        if (try file.write_all(bytes)) is .Err(e) {
+            std.sys.AtomicFile.abort(move file)
+            fail e.clone()
+        }
+        std.sys.AtomicFile.commit(move file)?
+    } catch { e => fail io(e) }
+}
+
+/// Points a link somewhere else in one step.
+priv fn point(link: str, target: str) needs { std.sys.Fs } fails { Trouble } {
+    let next = "$link.new"
+    try {
+        if kind(next).is_some() { std.sys.Fs.remove(next)? }
+        std.sys.Fs.symlink(target, next)?
+        std.sys.Fs.rename(next, link)?
+    } catch { e => fail io(e) }
+}
+
+priv fn remove(path: str) needs { std.sys.Fs } fails { Trouble } {
+    match kind(path) {
+        .None => ()
+        .Some(.Dir) => std.sys.Fs.remove_tree(path) catch { e => fail io(e) }
+        .Some(_) => std.sys.Fs.remove(path) catch { e => fail io(e) }
+    }
+}
+
+/// A hidden neighbour of a folder: `new` while it is made, `old` until the change is final.
+priv fn beside(path: str, word: str) -> str fails { Trouble } {
+    let folder = std.path.parent(path) catch { NotFound { .. } => fail trouble("Not a folder of ours: $path") }
+    let name = std.path.file_name(path) catch { NotFound { .. } => fail trouble("Not a folder of ours: $path") }
+    "$folder/.$name.$word"
+}
+
+/// How to take one step back.
+enum Undo { Gone(str), Rewrite { path: str, bytes: Vec<u8> }, Repoint { path: str, target: str }, Return { from: str, to: str }, Empty(str) }
+
+/// The steps so far. `keep` makes them final; `undo` brings back what was there.
+struct Journal { places: Places, steps: Vec<Undo> = [], spare: Vec<str> = [] }
+
+/// Creates a folder and the ones above it.
+fn Journal.folder(mut j: Journal, path: str) needs { std.sys.Fs } fails { Trouble } {
+    if std.sys.Fs.exists(path) catch { e => fail io(e) } { return }
+    let above = std.path.parent(path) catch { NotFound { .. } => fail trouble("A folder is missing: $path") }
+    j.folder(above)?
+    std.sys.Fs.create_dir_mode(path, 0o755) catch { e => fail io(e) }
+    j.steps.push(.Empty(path.clone()))
+}
+
+/// Remembers what is at `path` before it changes. Folders move aside; files and links are replaced in one step.
+fn Journal.remember(mut j: Journal, path: str) needs { std.sys.Fs } fails { Trouble } {
+    j.places.guard(path)?
+    j.folder(std.path.parent(path) catch { NotFound { .. } => "/" })?
+    match kind(path) {
+        .None => j.steps.push(.Gone(path.clone()))
+        .Some(.File) => j.steps.push(.Rewrite { path: path.clone(), bytes: read(path)? })
+        .Some(.Symlink) => j.steps.push(.Repoint { path: path.clone(), target: std.sys.Fs.read_link(path) catch { e => fail io(e) } })
+        .Some(_) => {
+            // Beside it, so that it stays on one disk. A hidden name is no plugin to Omarchy.
+            let aside = beside(path, "old")?
+            remove(aside)?
+            std.sys.Fs.rename(path, aside) catch { e => fail io(e) }
+            j.steps.push(.Return { from: aside.clone(), to: path.clone() })
+            j.spare.push(aside)
+        }
+    }
+}
+
+fn Journal.write(mut j: Journal, path: str, bytes: [u8]) needs { std.sys.Fs } fails { Trouble } {
+    j.remember(path)?
+    write(path, bytes, 0o644)?
+}
+
+fn Journal.point(mut j: Journal, path: str, target: str) needs { std.sys.Fs } fails { Trouble } {
+    j.remember(path)?
+    point(path, target)?
+}
+
+/// Moves a finished folder to its place.
+fn Journal.publish(mut j: Journal, from: str, path: str) needs { std.sys.Fs } fails { Trouble } {
+    j.remember(path)?
+    std.sys.Fs.rename(from, path) catch { e => fail io(e) }
+}
+
+fn Journal.remove(mut j: Journal, path: str) needs { std.sys.Fs } fails { Trouble } {
+    if kind(path).is_none() { return }
+    j.remember(path)?
+    remove(path)?
+}
+
+priv fn back(step: Undo) needs { std.sys.Fs } fails { Trouble } {
+    match step {
+        .Gone(path) => remove(path)?
+        .Rewrite { path, bytes } => write(path, bytes, 0o644)?
+        .Repoint { path, target } => point(path, target)?
+        .Return { from, to } => {
+            remove(to)?
+            std.sys.Fs.rename(from, to) catch { e => fail io(e) }
+        }
+        .Empty(path) => {
+            let inside = std.sys.Fs.list(path) catch { e => fail io(e) }
+            if inside.is_empty() { remove(path)? }
+        }
+    }
+}
+
+/// Brings back what was there, the last step first. Returns what it could not bring back.
+fn Journal.undo(mut j: Journal) -> Vec<str> needs { std.sys.Fs } {
+    let left: Vec<str> = []
+    while (try j.steps.pop()) is .Ok(step) {
+        if (try back(step)) is .Err(e) { left.push(e.text.clone()) }
+    }
+    left
+}
+
+/// Deletes the folders that moved aside.
+fn Journal.keep(j: Journal) needs { std.sys.Fs } {
+    for path in j.spare { let _ = try remove(path) }
+}

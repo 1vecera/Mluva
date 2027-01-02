@@ -1,0 +1,303 @@
+/// Herdr, which runs agents in its panes: which sessions its servers list, and sending a text to one
+/// of them. The new Herdr answers at `herdr-core` sockets; the old one guards every prompt itself.
+namespace agents
+
+priv const INCOMPATIBLE: str = "This Herdr version needs the guarded prompt integration. Automatic sending is unavailable."
+priv const MAX_TITLE: u64 = 240
+priv const MAX_AGENTS: u64 = 128
+
+/// What one server listed. `guarded` says it can send, `machine` what it calls this computer.
+priv struct Listing { targets: Vec<Target>, guarded: bool, machine: str }
+
+/// How a message fared. `Taken` means the agent already took it into a turn, `Held` that the session
+/// waits for the person to approve it, `Busy` that it was taken back because the agent was not free, `Unconfirmed` that it may or may not have arrived.
+@derive(Copy, Eq) pub enum Outcome { Accepted, Taken, Held, Busy, Rejected, Unconfirmed }
+
+/// Every socket a Herdr server of this account may answer at, or only the `chosen` one.
+priv fn herdr_sockets(places: Places, chosen: str) -> Vec<str> needs { std.sys.Fs } {
+    if !chosen.is_empty() { return [chosen.clone()] }
+    let core = "${places.runtime}/herdr-core"
+    let sockets: Vec<str> = []
+    if !places.herdr_socket.is_empty() { sockets.push(places.herdr_socket.clone()) }
+    sockets.push("$core/default.sock")
+    for name in names_in(core, 32, { name => name.ends_with(".sock") && !name.contains(".holder.") }) { sockets.push("$core/$name") }
+    let old = "${places.config_home}/herdr"
+    sockets.push("$old/herdr.sock")
+    for name in names_in("$old/sessions", 64, { _ => true }) { sockets.push("$old/sessions/$name/herdr.sock") }
+    let result: Vec<str> = []
+    for socket in sockets { if !result.contains(socket) && std.path.is_abs(socket) && there(socket) { result.push(socket.clone()) } }
+    result
+}
+
+/// The wanted names in a folder in order, at most `limit`; none when it cannot be read.
+priv fn names_in(folder: str, limit: u64, wanted: str -> bool) -> Vec<str> needs { std.sys.Fs } {
+    let .Ok(entries) = (try std.sys.Fs.list(folder)) else { return [] }
+    let names: Vec<str> = []
+    for entry in entries { if wanted(entry.name) { names.push(entry.name.clone()) } }
+    names.sort()
+    names.truncate(limit)
+    names
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).is_ok() }
+
+/// Text for display: no control characters, at most `max` characters.
+priv fn label(text: str, max: u64) -> str {
+    let result = ""
+    let count: u64 = 0
+    for c in text.chars() {
+        let code: u32 = c
+        if code < 32 || (code >= 127 && code < 160) { continue }
+        if count == max { break }
+        result.push_char(c)
+        count += 1
+    }
+    result
+}
+
+/// True when a title is only the product's name, so the session has none yet.
+priv fn generic(kind: Kind, title: str) -> bool {
+    let names: Vec<str> = match kind {
+        .ClaudeCode => ["claude code", "claude"],
+        .CodexCli => ["codex"],
+        .Antigravity => ["agy", "antigravity", "antigravity cli"],
+        .OpenCode => ["opencode", "open-code", "opencode2"],
+        _ => [],
+    }
+    names.contains(std.text.ascii_lower_str(title.trim()))
+}
+
+/// Everything one server lists.
+priv fn list_herdr(path: str, titles: Titles, stop: std.sync.Atomic<bool>) -> Listing
+needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { Error } {
+    if path.contains("herdr-core") { return list_core(path, stop)? }
+    let first = try ask(path, "agent.guarded_list", std.json.object().finish(), 2, stop)
+    let answer = match first {
+        .Ok(value) => value.clone(),
+        .Err(e) => {
+            if (try list_core(path, stop)) is .Ok(listing) { return move listing }
+            fail e.clone()
+        },
+    }
+    if answer.get_view("result") is .Some(result) { return list_guarded(path, result, titles, stop)? }
+    if answer.get_view("error") is .Some(e) { if number_text(e, "code") == "-32601" { return list_core(path, stop)? } }
+    // This version cannot send. Its sessions are shown, and there is deliberately no other way in.
+    let targets: Vec<Target> = []
+    for agent in listed(path, stop)? { if old_target(path, "", "", agent, titles) is .Some(t) { targets.push(t.clone()) } }
+    Listing { targets, guarded: false, machine: "" }
+}
+
+/// A JSON number as text, for codes that may be negative.
+priv fn number_text(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(n) { n.encode() } else { "" } }
+
+priv fn listed(path: str, stop: std.sync.Atomic<bool>) -> Vec<std.json.Value> needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { Error } {
+    let answer = ask(path, "agent.list", std.json.object().finish(), 2, stop)?
+    let .Some(result) = answer.get_view("result") else { fail Error { message: INCOMPATIBLE.clone() } }
+    agents_in(result) ?? fail Error { message: INCOMPATIBLE.clone() }
+}
+
+/// The agents an answer lists, at most as many as a server may show.
+priv fn agents_in(result: std.json.Value) -> Option<Vec<std.json.Value>> {
+    let .Some(list) = result.get_view("agents") else { return .None }
+    if !list.is_array() { return .None }
+    let agents: Vec<std.json.Value> = []
+    for i in 0..std.num.min(list.len(), MAX_AGENTS) { if list.at_view(i) is .Some(item) { agents.push(item.to_owned()) } }
+    .Some(agents)
+}
+
+/// The old Herdr's sessions in pane order. Only those it vouches for carry a guard and can be sent to.
+priv fn list_guarded(path: str, result: std.json.Value, titles: Titles, stop: std.sync.Atomic<bool>) -> Listing
+needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { Error } {
+    let epoch = field(result, "server_epoch")
+    if epoch.is_empty() || epoch.len() > 128 { fail Error { message: INCOMPATIBLE.clone() } }
+    let guarded = agents_in(result) ?? fail Error { message: INCOMPATIBLE.clone() }
+    let order: Vec<std.json.Value> = (try listed(path, stop)).ok() ?? []
+    let targets: Vec<Target> = []
+    for agent in order {
+        let pane = field(agent, "pane_id")
+        // The guard belongs to the guarded snapshot, so that snapshot's details go with it.
+        let entry = guarded.find({ g => field(g, "agent.pane_id") == pane && valid_guard(field(g, "guard")) })
+        let found = match entry {
+            .Some(g) => guarded_target(path, epoch, g, titles),
+            .None => old_target(path, epoch, "", agent, titles),
+        }
+        if found is .Some(t) { targets.push(t.clone()) }
+    }
+    // A session guarded between the two answers comes after the others.
+    for g in guarded {
+        let pane = field(g, "agent.pane_id")
+        if !valid_guard(field(g, "guard")) || order.any({ agent => field(agent, "pane_id") == pane }) { continue }
+        if guarded_target(path, epoch, g, titles) is .Some(t) { targets.push(t.clone()) }
+    }
+    Listing { targets, guarded: true, machine: "" }
+}
+
+priv fn valid_guard(guard: str) -> bool { guard.len() == 64 && std.bytes.of_str(guard).all({ b => std.text.is_ascii_hexdigit(b) }) }
+
+priv fn guarded_target(path: str, epoch: str, entry: std.json.Value, titles: Titles) -> Option<Target> {
+    let .Some(agent) = entry.get_view("agent") else { return .None }
+    old_target(path, epoch, field(entry, "guard"), agent, titles)
+}
+
+/// One session as the old Herdr describes it.
+priv fn old_target(path: str, epoch: str, guard: str, agent: std.json.Value, titles: Titles) -> Option<Target> {
+    let kind = Kind.from_herdr(field(agent, "agent"))
+    let pane = field(agent, "pane_id")
+    if kind is .Unknown || pane.is_empty() { return .None }
+    let own_session = field(agent, "agent_session.kind") == "id"
+    let session = field(agent, "agent_session.value")
+    let terminal = field(agent, "terminal_title_stripped").trim()
+    let shown = if generic(kind, terminal) { "" } else { terminal }
+    let title = match kind {
+        // Codex mixes other things into its terminal title, so only its own index names a thread.
+        .CodexCli => titles.of(kind, if field(agent, "agent_session.agent") == "codex" { session } else { "" }),
+        .Antigravity | .OpenCode if own_session && !titles.of(kind, session).is_empty() => titles.of(kind, session),
+        _ => shown,
+    }
+    let name = field(agent, "name")
+    .Some(Target {
+        kind, name: label(if name.trim().is_empty() { pane } else { name }, 80), title: label(title.trim(), MAX_TITLE),
+        project: label(first_text(agent, ["foreground_cwd", "cwd"]), MAX_TITLE), status: Status.from_id(field(agent, "agent_status")),
+        session_id: if own_session && session.len() <= 128 { label(session, 128) } else { "" },
+        herdr: .Some(Pane { socket: path.clone(), epoch: epoch.clone(), id: pane, guard: guard.clone() }),
+    })
+}
+
+/// The first of the texts at these paths that is not blank.
+priv fn first_text(v: std.json.Value, paths: [str]) -> str {
+    for path in paths { let text = field(v, path); if !text.trim().is_empty() { return text } }
+    ""
+}
+
+/// The new Herdr's sessions, on this computer and on the machines it is linked to.
+priv fn list_core(path: str, stop: std.sync.Atomic<bool>) -> Listing needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { Error } {
+    let about: std.json.Value = (try ask(path, "server.status", std.json.object().finish(), 2, stop)).ok() ?? std.json.Value.Null
+    let id = field(about, "result.core.id")
+    let epoch = "core:${if id.is_empty() { "core" } else { id }}"
+    let only_open = std.json.object()
+    only_open.push("all", .Bool { value: false })
+    let answer = ask(path, "terminal.list", only_open.finish(), 2, stop)?
+    let .Some(terminals) = answer_list(answer) else { fail Error { message: "Herdr Core returned an invalid terminal list." } }
+    let targets: Vec<Target> = []
+    for i in 0..terminals.len() {
+        let .Some(terminal) = terminals.at_view(i) else { continue }
+        if field(terminal, "state") != "live" { continue }
+        if core_target(path, epoch, terminal) is .Some(t) { targets.push(t.clone()) }
+    }
+    Listing { targets, guarded: true, machine: label(field(about, "result.core.name"), 80) }
+}
+
+priv fn answer_list(answer: std.json.Value) -> Option<view std.json.Value> {
+    let .Some(result) = answer.get_view("result") else { return .None }
+    let .Some(terminals) = result.get_view("terminals") else { return .None }
+    if terminals.is_array() { .Some(terminals) } else { .None }
+}
+
+/// The agent a terminal runs, from what it reports, what runs in front, and how it was started.
+priv fn core_kind(terminal: std.json.Value) -> Kind {
+    let names = [field(terminal, "status.app"), field(terminal, "foreground.name")].to_vec()
+    if terminal.get_view("foreground") is .Some(front) { push_words(mut names, front) }
+    push_words(mut names, terminal)
+    names.push(field(terminal, "template"))
+    names.push(field(terminal, "name"))
+    for name in names { let kind = Kind.from_herdr(name); if kind != .Unknown { return kind } }
+    .Unknown
+}
+
+/// Adds the last path part of every word a program was started with.
+priv fn push_words(mut names: Vec<str>, v: std.json.Value) {
+    let .Some(words) = v.get_view("argv") else { return }
+    for i in 0..words.len() {
+        let .Some(word) = words.at_view(i) else { continue }
+        let text = word.as_str() ?? ""
+        names.push((try std.path.file_name(text)).ok() ?? "")
+    }
+}
+
+/// What tells the exact agent in a terminal from a later one: when the terminal was made and the
+/// process in front. Empty when a terminal on another machine does not say; those cannot be sent to.
+priv fn core_guard(terminal: std.json.Value, address: str) -> str {
+    let created = number(terminal, "created_ms")
+    let pid = number(terminal, "foreground.pid")
+    if created > 0 && pid > 0 { return "core:$created:$pid" }
+    if address.contains("/") { "" } else { "core" }
+}
+
+/// One terminal of the new Herdr, when an agent runs in it.
+priv fn core_target(path: str, epoch: str, terminal: std.json.Value) -> Option<Target> {
+    let kind = core_kind(terminal)
+    let address = field(terminal, "address")
+    if kind is .Unknown || address.is_empty() { return .None }
+    let reported = field(terminal, "status.title").trim()
+    let shown = field(terminal, "title").trim()
+    // A shell prompt such as `me@host: ~` is not the session's title.
+    let usable = !generic(kind, shown) && !(shown.contains("@") && shown.contains(":"))
+    let title = if !reported.is_empty() { reported } else if usable { shown } else { "" }
+    let status = Status.from_id(field(terminal, "status.state"))
+    let name = first_text(terminal, ["name", "labels.where", "address"])
+    let pid = number(terminal, "foreground.pid")
+    let changed = number(terminal, "status_ms")
+    .Some(Target {
+        kind, name: label(name, 80), title: label(title, MAX_TITLE), project: label(first_text(terminal, ["foreground.cwd", "cwd"]), MAX_TITLE),
+        status: if status is .Unknown { .Idle } else { status }, pid: if pid > 0 { pid } else { number(terminal, "pid") },
+        herdr: .Some(Pane { socket: path.clone(), epoch: epoch.clone(), id: address, guard: core_guard(terminal, address) }),
+        active_ms: if changed > 0 { changed } else { number(terminal, "created_ms") }, note: label(field(terminal, "status.msg").trim(), MAX_TITLE),
+    })
+}
+
+/// Sends once through Herdr and never repeats, whatever the answer.
+priv fn send_herdr(target: Target, pane: Pane, text: str, stop: std.sync.Atomic<bool>) -> Outcome
+needs { std.os.Libc, std.sys.Clock, std.sys.Random } {
+    if pane.epoch.starts_with("core:") { send_core(target.kind, pane, text, stop) } else { send_guarded(pane, text, stop) }
+}
+
+priv fn send_core(kind: Kind, pane: Pane, text: str, stop: std.sync.Atomic<bool>) -> Outcome needs { std.os.Libc, std.sys.Clock, std.sys.Random } {
+    let .Ok(seen) = (try ask(pane.socket, "terminal.get", texts([("terminal", pane.id.clone())]), 10, stop)) else { return .Rejected }
+    let .Some(terminal) = seen.get_view("result") else { return .Rejected }
+    let same = field(terminal, "state") == "live" && core_guard(terminal, pane.id) == pane.guard && core_kind(terminal) == kind
+    if !same || stop.load(.Relaxed) { return .Rejected }
+    let o = std.json.object()
+    o.push("terminal", .Str { value: pane.id.clone() })
+    o.push("text", .Str { value: text.clone() })
+    o.push("force", .Bool { value: false })
+    // Herdr first waits until the person's own half-written input there is gone.
+    let .Ok(answer) = (try ask(pane.socket, "terminal.send", o.finish(), 120, stop)) else { return .Unconfirmed }
+    if answer.get_view("result") is .Some(result) { if result.get_view("turn").is_some() { return .Accepted } }
+    match field(answer, "error.data.kind") { "blocked" | "finished" | "not_found" | "status_mismatch" => .Rejected, _ => .Unconfirmed }
+}
+
+/// The old Herdr checks its guard itself and keeps a receipt, which is all that is asked for again.
+priv fn send_guarded(pane: Pane, text: str, stop: std.sync.Atomic<bool>) -> Outcome needs { std.os.Libc, std.sys.Clock, std.sys.Random } {
+    let .Ok(id) = (try std.Uuid.v4()) else { return .Rejected }
+    let operation = id.text()
+    let o = std.json.object()
+    let named = [
+        ("target", pane.id.clone()), ("server_epoch", pane.epoch.clone()), ("guard", pane.guard.clone()), ("operation_id", operation.clone()),
+        ("text", text.clone()),
+    ]
+    for pair in named { o.push(pair.0, .Str { value: pair.1.clone() }) }
+    o.push("expires_at_unix_ms", std.json.Value.from_u64(wall_ms() + 5_000))
+    if (try ask(pane.socket, "agent.prompt_guarded", o.finish(), 2, stop)) is .Ok(answer) {
+        if receipt(answer, pane.epoch, operation) is .Some(outcome) { return outcome }
+        if field(answer, "error.code") == "guarded_prompt_rejected" { return .Rejected }
+    }
+    let question = texts([("server_epoch", pane.epoch.clone()), ("operation_id", operation.clone())])
+    let deadline = std.sys.Clock.now() + 6 * SECOND
+    while !stop.load(.Relaxed) && std.sys.Clock.now() < deadline {
+        if (try ask(pane.socket, "agent.prompt_receipt", question, 2, stop)) is .Ok(answer) {
+            if receipt(answer, pane.epoch, operation) is .Some(outcome) { return outcome }
+            if answer.get_view("error").is_some() { return .Unconfirmed }
+        }
+        std.sys.Clock.sleep(std.time.millis(150))
+    }
+    .Unconfirmed
+}
+
+/// What a receipt says, when it is for exactly this message.
+priv fn receipt(answer: std.json.Value, epoch: str, operation: str) -> Option<Outcome> {
+    if field(answer, "result.server_epoch") != epoch || field(answer, "result.operation_id") != operation { return .None }
+    match field(answer, "result.state") { "accepted" => .Some(.Accepted), "rejected" => .Some(.Rejected), "uncertain" => .Some(.Unconfirmed), _ => .None }
+}
+
+/// Milliseconds since 1970.
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1_000_000).to_u64() }

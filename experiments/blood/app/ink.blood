@@ -1,0 +1,278 @@
+/// Drawing on the screen while dictating. A held key turns the pointer into a pen, and what was drawn, pointed at
+/// and said meanwhile becomes a small illustrated note for the agent that gets the words.
+namespace mluva.ink
+
+/// When it is on, and the key to hold; saved in the installed app's shape.
+pub struct Settings { pub enabled: bool = true, pub modifier: annotate.Modifier = .Shift }
+
+priv const NAMES: [str; 4] = ["shift", "control", "alt", "super"]
+/// The keys as their keyboard names them.
+pub fn labels() -> [str; 4] { if desktop.on_mac() { ["Shift", "Control", "Option", "Command"] } else { ["Shift", "Control", "Alt", "Super"] } }
+priv const KEYS: [annotate.Modifier; 4] = [.Shift, .Control, .Alt, .Super]
+
+pub fn Settings.at(s: Settings) -> u64 {
+    for i in 0..KEYS.len() { if KEYS[i] == s.modifier { return i } }
+    0
+}
+
+pub fn Settings.choose(mut s: Settings, i: u64) { if i < KEYS.len() { s.modifier = KEYS[i] } }
+
+priv fn unreadable() -> store.Error { store.Error.Invalid { message: "Screen annotation settings could not be read; the original file was preserved." } }
+
+/// The settings and what went wrong reading them.
+pub fn load(path: str) -> (Settings, str) needs { std.sys.Fs } {
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) { return (Settings {}, "") }
+    let s = Settings {}
+    let read: Result<(), store.Error> = try {
+        let body = std.sys.Fs.read_text(path) catch { _ => fail unreadable() }
+        let v = std.json.Value.parse(body) catch { _ => fail unreadable() }
+        if v.get_view("enabled") is .Some(on) { s.enabled = on.as_bool() ?? true }
+        if v.get_view("modifier") is .Some(name) { for i in 0..NAMES.len() { if name.as_str() == .Some(NAMES[i]) { s.modifier = KEYS[i] } } }
+    }
+    (s, if read is .Err(e) { e.text() } else { "" })
+}
+
+pub fn Settings.save(s: Settings, path: str) needs { std.sys.Fs } fails { store.Error } {
+    let o = std.json.object()
+    o.push("enabled", .Bool { value: s.enabled })
+    o.push("modifier", .Str { value: NAMES[s.at()].clone() })
+    store.write_private(path, std.bytes.of_str(o.finish().encode()), false)?
+}
+
+/// The recording that is being drawn on. The window, the keys and the camera share it.
+pub struct Paper {
+    pub on: bool = false
+    pub began_ns: u64 = 0
+    pub ended_ns: u64 = 0
+    pub socket: str = ""
+    pub screens: Vec<annotate.Screen> = []
+    /// A Mac's screens as the main thread saw them last; a recording draws on those.
+    pub around: Vec<annotate.Screen> = []
+    pub drawing: annotate.Drawing
+    /// A release of the key that came before its press.
+    loose_ns: u64 = 0
+}
+
+pub fn blank() -> Paper { Paper { drawing: annotate.Drawing.new([], "") } }
+
+/// Milliseconds of the recording, which stand still once it ended.
+pub fn Paper.time(p: Paper, now: u64) -> u64 {
+    let t = if p.ended_ns > 0 { p.ended_ns } else { now }
+    if t > p.began_ns { (t - p.began_ns) / 1_000_000 } else { 0 }
+}
+
+/// Every press and release runs a program of its own, so a quick tap can arrive the wrong way round.
+priv const SWAPPED_NS: u64 = 150_000_000
+
+@derive(Copy, Eq)
+pub enum Stroke { Down, Up, Pin }
+
+pub enum Job {
+    Begin { began_ns: u64, modifier: annotate.Modifier }
+    Shoot
+    /// The recording is over. With a name its drawings are handed out under it, otherwise they are thrown away.
+    End { name: str }
+}
+
+/// What was drawn during one recording, with its raw pictures.
+pub struct Sketch { pub name: str, pub capture: annotate.Capture, pub folder: str }
+
+/// The drawing key, or a click with it held.
+pub fn touch(paper: std.sync.Mutex<Paper>, camera: std.sync.Channel<Job>, what: Stroke) needs { std.os.Libc, std.sys.Clock } {
+    let socket = paper.with { mut p => if p.on { p.socket.clone() } else { "" } }
+    if socket.is_empty() { return }
+    let cursor = if what is .Up { Option<annotate.Point>.None } else { annotate.cursor(socket) }
+    let now = std.sys.Clock.now()
+    let wants = paper.with { mut p =>
+        if !p.on { return false }
+        let t = p.time(now)
+        match what {
+            .Down => if p.loose_ns > 0 && now - p.loose_ns < SWAPPED_NS { p.loose_ns = 0 } else { p.drawing.key_down(cursor) }
+            .Up => {
+                p.loose_ns = if p.drawing.drawing() { 0 } else { now }
+                p.drawing.key_up(t)
+            }
+            .Pin => p.drawing.pressed(cursor, t)
+        }
+        p.drawing.wants()
+    }
+    if wants { let _ = camera.send(.Shoot) }
+}
+
+/// The pointer moved over the screen `i` while the key is held.
+pub fn draw(paper: std.sync.Mutex<Paper>, camera: std.sync.Channel<Job>, i: u64, x: f32, y: f32, now: u64) {
+    let wants = paper.with { mut p =>
+        if !p.on || i >= p.screens.len() { return false }
+        p.drawing.moved(p.screens[i].name, x.to_f64(), y.to_f64(), p.time(now))
+        p.drawing.wants()
+    }
+    if wants { let _ = camera.send(.Shoot) }
+}
+
+/// A click on the glass over a Mac's screen `i`. Hyprland keeps its click from the glass and reports it by itself.
+pub fn pin(paper: std.sync.Mutex<Paper>, camera: std.sync.Channel<Job>, i: u64, x: f32, y: f32, now: u64) {
+    let wants = paper.with { mut p =>
+        if !p.on || i >= p.screens.len() { return false }
+        p.drawing.pressed(.Some(annotate.Point { x: p.screens[i].x + x.to_f64(), y: p.screens[i].y + y.to_f64() }), p.time(now))
+        p.drawing.wants()
+    }
+    if wants { let _ = camera.send(.Shoot) }
+}
+
+/// Ends the drawing with the recording. Returns whether something was drawn; then its `Sketch` follows.
+pub fn end(paper: std.sync.Mutex<Paper>, camera: std.sync.Channel<Job>, name: str) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let marked = paper.with { mut p =>
+        let had = p.on && p.drawing.has_marks()
+        p.on = false
+        p.ended_ns = now
+        had
+    }
+    let keep = marked && !name.is_empty()
+    let _ = camera.send(.End { name: if keep { name.clone() } else { "" } })
+    keep
+}
+
+/// Where the desktop answers, read once on the main thread.
+pub struct Desk { pub runtime: str, pub signature: str, pub program: str }
+
+/// How many words a text has.
+pub fn count(text: str) -> u64 { words.word_count(text) }
+
+/// Serves one recording after the other until `camera` closes.
+pub fn run(d: Desk, paper: std.sync.Mutex<Paper>, camera: std.sync.Channel<Job>, sketches: std.sync.Channel<Sketch>, news: std.sync.Channel<mluva.desk.News>, bell: std.os.Fd)
+needs { desktop.Mac, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    annotate.remove_stale_frames(d.runtime, "")
+    if (try annotate.desktop(d.runtime, d.signature)) is .Ok(there) { let _ = annotate.unbind_all(there.socket) }
+    // A desktop that cannot do it says so once, not with every recording.
+    let told = ""
+    while (try camera.recv()) is .Ok(job) {
+        let .Begin { began_ns, modifier } = job else { continue }
+        let done: Result<(), annotate.Error> = try { if desktop.on_mac() { sitting_on_mac(paper, camera, sketches, bell, began_ns, modifier)? } else { sitting(d, paper, camera, sketches, bell, began_ns, modifier)? } }
+        if done is .Err(e) && e.message != told {
+            told = e.message.clone()
+            let _ = news.send(.Said(e.message.clone()))
+            let _ = try std.os.write_all(bell, [1])
+        }
+    }
+}
+
+/// One recording: binds the keys, takes the pictures that are asked for and hands out what was drawn.
+priv fn sitting(d: Desk, paper: std.sync.Mutex<Paper>, camera: std.sync.Channel<Job>, sketches: std.sync.Channel<Sketch>, bell: std.os.Fd, began_ns: u64, modifier: annotate.Modifier)
+needs { desktop.Mac, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { annotate.Error } {
+    let there = annotate.desktop(d.runtime, d.signature)?
+    let folder = annotate.frames_folder(d.runtime)?
+    errdefer annotate.remove_frames(folder)
+    let token = annotate.new_token()?
+    annotate.bind_keys(there.socket, "Mluva Blood", d.program, token, modifier)?
+    defer { let _ = annotate.unbind_keys(there.socket, token) }
+    let screens = annotate.screens(there.socket)
+    paper.with { mut p =>
+        p = Paper { on: true, began_ns, socket: there.socket.clone(), screens: screens.clone(), drawing: annotate.Drawing.new(screens.clone(), folder) }
+    }
+    let _ = try std.os.write_all(bell, [1])
+    let stop = std.sync.Atomic.new(false)
+    let name = ""
+    scope {
+        let eyes = fork { annotate.watch_focus(there.events, stop) { focus =>
+            let now = std.sys.Clock.now()
+            paper.with { mut p => p.drawing.focused(focus, p.time(now)) }
+        } }
+        while (try camera.recv()) is .Ok(job) {
+            shoot(paper, there.socket, bell)
+            if job is .End { name: whose } { name = whose.clone(); break }
+        }
+        stop.store(true, .Relaxed)
+        std.tasks.Task.join_ok(move eyes)
+    }
+    let now = std.sys.Clock.now()
+    let capture = paper.with { mut p =>
+        let t = p.time(now)
+        let used = std.mem.replace(mut p.drawing, annotate.Drawing.new([], ""))
+        p.on = false
+        annotate.Drawing.finish(move used, t)
+    }
+    if name.is_empty() { annotate.remove_frames(folder) } else { let _ = sketches.send(Sketch { name, capture, folder }) }
+}
+
+/// The same on a Mac, where nothing is bound: the key and the pointer are looked at until the recording ends.
+priv fn sitting_on_mac(paper: std.sync.Mutex<Paper>, camera: std.sync.Channel<Job>, sketches: std.sync.Channel<Sketch>, bell: std.os.Fd, began_ns: u64, modifier: annotate.Modifier)
+needs { desktop.Mac, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { annotate.Error } {
+    if !(desktop.allowed(.ScreenRecording) is .Granted) { fail annotate.Error { message: "Screen annotation needs Screen Recording access. Recording continues without it." } }
+    paper.with { mut p =>
+        let screens = p.around.clone()
+        p = Paper { on: true, began_ns, screens: screens.clone(), around: screens.clone(), drawing: annotate.Drawing.apart(screens) }
+    }
+    let _ = try std.os.write_all(bell, [1])
+    let stop = std.sync.Atomic.new(false)
+    let name = ""
+    scope {
+        let eyes = fork { watch_hand(paper, camera, stop, bell, modifier) }
+        while (try camera.recv()) is .Ok(job) {
+            shoot(paper, "", bell)
+            if job is .End { name: whose } { name = whose.clone(); break }
+        }
+        stop.store(true, .Relaxed)
+        std.tasks.Task.join_ok(move eyes)
+    }
+    let now = std.sys.Clock.now()
+    let capture = paper.with { mut p =>
+        let t = p.time(now)
+        let used = std.mem.replace(mut p.drawing, annotate.Drawing.new([], ""))
+        p.on = false
+        annotate.Drawing.finish(move used, t)
+    }
+    if !name.is_empty() { let _ = sketches.send(Sketch { name, capture, folder: "" }) }
+}
+
+/// Sixty times a second, as the present Mac app.
+priv const LOOK_NS: u64 = 16_000_000
+
+priv fn watch_hand(paper: std.sync.Mutex<Paper>, camera: std.sync.Channel<Job>, stop: std.sync.Atomic<bool>, bell: std.os.Fd, modifier: annotate.Modifier) needs { desktop.Mac, std.os.Libc, std.sys.Clock } {
+    let hold = annotate.Hold.new(modifier)
+    let held = false
+    while !stop.load(.Relaxed) {
+        let hand = desktop.hand()
+        let now = std.sys.Clock.now()
+        let (drawing, wants) = paper.with { mut p =>
+            if !p.on { return (false, false) }
+            let t = p.time(now)
+            hold.follow(mut p.drawing, hand.flags, annotate.Point { x: hand.x, y: hand.y }, t)
+            hold.notice(mut p.drawing, hand.front, hand.spaces, t)
+            (p.drawing.drawing(), p.drawing.wants())
+        }
+        if wants { let _ = camera.send(.Shoot) }
+        // While the key is held the window draws by its own clock.
+        if drawing != held { held = drawing; let _ = try std.os.write_all(bell, [1]) }
+        std.sys.Clock.sleep(std.time.nanos(LOOK_NS))
+    }
+}
+
+/// A Mac's picture of a screen, from memory to memory.
+priv fn snap(shot: annotate.Shot) -> Option<annotate.Frame> needs { desktop.Mac } {
+    let boxes = annotate.mac_windows(desktop.window_lines(), shot.screen)
+    let (width, height) = annotate.mac_size(shot.screen)
+    annotate.held_frame(shot, desktop.picture(shot.screen.display, width, height), boxes)
+}
+
+/// Takes every picture that is wanted now.
+priv fn shoot(paper: std.sync.Mutex<Paper>, socket: str, bell: std.os.Fd) needs { desktop.Mac, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    while paper.with({ mut p => p.drawing.next_shot() }) is .Some(shot) {
+        let frame = if desktop.on_mac() { snap(shot) } else { annotate.take(shot, socket) }
+        let now = std.sys.Clock.now()
+        paper.with { mut p => p.drawing.taken(shot, move frame, p.time(now)) }
+        let _ = try std.os.write_all(bell, [1])
+    }
+}
+
+/// What one screen shows now.
+pub fn paint(mut c: ui.canvas.Ctx, shapes: annotate.Shapes) {
+    for l in shapes.lines { c.line(place(l.a), place(l.b), stroke(l.width, l.colour)) }
+    for r in shapes.rings { c.arc(place(r.centre), r.radius.to_f32(), 0.0, 6.2831855, stroke(r.width, r.colour)) }
+}
+
+priv fn place(p: annotate.Point) -> ui.canvas.Pt { ui.canvas.Pt { x: p.x.to_f32(), y: p.y.to_f32() } }
+priv fn stroke(width: f64, c: annotate.Colour) -> ui.canvas.StrokeStyle {
+    let hex = (c.r * 255.0).to_u32() * 65_536 + (c.g * 255.0).to_u32() * 256 + (c.b * 255.0).to_u32()
+    ui.canvas.StrokeStyle { width: width.to_f32(), ink: ui.Color.from_rgb(hex, c.a.to_f32()) }
+}

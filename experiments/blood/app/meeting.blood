@@ -1,0 +1,539 @@
+/// The Meeting page: one explicit recording of the microphone and the computer's sound, and the archive of kept meetings.
+/// It never pastes anything.
+namespace mluva.meeting
+
+/// The usual sound device, by the name the person sees.
+priv const USUAL: str = "Default (automatic)"
+priv const SECOND: u64 = 1_000_000_000
+
+@derive(Copy, Eq)
+pub enum Phase {
+    Idle
+    Starting
+    Recording { since: u64 }
+    /// Stopped or cancelled; the worker is on it.
+    Processing
+    Cancelling
+    Retrying
+}
+
+/// Parts of the page that fold open.
+@derive(Copy, Eq)
+pub enum Part { Boundary, Notes, Transcript, Warnings }
+
+/// One kept meeting as the list shows it.
+pub struct Row { pub record: meeting.Record, pub retained: bool, pub when: str }
+
+/// Work for the recorder, one after another.
+pub enum Order { Start, Stop, Cancel, Retry(str) }
+
+/// Quick work on the archive, also while a meeting runs.
+pub enum Errand {
+    List
+    Rename { id: str, title: str }
+    Delete(str)
+    Export { id: str, format: meeting.Format }
+}
+
+pub enum Word {
+    /// Both tracks run.
+    Started
+    Rows { rows: Vec<Row>, damaged: bool }
+    /// The recorder is free again. `unsaved` are words that are kept nowhere.
+    Ended { status: str, unsaved: str }
+    Said(str)
+    /// One step for the timing ledger; never from Incognito.
+    Timing { id: str, stage: store.Stage, provider: store.Provider, outcome: store.Outcome, seconds: f64 }
+}
+
+pub enum Msg {
+    Toggle
+    Cancel
+    Unfold(Part)
+    Open(str)
+    Title(str)
+    SaveTitle
+    Copy
+    Retry
+    Export(meeting.Format)
+    /// Asks first.
+    Delete
+    Keep
+    DeleteNow
+}
+
+/// What the app must do for it.
+pub enum Ask {
+    Order(Order)
+    Errand(Errand)
+    CopyText(str)
+    /// Show these words in the editor without saving them.
+    ShowText(str)
+    Timing { id: str, stage: store.Stage, provider: store.Provider, outcome: store.Outcome, seconds: f64 }
+}
+
+pub struct State {
+    pub phase: Phase = .Idle
+    pub asks: Vec<Ask> = []
+    pub rows: Vec<Row> = []
+    /// The names of the chosen devices.
+    pub microphone: str = "Default (automatic)"
+    pub output: str = "Default (automatic)"
+    /// A dictation runs or is being recognised.
+    pub dictating: bool = false
+    said: str = "Meeting is idle"
+    damaged: bool = false
+    now: u64 = 0
+    incognito: bool = false
+    /// Whether the running meeting is Incognito, whatever the setting says by now.
+    secret: bool = false
+    twelve_hours: bool = false
+    model: str = ""
+    open: str = ""
+    title: str = ""
+    deleting: bool = false
+    unfolded: Vec<Part> = []
+    /// The meeting that is being recognised again.
+    retrying: str = ""
+}
+
+/// Whether the recorder has work. A dictation must wait until then.
+pub fn State.busy(s: State) -> bool { !(s.phase is .Idle) }
+
+/// Whether the page needs the clock soon.
+pub fn State.ticks(s: State) -> bool { s.phase is .Recording { .. } }
+
+/// Asks for the kept meetings. Call it once at the start.
+pub fn State.start(mut s: State) { s.asks.push(.Errand(.List)) }
+
+/// Once per turn of the window: the clock and the settings that the page shows.
+pub fn State.tick(mut s: State, now: u64, c: store.Config) {
+    s.now = now
+    s.incognito = c.incognito_mode
+    s.model = c.transcription_model.clone()
+    let twelve = c.time_format == "12h"
+    if twelve != s.twelve_hours { s.twelve_hours = twelve; s.start() }
+}
+
+pub fn State.hear(mut s: State, move w: Word) {
+    match move w {
+        .Started => {
+            // A cancel may have come first; then the recorder is already ending.
+            if s.phase is .Starting { s.phase = .Recording { since: s.now } }
+        }
+        .Rows { rows, damaged } => {
+            s.rows = rows
+            s.damaged = damaged
+            if s.opened() is .None { s.open = "" }
+        }
+        .Ended { status, unsaved } => {
+            s.phase = .Idle
+            s.retrying = ""
+            s.said = status
+            if !unsaved.is_empty() { s.asks.push(.ShowText(unsaved)) }
+        }
+        .Said(text) => s.said = text
+        .Timing { id, stage, provider, outcome, seconds } => s.asks.push(.Timing { id, stage, provider, outcome, seconds })
+    }
+}
+
+priv fn State.opened(s: State) -> Option<meeting.Record> {
+    for r in s.rows { if r.record.id == s.open { return .Some(r.record.clone()) } }
+    .None
+}
+
+priv fn State.toggle(mut s: State) {
+    match s.phase {
+        .Processing | .Cancelling => s.said = "The stopped Meeting is still being transcribed."
+        .Retrying => s.said = "Finish the retained Meeting retry before starting another capture."
+        .Recording { .. } => {
+            s.phase = .Processing
+            s.said = "Finalizing microphone and system audio, then transcribing with ${store.scribe_display_name(s.model)}…"
+            s.asks.push(.Order(.Stop))
+        }
+        .Starting => ()
+        .Idle => {
+            if s.dictating { s.said = "Finish the active dictation capture before starting Meeting."; return }
+            s.phase = .Starting
+            s.secret = s.incognito
+            s.asks.push(.Order(.Start))
+        }
+    }
+}
+
+/// Ends a running recording and erases it. False when there is none, so that Escape can mean something else.
+pub fn State.cancel(mut s: State) -> bool {
+    if !(s.phase is .Starting | .Recording { .. }) { return false }
+    s.phase = .Cancelling
+    s.asks.push(.Order(.Cancel))
+    true
+}
+
+priv fn State.retry(mut s: State) {
+    if s.phase is .Retrying { s.said = "A transcription retry is already in progress."; return }
+    if s.busy() { s.said = "Finish the active Meeting capture before retrying retained audio."; return }
+    if s.dictating { s.said = "Finish the active dictation capture before retrying this Meeting."; return }
+    s.phase = .Retrying
+    s.retrying = s.open.clone()
+    s.said = "Retrying retained Meeting audio with ElevenLabs ${store.scribe_display_name(s.model)}…"
+    s.asks.push(.Order(.Retry(s.open.clone())))
+}
+
+pub fn update(mut s: State, move m: Msg) {
+    match move m {
+        .Toggle => s.toggle()
+        .Cancel => { let _ = s.cancel() }
+        .Unfold(part) => if s.unfolded.contains(part) { s.unfolded.retain { p => p != part } } else { s.unfolded.push(part) }
+        .Open(id) => {
+            s.open = if s.open == id { "" } else { id }
+            s.deleting = false
+            s.unfolded.retain { p => p is .Boundary }
+            s.title = if s.opened() is .Some(r) { r.title ?? "" } else { "" }
+        }
+        .Title(t) => s.title = move t
+        .SaveTitle => s.asks.push(.Errand(.Rename { id: s.open.clone(), title: s.title.clone() }))
+        .Copy => if s.opened() is .Some(r) { s.asks.push(.CopyText(r.transcript.clone())) }
+        .Retry => s.retry()
+        .Export(format) => s.asks.push(.Errand(.Export { id: s.open.clone(), format }))
+        .Delete => if s.retrying == s.open { s.said = "Wait for the active Meeting retry before deleting this record." } else { s.deleting = true }
+        .Keep => s.deleting = false
+        .DeleteNow => {
+            s.deleting = false
+            s.asks.push(.Errand(.Delete(s.open.clone())))
+        }
+    }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The one line that says what the recorder does.
+pub fn State.status(s: State) -> str {
+    let .Recording { since } = s.phase else { return s.said.clone() }
+    let t = (s.now - std.num.min(since, s.now)) / SECOND
+    "Meeting ${two(t / 60)}:${two(t % 60)} · ${s.microphone} + ${s.output} · ${if s.secret { "Incognito · erase after transcription" } else { "private archive" }}"
+}
+
+/// How long a meeting was.
+priv fn length(seconds: f64) -> str {
+    let t = std.num.max(seconds + 0.5, 0.0).to_u64()
+    if t < 3_600 { "${t / 60}:${two(t % 60)}" } else { "${t / 3_600}:${two(t % 3_600 / 60)}:${two(t % 60)}" }
+}
+
+priv fn first(text: str, count: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() { if n < count { std.text.push_char(mut out, c); n += 1 } }
+    out
+}
+
+/// A line that folds the text under it.
+priv fn fold(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, key: str, title: str, about: str, part: Part, body: |mut ui.View<Msg>| -> ()) {
+    let on = s.unfolded.contains(part)
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        let head = v.style(ui.Style { hover_bg: .Some(l.wash(0.055)), radius: mluva.look.RADIUS, pad: ui.Insets.xy(8.0, 6.0), ..ui.Style.plain() })
+        v.row("head", ui.Box { style: head, gap: 10.0, align: .Center }) { mut v =>
+            v.on_click(.Unfold(part))
+            v.describe_label(title)
+            v.col("words", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                mluva.look.text(mut v, l, "title", title, .Body)
+                if !about.is_empty() { mluva.look.clipped(mut v, l, "about", about, .Small) }
+            }
+            mluva.icon.draw(mut v, "fold", if on { mluva.icon.UP } else { mluva.icon.DOWN }, 16.0, l.c.ink_muted)
+        }
+        if on { v.col("body", ui.Box { gap: 10.0, pad: ui.Insets.xy(8.0, 4.0) }, body) }
+    }
+}
+
+priv fn block(mut v: ui.View<Msg>, l: mluva.look.Look, title: str, text: str) {
+    v.col(title, ui.Box { gap: 4.0 }) { mut v =>
+        mluva.look.text(mut v, l, "title", title, .Strong)
+        mluva.look.text(mut v, l, "text", text, .Body)
+    }
+}
+
+/// `text`, or `other` when there is none.
+priv fn given(text: str, other: str) -> str { if text.is_empty() { other.clone() } else { text.clone() } }
+
+priv fn details(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, row: Row) {
+    let r = row.record
+    let spoken = std.text.join(meeting.split_words(r.transcript), " ")
+    v.col("details", ui.Box { gap: 10.0, pad: ui.Insets { left: 12.0, top: 4.0, right: 12.0, bottom: 12.0 } }) { mut v =>
+        v.row("title", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            mluva.look.field(mut v, l, "field", "Optional title", s.title, .Fill, { move t => .Title(move t) })
+            v.key(.Enter, ui.Mods {}, .SaveTitle)
+            mluva.look.button(mut v, l, "save", "Save title", .Plain, .SaveTitle)
+        }
+        fold(mut v, l, s, "notes", "Summary and actions", "Review generated notes, decisions, action items, and speaker turns", .Notes) { mut v =>
+            block(mut v, l, "Summary", given(r.insights.summary, "No summary available."))
+            block(mut v, l, "Decisions", meeting.bullets(r.insights.decisions, "• "))
+            block(mut v, l, "Action items", meeting.bullets(r.insights.actions, "• "))
+            block(mut v, l, "Speakers", given(r.conversation(""), "Speaker labels unavailable."))
+        }
+        fold(mut v, l, s, "transcript", "Transcript", given(first(spoken, 100), "Transcription has not completed"), .Transcript) { mut v =>
+            block(mut v, l, "Full transcript", given(r.transcript, "Transcription has not completed."))
+        }
+        if !r.warnings.is_empty() {
+            fold(mut v, l, s, "warnings", "Capture warnings", "${r.warnings.len()} item${if r.warnings.len() == 1 { "" } else { "s" }}", .Warnings) { mut v =>
+                block(mut v, l, "Warnings", std.text.join(r.warnings, "\n"))
+            }
+        }
+        if s.deleting {
+            mluva.look.text(mut v, l, "sure", "Delete this Meeting?", .Strong)
+            mluva.look.text(mut v, l, "what", "The transcript, notes, metadata, and retained recording will be permanently deleted.", .Body)
+            v.row("answer", ui.Box { gap: 4.0 }) { mut v =>
+                mluva.look.button(mut v, l, "keep", "Cancel", .Plain, .Keep)
+                mluva.look.button(mut v, l, "delete", "Delete permanently", .Danger, .DeleteNow)
+            }
+            return
+        }
+        v.row("actions", ui.Box { gap: 4.0 }) { mut v =>
+            if !r.transcript.is_empty() { mluva.look.icon_text_button(mut v, l, "copy", mluva.icon.COPY, "Copy transcript", .Plain, .Copy) }
+            if r.failed && row.retained { mluva.look.button(mut v, l, "retry", "Retry transcription", .Primary, .Retry) }
+            mluva.look.icon_text_button(mut v, l, "markdown", mluva.icon.DOWNLOAD, "Export Markdown", .Plain, .Export(.Markdown))
+            mluva.look.icon_text_button(mut v, l, "json", mluva.icon.DOWNLOAD, "Export JSON", .Plain, .Export(.Json))
+            mluva.look.icon_text_button(mut v, l, "delete", mluva.icon.TRASH, "Delete", .Danger, .Delete)
+        }
+    }
+}
+
+priv fn entry(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, row: Row) {
+    let r = row.record
+    let on = s.open == r.id
+    let spoken = first(std.text.join(meeting.split_words(r.transcript), " "), 80)
+    let title = r.title ?? given(spoken, "Transcription failed — audio retained")
+    let about = "${if r.failed { "Failed" } else { "Completed" }} · ${length(r.duration)}${if row.retained { " · recovery audio" } else { "" }} · ${row.when}"
+    let whole = v.style(ui.Style { bg: .Some(if on { l.wash(0.035) } else { ui.Color.clear() }), border: .Some(l.c.outline.with_alpha(0.5)), border_w: 1.0, radius: mluva.look.RADIUS, ..ui.Style.plain() })
+    v.col(r.id, ui.Box { style: whole }) { mut v =>
+        let head = v.style(ui.Style { hover_bg: .Some(l.wash(0.055)), radius: mluva.look.RADIUS, pad: ui.Insets.xy(12.0, 8.0), ..ui.Style.plain() })
+        v.row("head", ui.Box { style: head, gap: 10.0, align: .Center }) { mut v =>
+            v.on_click(.Open(r.id.clone()))
+            v.describe_label(title)
+            v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+                mluva.look.clipped(mut v, l, "title", title, .Strong)
+                mluva.look.clipped(mut v, l, "about", about, .Small)
+            }
+            mluva.icon.draw(mut v, "fold", if on { mluva.icon.UP } else { mluva.icon.DOWN }, 16.0, l.c.ink_muted)
+        }
+        if on { details(mut v, l, s, row) }
+    }
+}
+
+pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+    mluva.look.page(mut v, "meeting", 680.0) { mut v =>
+        mluva.look.text(mut v, l, "maturity", "Experimental · Microphone plus system-audio capture, diarization, review, and archive still need manual acceptance.", .Small)
+        mluva.look.card(mut v, l, "card") { mut v =>
+            mluva.look.heading(mut v, l, "title", "Ready for an explicit Meeting", .Title)
+            mluva.look.text(mut v, l, "status", s.status(), .Quiet)
+            block(mut v, l, "Audio routes", "${s.microphone} + everything playing through ${s.output}")
+            if if s.busy() { s.secret } else { s.incognito } {
+                block(mut v, l, "Incognito for the next Meeting", "Uploaded to ElevenLabs after Stop; local audio and Meeting metadata are erased")
+            } else {
+                block(mut v, l, "Private local archive", "Uploaded to ElevenLabs after Stop; mixed audio is retained for explicit retry")
+            }
+            fold(mut v, l, s, "boundary", "Capture boundary and cloud processing", "", .Boundary) { mut v =>
+                mluva.look.text(mut v, l, "text", "System output is desktop-wide sink audio, not per-window capture. After Stop, audio is uploaded to ElevenLabs Scribe for transcription and speaker diarization. Meeting never pastes text.", .Body)
+            }
+            v.row("record", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                match s.phase {
+                    .Idle | .Starting => mluva.look.icon_text_button(mut v, l, "start", mluva.icon.PEOPLE, "Start Meeting capture", .Primary, .Toggle)
+                    .Recording { .. } => mluva.look.icon_text_button(mut v, l, "stop", mluva.icon.STOP, "Stop and transcribe Meeting", .Danger, .Toggle)
+                    _ => mluva.look.icon_text_button(mut v, l, "wait", mluva.icon.CLOCK, "Transcribing Meeting…", .Plain, .Toggle)
+                }
+                if s.phase is .Starting | .Recording { .. } { mluva.look.button(mut v, l, "cancel", "Cancel", .Plain, .Cancel) }
+            }
+            mluva.look.text(mut v, l, "hint", "Always explicit · microphone + system output · never auto-pastes", .Small)
+        }
+        v.row("archive", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            mluva.look.heading(mut v, l, "title", "Meeting archive", .Title)
+            v.space()
+            mluva.look.line(mut v, l, "count", "${s.rows.len()} saved", .Quiet)
+        }
+        if s.damaged {
+            block(mut v, l, "Meeting archive needs repair", "The existing file was preserved unchanged. Repair it before retaining another Meeting, or use Incognito for a non-persistent session.")
+        } else if s.rows.is_empty() {
+            block(mut v, l, "No saved meetings yet", "Only explicit non-Incognito Meeting captures appear here.")
+        } else {
+            v.col("rows", ui.Box { gap: 4.0 }) { mut v => for i in 0..s.rows.len() { entry(mut v, l, s, s.rows[i]) } }
+        }
+    }
+}
+
+/// The parts that the page's two workers share with the app.
+pub struct Shared {
+    pub orders: std.sync.Channel<Order>
+    pub errands: std.sync.Channel<Errand>
+    pub words: std.sync.Channel<Word>
+    /// Set it before closing the channels: it ends a running upload.
+    pub stop: std.sync.Atomic<bool>
+    priv archive: std.sync.Mutex<meeting.Archive>
+    priv exports: str
+}
+
+pub fn Shared.open(data: str) -> Shared needs { std.sys.Fs } {
+    Shared {
+        orders: std.sync.Channel.unbounded<Order>(), errands: std.sync.Channel.unbounded<Errand>(), words: std.sync.Channel.unbounded<Word>()
+        stop: std.sync.Atomic.new(false), archive: std.sync.Mutex.new(meeting.Archive.open(data)), exports: std.path.join(data, "exports/meetings")
+    }
+}
+
+/// Ends both workers.
+pub fn Shared.close(a: Shared) {
+    a.stop.store(true, .Release)
+    a.orders.close()
+    a.errands.close()
+}
+
+pub fn Shared.release(move a: Shared) {
+    let Shared { orders, errands, words, archive, .. } = move a
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move errands)
+    std.sync.Channel.release(move words)
+    let _ = std.sync.Mutex.into_inner(move archive)
+}
+
+priv fn say(a: Shared, bell: std.os.Fd, move w: Word) needs { std.os.Libc } {
+    let _ = a.words.send(move w)
+    let _ = try std.os.write_all(bell, [1])
+}
+
+priv fn list(a: Shared, bell: std.os.Fd, twelve_hours: bool) needs { std.os.Libc, std.sys.Fs, words.LocalTime } {
+    let rows: Vec<Row> = []
+    let damaged = a.archive.with { mut archive =>
+        for i in 0..std.num.min(archive.meetings.len(), 100) {
+            let r = archive.meetings[i]
+            let when = words.list_moment(r.timestamp, twelve_hours)
+            rows.push(Row { record: r.clone(), retained: archive.recording(r) is .Some(_), when: given(when, r.timestamp) })
+        }
+        archive.damage is .Some(_)
+    }
+    say(a, bell, .Rows { rows, damaged })
+}
+
+/// The quick work on the archive, until the errands end.
+pub fn clerk(a: Shared, config: std.sync.Mutex<store.Config>, bell: std.os.Fd) needs { std.os.Libc, std.sys.Fs, words.LocalTime } {
+    while (try a.errands.recv()) is .Ok(errand) {
+        let done = a.archive.with { mut k =>
+            let answer: Result<str, store.Error> = try {
+                match errand {
+                    .List => ""
+                    .Rename { id, title } => { let _ = k.rename(id, title)?; "Meeting title saved." }
+                    .Delete(id) => { k.delete(id)?; "Meeting and its retained recording permanently deleted." }
+                    .Export { id, format } => "Exported Meeting to ${k.export(id, a.exports, format)?}"
+                }
+            }
+            answer
+        }
+        let said = match done {
+            .Ok(text) => text
+            .Err(e) => match errand { .Rename { .. } => "Meeting title could not be saved: ${e.text()}", .Export { .. } => "Meeting export failed: ${e.text()}", _ => "Meeting deletion failed: ${e.text()}" }
+        }
+        if !said.is_empty() { say(a, bell, .Said(said)) }
+        if !(errand is .Export { .. }) { list(a, bell, config.with { mut c => c.time_format == "12h" }) }
+    }
+}
+
+priv fn seconds(from: u64, to: u64) -> f64 { (to - std.num.min(from, to)).to_f64() / 1_000_000_000.0 }
+
+@derive(Copy, Eq)
+priv enum Ending { Stopped, Cancelled, Quit }
+
+/// Records until the person stops or cancels.
+priv fn listen(a: Shared, mut c: meeting.Capture) -> Ending needs { std.sys.Fs, std.sys.Clock } fails { meeting.Trouble } {
+    loop {
+        match a.orders.try_recv() {
+            .Ok(.Stop) => return .Stopped
+            .Ok(.Cancel) => return .Cancelled
+            .Err(.Closed) => return .Quit
+            _ => ()
+        }
+        c.pull()?
+    }
+}
+
+/// Writes the steps of one meeting to the timing ledger; an Incognito one leaves none.
+priv struct Log { id: str, secret: bool }
+
+priv fn Log.step(l: Log, a: Shared, bell: std.os.Fd, stage: store.Stage, provider: store.Provider, outcome: store.Outcome, seconds: f64) needs { std.os.Libc } {
+    if !l.secret { say(a, bell, .Timing { id: l.id.clone(), stage, provider, outcome, seconds }) }
+}
+
+/// One meeting from start to archive. Returns what to say and words that are kept nowhere.
+priv fn record(a: Shared, c: store.Config, scribe: meeting.Scribe, bell: std.os.Fd) -> (str, str)
+needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, speech.Socket } {
+    let id = (try std.Uuid.v4()).ok().map({ move u => u.text() }) ?? ""
+    let started = meeting.now()
+    let from = std.sys.Clock.now()
+    let secret = c.incognito_mode
+    let folder = if secret { "" } else { a.archive.with { mut k => k.recordings.clone() } }
+    let log = Log { id: id.clone(), secret }
+    let chosen = c.clone()
+    let opened = try meeting.Capture.start(id, folder, meeting.Devices { microphone: chosen.microphone_target.unwrap_or(""), output: chosen.system_audio_target.unwrap_or("") })
+    log.step(a, bell, .CaptureReady, .Pipewire, if opened is .Ok(_) { .Completed } else { .Failed }, seconds(from, std.sys.Clock.now()))
+    let capture = match move opened {
+        .Ok(open) => move open
+        .Err(e) => return ("Meeting capture could not start: ${e.message}", "")
+    }
+    say(a, bell, .Started)
+    let begun = std.sys.Clock.now()
+    let ending = try listen(a, mut capture)
+    if ending is .Ok(.Cancelled) | .Ok(.Quit) {
+        capture.cancel()
+        log.step(a, bell, .Capture, .Pipewire, .Cancelled, seconds(begun, std.sys.Clock.now()))
+        return ("Meeting cancelled. Microphone and system-audio files were erased without upload.", "")
+    }
+    if ending is .Err(e) {
+        capture.cancel()
+        return ("Meeting could not complete: ${e.message} No Meeting audio was retained.", "")
+    }
+    let stopped = std.sys.Clock.now()
+    let finished = try capture.finish()
+    let heard_from = std.sys.Clock.now()
+    log.step(a, bell, .Capture, .Pipewire, if finished is .Ok(_) { .Completed } else { .Failed }, seconds(stopped, heard_from))
+    match move finished {
+        .Ok(r) => {
+            let whole = move r
+            whole.started = started
+            let done = meeting.complete(a.archive, whole, scribe, a.stop)
+            log.step(a, bell, .Recognition, store.Provider.scribe(scribe.model), if done.succeeded { .Completed } else { .Failed }, seconds(heard_from, std.sys.Clock.now()))
+            (done.status, done.unsaved)
+        }
+        .Err(e) => ("Meeting could not complete: ${e.message} No Meeting audio was retained.", "")
+    }
+}
+
+/// Why a meeting cannot start or be tried again now; empty when it can.
+priv fn refusal(a: Shared, c: store.Config, key: str, again: bool) -> str {
+    if again {
+        if c.transcription_provider != "elevenlabs" { return "Meeting retry uploads audio to ElevenLabs. Select it in Providers first." }
+        return if key.is_empty() { "Meeting retry is unavailable until capture services are configured." } else { "" }
+    }
+    if !meeting.available() { return "Meeting capture is not available on this system yet." }
+    if key.is_empty() { return "Meeting capture is unavailable until PipeWire and ElevenLabs are configured." }
+    if c.transcription_provider != "elevenlabs" { return "Meeting diarization requires ElevenLabs. Select it in Providers to enable uploads." }
+    let damaged = a.archive.with { mut k => k.damage is .Some(_) }
+    if !c.incognito_mode && damaged {
+        return "The private Meeting archive is malformed. Repair it before a retained Meeting, or enable Incognito for a non-persistent session."
+    }
+    ""
+}
+
+/// Records and recognises, until the orders end.
+pub fn recorder(a: Shared, config: std.sync.Mutex<store.Config>, keys: std.sync.Mutex<speech.Keys>, bell: std.os.Fd)
+needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, speech.Socket, words.LocalTime } {
+    while (try a.orders.recv()) is .Ok(order) {
+        // A stop or cancel that came too late has nothing left to end.
+        if order is .Stop | .Cancel { continue }
+        let c = config.with { mut now => now.clone() }
+        let (key, endpoint) = keys.with { mut k => (match k.for_provider("elevenlabs") { .Ok(own) => own, .Err(_) => "" }, k.endpoint.clone()) }
+        let scribe = meeting.Scribe { endpoint, key: key.clone(), model: c.transcription_model.clone(), language: c.language_code.clone() }
+        let why = refusal(a, c, key, order is .Retry(_))
+        let (status, unsaved) = if !why.is_empty() { (why, "") } else if order is .Retry(id) {
+            let from = std.sys.Clock.now()
+            let done = meeting.retry(a.archive, id, scribe, a.stop)
+            Log { id: id.clone(), secret: c.incognito_mode }.step(a, bell, .Recognition, store.Provider.scribe(scribe.model), if done.succeeded { .Completed } else { .Failed }, seconds(from, std.sys.Clock.now()))
+            (done.status, done.unsaved)
+        } else { record(a, c, scribe, bell) }
+        say(a, bell, .Ended { status, unsaved })
+        list(a, bell, c.time_format == "12h")
+    }
+}

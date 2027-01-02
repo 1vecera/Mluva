@@ -1,0 +1,277 @@
+/// The live side of one annotated recording: what is being drawn, what the overlay shows of it now, and
+/// which pictures of the screen are wanted.
+namespace annotate
+
+/// Ink stays this long after the key is released, then fades.
+priv const HOLD_MS: u64 = 700
+priv const FADE_MS: u64 = 600
+/// A pin shows as a short ring.
+priv const PULSE_MS: u64 = 450
+/// Pictures kept at most, by number and by size. They live in memory, so the limit is firm.
+priv const MAX_FRAMES: u64 = 120
+priv const MAX_FRAME_BYTES: u64 = 201_326_592
+priv const MAX_EVENTS: u64 = 500
+/// A smaller stroke is the pointer drifting, for example while a capital is typed.
+priv const MIN_STROKE: f64 = 14.0
+/// Straight pieces one frame may hold, white edge and ink together, so that the canvas has room for all.
+pub const MAX_LINES: u64 = 240
+
+/// A colour with its opacity, each part from 0 to 1.
+@derive(Copy, Eq) pub struct Colour { r: f64, g: f64, b: f64, a: f64 }
+
+/// A straight piece of ink with round ends, in the screen's logical pixels.
+@derive(Eq) pub struct Line { a: Point, b: Point, width: f64, colour: Colour }
+
+/// The ring that answers a pin.
+@derive(Copy, Eq) pub struct Ring { centre: Point, radius: f64, width: f64, colour: Colour }
+
+/// What the overlay of one screen shows now, in drawing order.
+pub struct Shapes { lines: Vec<Line>, rings: Vec<Ring> }
+
+/// A picture the drawing wants: hand it to `take`, and the answer to `Drawing.taken`.
+pub struct Shot { screen: Screen, t: u64, path: str, priv stroke: u64 }
+
+/// A line on the overlay: `hidden` until the clean picture under it is taken.
+@derive(Copy) priv struct Shown { stroke: u64, released: Option<u64>, hidden: bool }
+/// A ring that started at `t`.
+@derive(Copy) priv struct Pulse { stroke: u64, t: u64 }
+/// Where the pointer was.
+priv struct Place { screen: str, at: Point }
+/// The drawing key is down: where the pointer was then, and the stroke it draws now.
+priv struct Held { origin: Option<Place>, stroke: Option<u64> }
+
+/// Everything drawn while one recording runs. Times are milliseconds since the recording started.
+pub struct Drawing {
+    priv screens: Vec<Screen>, priv folder: str,
+    priv strokes: Vec<Stroke> = [], priv shown: Vec<Shown> = [], priv pulses: Vec<Pulse> = [],
+    priv frames: Vec<Frame> = [], priv events: Vec<ScreenEvent> = [], priv preview: Vec<Growth> = [],
+    priv held: Option<Held> = .None, priv pointer: Option<Place> = .None,
+    priv wanted: Vec<Shot> = [], priv busy: u64 = 0, priv numbered: u64 = 0, priv pins: u64 = 0, priv bytes: u64 = 0,
+    /// Pictures leave the ink out by themselves, so it need not hide from them.
+    priv apart: bool = false,
+}
+
+/// Starts with the screens there are and the folder `frames_folder` made for the pictures.
+pub fn Drawing.new(move screens: Vec<Screen>, folder: str) -> Drawing { Drawing { screens: move screens, folder: folder.clone() } }
+
+/// The same where pictures of the screen never show the ink.
+pub fn Drawing.apart(move screens: Vec<Screen>) -> Drawing { Drawing { screens: move screens, folder: "", apart: true } }
+
+/// The drawing key went down with the pointer at `cursor`, a place in the desktop's layout, or `.None`
+/// where the desktop does not tell. From now on the overlay must take the pointer.
+pub fn Drawing.key_down(mut d: Drawing, cursor: Option<Point>) {
+    if d.held.is_some() { return }
+    // The next picture must show the screen alone, so ink that still fades goes at once.
+    if !d.apart { d.shown.retain({ s => s.released.is_none() }) }
+    let origin = d.place_of(cursor)
+    d.held = .Some(Held { origin, stroke: .None })
+}
+
+/// The drawing key was released: the ink fades, and the pointer goes to the apps again.
+pub fn Drawing.key_up(mut d: Drawing, t: u64) {
+    if d.held.is_none() { return }
+    d.end_stroke(t)
+    d.held = .None
+    for s in mut d.shown { if s.released.is_none() { s.released = .Some(t) } }
+}
+
+/// Whether the key is down, so the overlay takes the pointer.
+pub fn Drawing.drawing(d: Drawing) -> bool { d.held.is_some() }
+
+/// The pointer moved over a screen, to a place on it.
+pub fn Drawing.moved(mut d: Drawing, screen: str, x: f64, y: f64, t: u64) {
+    d.pointer = .Some(Place { screen: screen.clone(), at: Point { x, y } })
+    let current: Option<u64> = .None
+    if d.held is .Some(held) { current = held.stroke } else { return }
+    if current is .Some(i) {
+        if d.strokes[i].screen == screen {
+            d.strokes[i].points.push(StrokePoint { x, y, t })
+            d.strokes[i].t1 = t
+            return
+        }
+        d.end_stroke(t)
+    }
+    d.begin_stroke(screen, StrokePoint { x, y, t })
+}
+
+/// The first movement of a press, or the pointer crossed to another screen.
+priv fn Drawing.begin_stroke(mut d: Drawing, screen: str, p: StrokePoint) {
+    let points: Vec<StrokePoint> = []
+    // The overlay gets the pointer a little after the press; the place of the press leads the stroke.
+    let index = d.strokes.len()
+    let held = Held { origin: .None, stroke: .Some(index) }
+    if d.held is .Some(h) {
+        if h.origin is .Some(o) { if o.screen == screen && (o.at.x != p.x || o.at.y != p.y) { points.push(StrokePoint { x: o.at.x, y: o.at.y, t: p.t }) } }
+    }
+    d.held = .Some(held)
+    points.push(p)
+    d.strokes.push(Stroke { t0: p.t, t1: p.t, screen: screen.clone(), points })
+    d.shown.push(Shown { stroke: index, released: .None, hidden: !d.apart })
+    d.want(index)
+}
+
+priv fn Drawing.end_stroke(mut d: Drawing, t: u64) {
+    let current: Option<u64> = .None
+    if d.held is .Some(held) { current = held.stroke }
+    if current is .Some(i) { d.strokes[i].t1 = std.num.max(d.strokes[i].t1, t) }
+}
+
+/// A click with the key held: a numbered pin at `cursor`, a place in the desktop's layout, or where the
+/// pointer last moved when the desktop does not tell.
+pub fn Drawing.pressed(mut d: Drawing, cursor: Option<Point>, t: u64) {
+    let place = d.place_of(cursor)
+    if cursor.is_none() { if d.pointer is .Some(p) { place = .Some(Place { screen: p.screen.clone(), at: p.at }) } }
+    let .Some(found) = place else { return }
+    d.pins += 1
+    d.strokes.push(Stroke { t0: t, t1: t, screen: found.screen.clone(), pin: .Some(d.pins), points: [StrokePoint { x: found.at.x, y: found.at.y, t }] })
+    let index = d.strokes.len() - 1
+    d.want(index)
+}
+
+/// The screen under a place in the layout, and the place on it.
+fn Drawing.place_of(d: Drawing, cursor: Option<Point>) -> Option<Place> {
+    let .Some(p) = cursor else { return .None }
+    for s in d.screens {
+        if p.x >= s.x && p.y >= s.y && p.x < s.x + s.width && p.y < s.y + s.height {
+            return .Some(Place { screen: s.name.clone(), at: Point { x: p.x - s.x, y: p.y - s.y } })
+        }
+    }
+    .None
+}
+
+/// Asks for a picture of the screen as this stroke began, while there is room.
+priv fn Drawing.want(mut d: Drawing, stroke: u64) {
+    let screen: Option<Screen> = .None
+    for s in d.screens { if s.name == d.strokes[stroke].screen { screen = .Some(s.clone()) } }
+    let t = d.strokes[stroke].t0
+    let full = d.frames.len() + d.busy >= MAX_FRAMES || d.bytes >= MAX_FRAME_BYTES
+    if screen is .Some(s) && !full {
+        d.numbered += 1
+        d.busy += 1
+        d.wanted.push(Shot { screen: s.clone(), t, path: "${d.folder}/frame-${d.numbered}.jpg", stroke })
+        if !d.apart { return }
+    }
+    d.reveal(stroke, t)
+}
+
+/// Whether a picture is wanted.
+pub fn Drawing.wants(d: Drawing) -> bool { !d.wanted.is_empty() }
+
+/// The next picture to take, at once and away from the main thread; `.None` when none is wanted.
+pub fn Drawing.next_shot(mut d: Drawing) -> Option<Shot> { if d.wanted.is_empty() { .None } else { (try d.wanted.remove(0)).ok() } }
+
+/// The answer of `take` for a shot, at `t`: from now on its ink may show.
+pub fn Drawing.taken(mut d: Drawing, shot: Shot, move frame: Option<Frame>, t: u64) {
+    d.busy = less(d.busy, 1)
+    if !d.apart { d.reveal(shot.stroke, t) }
+    if move frame is .Some(f) { d.bytes += f.bytes; d.frames.push(move f) }
+}
+
+priv fn Drawing.reveal(mut d: Drawing, stroke: u64, t: u64) {
+    if d.strokes[stroke].pin.is_some() { d.pulses.push(Pulse { stroke, t }) }
+    for s in mut d.shown { if s.stroke == stroke { s.hidden = false } }
+}
+
+/// True while pictures are being taken. At the end of a recording, wait for them up to three seconds.
+pub fn Drawing.waiting(d: Drawing) -> bool { d.busy > 0 }
+
+/// The live text has this many words now.
+pub fn Drawing.heard(mut d: Drawing, words: u64, t: u64) {
+    if d.preview.is_empty() || d.preview[d.preview.len() - 1].words != words { d.preview.push(Growth { t, words }) }
+}
+
+/// The focus moved, as `watch_focus` reports it.
+pub fn Drawing.focused(mut d: Drawing, focus: Focus, t: u64) { if d.events.len() < MAX_EVENTS { d.events.push(ScreenEvent { t, focus: focus.clone() }) } }
+
+/// Whether anything was marked. Without marks there is nothing to wait for or to deliver.
+pub fn Drawing.has_marks(d: Drawing) -> bool {
+    for stroke in d.strokes { if is_mark(stroke) { return true } }
+    false
+}
+
+priv fn is_mark(stroke: Stroke) -> bool {
+    let b = bounds(stroke.points)
+    stroke.pin.is_some() || std.f64.hypot(b.x1 - b.x0, b.y1 - b.y0) >= MIN_STROKE
+}
+
+/// The recording stopped at `t`: everything drawn, ready for `write_bundle`.
+pub fn Drawing.finish(move d: Drawing, t: u64) -> Capture {
+    d.end_stroke(t)
+    let Drawing { screens, strokes, frames, events, preview, .. } = move d
+    strokes.retain({ s => is_mark(s) })
+    Capture { duration_ms: t, screens: move screens, strokes: move strokes, frames: move frames, events: move events, preview: move preview }
+}
+
+/// Whether the overlay changes by itself at `t`, so that it must be drawn again without a new event.
+pub fn Drawing.moving(d: Drawing, t: u64) -> bool {
+    for p in d.pulses { if less(t, p.t) < PULSE_MS { return true } }
+    for s in d.shown { if s.released is .Some(r) { if less(t, r) < HOLD_MS + FADE_MS { return true } } }
+    false
+}
+
+/// How visible a line is: fully until the key is released and a moment longer, then less and less.
+priv fn opacity(released: Option<u64>, t: u64) -> f64 {
+    let .Some(r) = released else { return 1.0 }
+    1.0 - std.f64.min(less(less(t, r), HOLD_MS).to_f64() / FADE_MS.to_f64(), 1.0)
+}
+
+/// What the overlay of `screen` shows at `t`.
+pub fn Drawing.shapes(d: Drawing, screen: str, t: u64) -> Shapes {
+    let shapes = Shapes { lines: [], rings: [] }
+    let seen: Vec<Shown> = []
+    for s in d.shown { if !s.hidden && d.strokes[s.stroke].screen == screen && opacity(s.released, t) > 0.0 { seen.push(s) } }
+    for s in seen {
+        let a = opacity(s.released, t)
+        let path = simplified(d.strokes[s.stroke].points, MAX_LINES / 2 / seen.len())
+        push_path(mut shapes.lines, path, 7.0, Colour { r: 1.0, g: 1.0, b: 1.0, a: 0.85 * a })
+        push_path(mut shapes.lines, path, 4.5, Colour { a, ..INK })
+    }
+    for p in d.pulses {
+        let age = less(t, p.t).to_f64() / PULSE_MS.to_f64()
+        let stroke = d.strokes[p.stroke]
+        if age < 1.0 && stroke.screen == screen { shapes.rings.push(Ring { centre: at(stroke.points[0]), radius: 10.0 + 18.0 * age, width: 3.0, colour: Colour { a: 1.0 - age, ..INK } }) }
+    }
+    shapes
+}
+
+priv fn push_path(mut lines: Vec<Line>, path: [Point], width: f64, colour: Colour) {
+    if path.len == 1 { lines.push(Line { a: path[0], b: Point { x: path[0].x + 0.1, y: path[0].y }, width, colour }) }
+    for i in 1..path.len { lines.push(Line { a: path[i - 1], b: path[i], width, colour }) }
+}
+
+/// A path with the same look in at most `limit` straight pieces: points that lie nearly on a line
+/// between others are left out, more freely the longer the path is.
+priv fn simplified(points: [StrokePoint], limit: u64) -> Vec<Point> {
+    let most = std.num.max(limit, 1)
+    let near = 0.4
+    loop {
+        let kept = Vec.filled(points.len, false)
+        kept[0] = true
+        kept[points.len - 1] = true
+        let spans: Vec<(u64, u64)> = [(0, points.len - 1)]
+        while !spans.is_empty() {
+            let span = spans[spans.len() - 1]
+            spans.truncate(spans.len() - 1)
+            let farthest: u64 = 0
+            let most_off = near
+            for i in span.0 + 1..span.1 {
+                let off = off_piece(points[i], points[span.0], points[span.1])
+                if off > most_off { most_off = off; farthest = i }
+            }
+            if farthest > 0 { kept[farthest] = true; spans.push((span.0, farthest)); spans.push((farthest, span.1)) }
+        }
+        let path: Vec<Point> = []
+        for i in 0..points.len { if kept[i] { path.push(at(points[i])) } }
+        if path.len() <= most + 1 { return path }
+        near *= 1.6
+    }
+}
+
+/// How far `p` is from the straight piece between `a` and `b`.
+priv fn off_piece(p: StrokePoint, a: StrokePoint, b: StrokePoint) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let square = dx * dx + dy * dy
+    let along = if square > 0.0 { std.f64.clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / square, 0.0, 1.0) } else { 0.0 }
+    std.f64.hypot(p.x - a.x - along * dx, p.y - a.y - along * dy)
+}

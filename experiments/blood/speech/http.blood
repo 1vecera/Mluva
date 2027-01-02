@@ -1,0 +1,116 @@
+/// One request to a speech service, and its answer.
+namespace speech
+
+/// A POST of `body`, or a GET without one.
+priv struct Request {
+    address: str
+    /// Whole header lines.
+    headers: Vec<str>
+    body: Vec<u8> = []
+    /// The longest answer that is read.
+    limit: u64
+    /// How long connecting may take, and how long nothing may arrive.
+    quiet_s: i32 = 300
+}
+
+priv enum Reply {
+    /// `body` is `.None` when the answer was cut off, too long, or not a success. `retry_after` is in seconds.
+    Answer { status: i32, body: Option<Vec<u8>>, retry_after: Option<u64> }
+    Unreachable
+    Stopped
+}
+
+/// How often a running request looks whether it should stop.
+priv const STEP_MS: i32 = 50
+priv const RETRIES: u64 = 3
+priv const RETRY_WAIT_S: u64 = 2
+priv const LONGEST_WAIT_S: u64 = 10
+
+/// Whether `text` may stand in a header: printable ASCII only, so that it cannot start another one.
+priv fn header_text(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < ' ' || text.byte(i) > '~' { return false } }
+    true
+}
+
+/// Encrypted, or plain to this computer. The host is compared as written: a library may accept other spellings.
+priv fn allowed_address(address: str) -> bool {
+    let lower = std.text.ascii_lower_str(address)
+    let start: u64 = if lower.starts_with("https://") { 8 } else if lower.starts_with("http://") { 7 } else { return false }
+    let end = start
+    while end < lower.len() && !(lower.byte(end) is '/' | '?' | '#') { end += 1 }
+    let authority = lower[start..end].clone()
+    if authority.is_empty() || authority.starts_with(":") || authority.contains("@") { return false }
+    if start == 8 { return true }
+    for local in ["localhost", "127.0.0.1", "[::1]"] {
+        if authority == local || authority.starts_with("$local:") { return true }
+    }
+    false
+}
+
+/// Sends `r` and waits for the answer. Another thread sets `stop` to end it. Redirects are not followed.
+priv fn exchange(r: Request, stop: std.sync.Atomic<bool>) -> Reply needs { Socket } {
+    if stop.load(.Acquire) { return .Stopped }
+    if !allowed_address(r.address) || !header_text(r.address) { return .Unreachable }
+    for line in r.headers { if !header_text(line) { return .Unreachable } }
+    let headers = std.text.join(r.headers, "\n")
+    let handle = Socket.http_open(std.bytes.of_str(r.address), std.bytes.of_str(headers), r.body, r.limit, r.quiet_s)
+    if handle == 0 { return .Unreachable }
+    defer Socket.http_close(handle)
+    while Socket.http_wait(handle, STEP_MS) == 0 { if stop.load(.Acquire) { return .Stopped } }
+    if stop.load(.Acquire) { return .Stopped }
+    let status = Socket.http_status(handle)
+    if status == 0 { return .Unreachable }
+    let length = Socket.http_length(handle)
+    let body: Option<Vec<u8>> = .None
+    if length >= 0 && status >= 200 && status < 300 {
+        let whole = Vec.filled(length.to_u64(), 0u8)
+        Socket.http_take(handle, mut whole)
+        body = .Some(whole)
+    }
+    let seconds = Socket.http_retry_after(handle)
+    .Answer { status, body, retry_after: if seconds < 0 { .None } else { .Some(seconds.to_u64()) } }
+}
+
+/// `exchange`, but waits out "too many requests" as long as the service asks, a few times and never long.
+priv fn patient_exchange(r: Request, stop: std.sync.Atomic<bool>) -> Reply needs { Socket, std.sys.Clock } {
+    for _ in 0..RETRIES {
+        let reply = exchange(r, stop)
+        let .Answer { status: 429, retry_after, .. } = reply else { return reply }
+        let wait = std.num.min(retry_after ?? RETRY_WAIT_S, LONGEST_WAIT_S) * 1_000_000_000
+        let until = std.sys.Clock.now() + wait
+        while std.sys.Clock.now() < until {
+            if stop.load(.Acquire) { return .Stopped }
+            std.sys.Clock.sleep(std.time.millis(STEP_MS.to_i64()))
+        }
+    }
+    exchange(r, stop)
+}
+
+priv const PART: str = "Content-Disposition: form-data; name="
+
+/// A form as services take uploads: the text fields, then the sound file last under `file_field`.
+priv fn form_body(fields: [(str, str)], file_field: str, sound: [u8], boundary: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for (name, value) in fields {
+        body.push_bytes(std.bytes.of_str("--$boundary\r\n$PART\"$name\"\r\n\r\n$value\r\n"))
+    }
+    body.push_bytes(std.bytes.of_str(
+        "--$boundary\r\n$PART\"$file_field\"; filename=\"recording.wav\"\r\nContent-Type: audio/wav\r\n\r\n"))
+    body.push_bytes(sound)
+    body.push_bytes(std.bytes.of_str("\r\n--$boundary--\r\n"))
+    body
+}
+
+/// Samples as a WAV file: 16 kHz, 16-bit mono.
+pub fn wav(pcm: [u8]) -> Vec<u8> {
+    let file: Vec<u8> = Vec.with_capacity(44 + pcm.len())
+    file.push_bytes(std.bytes.of_str("RIFF"))
+    file.push_u32_le((36 + pcm.len()).to_u32())
+    file.push_bytes(std.bytes.of_str("WAVEfmt "))
+    // The size of this part; 1 for plain samples and 1 channel, 16 bits each; then rates and sizes.
+    for value in [16u32, 0x1_0001, 16_000, 32_000, 0x10_0002] { file.push_u32_le(value) }
+    file.push_bytes(std.bytes.of_str("data"))
+    file.push_u32_le(pcm.len().to_u32())
+    file.push_bytes(pcm)
+    file
+}

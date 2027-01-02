@@ -1,0 +1,126 @@
+/// Own words and snippets: what they are and how they change a transcript.
+namespace words
+
+pub const MAX_DICTIONARY_ENTRIES: u64 = 1_000
+pub const MAX_SNIPPETS: u64 = 500
+
+@derive(Copy, Eq, Show)
+pub enum CaseBehavior {
+    /// Always written as entered.
+    Fixed
+    /// Follows the case of the spoken words.
+    MatchSpoken
+}
+
+/// One own word: when `spoken` is heard, `written` is put down.
+@derive(Eq, Show)
+pub struct DictionaryReplacement {
+    pub identifier: str
+    pub spoken: str
+    pub written: str
+    /// The only application it applies in; everywhere when absent.
+    pub application: Option<str> = .None
+    pub case_behavior: CaseBehavior = .Fixed
+}
+
+/// A longer text put in for "snippet" and `trigger`, or for `typed_trigger` in a text field.
+@derive(Eq, Show)
+pub struct Snippet {
+    pub identifier: str
+    pub trigger: str
+    pub expansion: str
+    pub typed_trigger: Option<str> = .None
+    pub application: Option<str> = .None
+}
+
+/// A phrase folded and evenly spaced, by which two entries are the same.
+pub fn normalized_phrase(text: str) -> str { single_spaced(fold(text)) }
+
+/// The phrases the speech service should expect, each once.
+pub fn recognition_context(dictionary: [DictionaryReplacement], snippets: [Snippet]) -> Vec<str> {
+    let phrases: Vec<str> = []
+    for rule in dictionary {
+        phrases.push(rule.spoken.clone())
+        phrases.push(rule.written.clone())
+    }
+    for snippet in snippets { phrases.push(snippet.trigger.clone()) }
+    let seen = std.Set.new<str>()
+    phrases.retain({ phrase => seen.insert(normalized_phrase(phrase)) })
+    phrases
+}
+
+/// The entries' positions, longest phrase first and otherwise in order.
+priv fn longest_first(phrases: [str]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for at in 0..phrases.len { order.push(at) }
+    order.sort_by({ (a: u64, b: u64) -> Ordering =>
+        let length = std.text.char_count(phrases[b]).cmp(std.text.char_count(phrases[a]))
+        if length == .Equal { a.cmp(b) } else { length }
+    })
+    order
+}
+
+/// Applies own words, then snippets said as "snippet" and their trigger, and tidies whitespace.
+pub fn personalize_transcript(source: str, dictionary: [DictionaryReplacement], snippets: [Snippet], variables: Map<str, str>) -> str {
+    let characters = scalars(source)
+    let spoken: Vec<str> = []
+    for rule in dictionary { spoken.push(rule.spoken.clone()) }
+    for at in longest_first(spoken) {
+        replace_phrase(mut characters, phrase_of(spoken[at]), { matched => scalars(replacement_text(dictionary[at], matched)) })
+    }
+    let triggers: Vec<str> = []
+    for snippet in snippets { triggers.push(snippet.trigger.clone()) }
+    for at in longest_first(triggers) {
+        let expansion = scalars(render_snippet_expansion(snippets[at].expansion, variables))
+        replace_phrase(mut characters, phrase_of("snippet ${triggers[at]}"), { _ => expansion.clone() })
+    }
+    tidy_lines(scalars(text_of(characters).replace("\r\n", "\n").replace("\r", "\n")), true)
+}
+
+/// What a rule writes for the words it matched.
+priv fn replacement_text(rule: DictionaryReplacement, matched: [u32]) -> str {
+    let letters = matched.to_vec()
+    letters.retain({ code => alphabetic(code) })
+    if rule.case_behavior == .Fixed || letters.is_empty() { return rule.written.clone() }
+    if letters.all({ code => uppercase(code) }) { return upper(rule.written) }
+    if letters.all({ code => lowercase(code) }) { return lower(rule.written) }
+    let rest = letters.view_of()[1..letters.len()]
+    if !uppercase(letters[0]) || !rest.all({ code => lowercase(code) }) { return rule.written.clone() }
+    let lowered = scalars(lower(rule.written))
+    if lowered.is_empty() { return "" }
+    "${upper(text_of([lowered[0]]))}${text_of(lowered.view_of()[1..lowered.len()])}"
+}
+
+priv fn ascii_letter(byte: u8) -> bool { (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') }
+
+/// The end of the `{{name}}` that starts at `from`.
+priv fn variable_end(text: str, from: u64) -> Option<u64> {
+    let at = from + 2
+    if at >= text.len() || !text[from..text.len()].starts_with("{{") || !ascii_letter(text.byte(at)) { return .None }
+    while at < text.len() && (ascii_letter(text.byte(at)) || text.byte(at) == '_' || (text.byte(at) >= '0' && text.byte(at) <= '9')) { at += 1 }
+    if text[at..text.len()].starts_with("}}") { .Some(at + 2) } else { .None }
+}
+
+/// The snippet text with each known `{{name}}` filled in; names ignore case and unknown ones stay.
+pub fn render_snippet_expansion(expansion: str, variables: Map<str, str>) -> str {
+    let names = variables.keys()
+    names.sort()
+    let known = Map.new<str, str>()
+    for name in names { known.insert(fold(name), variables.get_cloned(name) ?? "") }
+    let result = ""
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at < expansion.len() {
+        if expansion.byte(at) != '{' || variable_end(expansion, at) is .None {
+            at += 1
+            continue
+        }
+        let end = variable_end(expansion, at).unwrap_or(at)
+        result.push(expansion[copied..at])
+        result.push(known.get_cloned(fold(expansion[at + 2..end - 2])) ?? expansion[at..end].clone())
+        copied = end
+        at = end
+    }
+    result.push(expansion[copied..expansion.len()])
+    result
+}

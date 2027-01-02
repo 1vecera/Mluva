@@ -1,0 +1,137 @@
+/// What the app uses to put a dictation where the person was typing. One thread follows the keyboard;
+/// any other may remember the field and later insert into it.
+namespace desktop
+
+/// Where a dictation belongs.
+pub enum Target { Field(Field), Terminal(Window), Spot(Spot) }
+
+/// The program it belongs to, by its path, for the history and the scope of own words.
+pub fn Target.application(t: Target) -> str {
+    match t {
+        .Field(f) => f.application.clone()
+        .Terminal(w) => w.application.clone()
+        .Spot(s) => s.application.clone()
+    }
+}
+
+pub struct Fields {
+    priv session: Session
+    priv focus: std.sync.Mutex<Focus>
+    priv why_not: std.sync.Mutex<str>
+    priv ring: std.os.Fd
+    priv wake: std.os.Fd
+}
+
+/// Connects to the accessibility service. Without it only Hyprland's terminals can be remembered.
+pub fn Fields.open(session: Session) -> Fields needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    let (ring, wake) = std.os.unix_pair()?
+    let why_not = ""
+    let focus = Focus.open(session) catch {
+        Error { message, .. } => {
+            why_not = message.clone()
+            Focus.absent()
+        }
+    }
+    Fields { session: session.clone(), focus: std.sync.Mutex.new(move focus), why_not: std.sync.Mutex.new(why_not), ring, wake }
+}
+
+/// Why text fields cannot be found, or empty when they can.
+pub fn Fields.why_not(f: Fields) -> str { if linux() && f.session.hyprland_socket().is_empty() { f.why_not.with { mut w => w.clone() } } else { "" } }
+
+/// How often a missing accessibility service is asked for.
+priv const AGAIN_MS: i32 = 5_000
+
+/// Follows the keyboard until `stop`, also when the accessibility service comes later or starts again. It belongs on
+/// a thread of its own.
+pub fn Fields.follow(f: Fields) needs { std.os.Libc, std.sys.Clock } {
+    while !f.follow_once() {
+        loop {
+            let batch = std.os.poll_batch_fd(f.wake.borrow(), std.os.POLLIN)
+            let _ = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), if linux() { AGAIN_MS } else { -1 })
+            if batch.items[0].revents != 0 { return }
+            if move (try Focus.open(f.session)) is .Ok(found) {
+                Focus.close(f.focus.with { mut focus => std.mem.replace(mut focus, move found) })
+                f.why_not.with { mut w => w = "" }
+                break
+            }
+        }
+    }
+}
+
+/// Follows one connection. Returns whether `stop` ended it.
+priv fn Fields.follow_once(f: Fields) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let bus = f.focus.with { mut focus =>
+        focus.search()
+        focus.bus.raw()
+    }
+    while bus >= 0 {
+        let batch = std.os.poll_batch(bus, std.os.POLLIN)
+        batch.items[1] = std.os.PollFd.new(f.wake.borrow(), std.os.POLLIN)
+        let _ = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), -1)
+        if batch.items[1].revents != 0 { return true }
+        if !f.focus.with({ mut focus => focus.hear() }) { return false }
+    }
+    false
+}
+
+/// Ends `follow`.
+pub fn Fields.stop(f: Fields) needs { std.os.Libc } { let _ = try std.os.write_all(f.ring, [1]) }
+
+/// The field that has the keyboard now, or nothing when it cannot be used. Call it when a recording starts.
+pub fn Fields.remember(f: Fields) -> Option<Target> needs { Mac, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if !linux() { return if spot() is .Some(s) { .Some(.Spot(s.clone())) } else { .None } }
+    if f.session.terminal() is .Some(window) { return .Some(.Terminal(window.clone())) }
+    let field = f.focus.with { mut focus => focus.remember() }
+    if field is .Some(found) { .Some(.Field(found.clone())) } else { .None }
+}
+
+/// The program that has the keyboard now, or empty: the scope of own words where there is no target.
+pub fn Fields.application(f: Fields) -> str needs { Mac, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if !linux() { return if spot() is .Some(s) { s.application.clone() } else { "" } }
+    if f.session.terminal() is .Some(window) { return window.application.clone() }
+    f.focus.with { mut focus => focus.application() }
+}
+
+/// Whether text for this target can be inserted and not only copied.
+pub fn Fields.can_insert(f: Fields, target: Target) -> bool needs { std.os.Libc } {
+    if target is .Field(field) && field.editable { return true }
+    if target is .Spot(s) { return s.allowed && s.field && !s.secret }
+    f.session.paste_command(target.application()) is .Some(_)
+}
+
+/// Copies `text` and puts it into `target` once. Without a target, or when it is not there any more, it only copies.
+pub fn Fields.insert(f: Fields, target: Option<Target>, text: str) -> Receipt needs { Mac, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if !linux() { return insert_at(f.session, if target is .Some(.Spot(s)) { .Some(s.clone()) } else { .None }, text) }
+    if target is .Some(t) {
+        if f.restore(t) {
+            return deliver(f.session, text, true, t.application(), CONFIRM_NS,
+                { => if t is .Field(field) { f.focus.with({ mut focus => focus.insert(field, text) }) } else { .None } },
+                { => f.restore(t) },
+                { => if t is .Field(field) { f.focus.with({ mut focus => focus.confirm(field, text) }) } else { .None } })
+        }
+    }
+    let receipt = f.to_clipboard(text)
+    receipt.guidance = "${receipt.guidance} The captured text target could not be restored, so no paste was attempted."
+    receipt
+}
+
+/// Only copies `text`.
+pub fn Fields.to_clipboard(f: Fields, text: str) -> Receipt needs { std.os.Libc, std.sys.Clock, std.sys.Process } {
+    deliver(f.session, text, false, "", 0, { => .None }, { => false }, { => .None })
+}
+
+priv fn Fields.restore(f: Fields, target: Target) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    match target {
+        .Field(field) => f.focus.with { mut focus => focus.restore(field) }
+        .Terminal(window) => f.session.terminal() == .Some(window.clone())
+        .Spot(_) => false
+    }
+}
+
+pub fn Fields.close(move f: Fields) needs { std.os.Libc } {
+    let Fields { focus, why_not, ring, wake, .. } = move f
+    let _ = std.sync.Mutex.into_inner(move why_not)
+    Focus.close(std.sync.Mutex.into_inner(move focus))
+    std.os.close_quiet(move ring)
+    std.os.close_quiet(move wake)
+}

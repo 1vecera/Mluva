@@ -1,0 +1,113 @@
+/// Spoken structure: "new line", "comma" or "scratch that" become what they mean.
+namespace words
+
+priv const PARAGRAPH: str = "\0mluva-paragraph\0"
+priv const LINE: str = "\0mluva-line\0"
+priv const SCRATCH: str = "\0mluva-scratch\0"
+
+priv struct Command { spoken: str, written: str }
+
+/// In this order, so that a longer command goes before the shorter one it contains.
+priv const COMMANDS: [Command; 13] = [
+    Command { spoken: "new paragraph", written: " \0mluva-paragraph\0 " },
+    Command { spoken: "new line", written: " \0mluva-line\0 " },
+    Command { spoken: "scratch that", written: " \0mluva-scratch\0 " },
+    Command { spoken: "question mark", written: "?" },
+    Command { spoken: "exclamation mark", written: "!" },
+    Command { spoken: "exclamation point", written: "!" },
+    Command { spoken: "semicolon", written: ";" },
+    Command { spoken: "semi colon", written: ";" },
+    Command { spoken: "semi-colon", written: ";" },
+    Command { spoken: "full stop", written: "." },
+    Command { spoken: "period", written: "." },
+    Command { spoken: "comma", written: "," },
+    Command { spoken: "colon", written: ":" },
+]
+
+/// Applies the English commands for structure and punctuation in recognised words. The caller
+/// keeps `raw` as the untouched recognition.
+pub fn normalize_spoken_structure(raw: str) -> str {
+    let characters = scalars(single_spaced(raw))
+    for command in COMMANDS {
+        let written = scalars(command.written)
+        replace_phrase(mut characters, phrase_of(command.spoken), { _ => written.clone() })
+    }
+    let kept = without_scratched(text_of(characters))
+    let spaced = with_space_after_punctuation(without_space_before_punctuation(scalars(kept)))
+    let text = text_of(spaced).replace(PARAGRAPH, "\n\n").replace(LINE, "\n")
+    tidy_lines(scalars(text), false)
+}
+
+/// Drops what each "scratch that" takes back: everything since the last sentence end or new line.
+priv fn without_scratched(text: str) -> str {
+    let result = text.clone()
+    while (try result.find(SCRATCH)) is .Ok(at) {
+        let kept: u64 = 0
+        for mark in [".", "?", "!", LINE, PARAGRAPH] {
+            if (try std.text.rfind(result[0..at], mark)) is .Ok(found) { kept = std.num.max(kept, found + mark.len()) }
+        }
+        result = "${result[0..kept]} ${result[at + SCRATCH.len()..result.len()]}"
+    }
+    result
+}
+
+priv fn closing_mark(code: u32) -> bool {
+    code == ',' || code == '.' || code == ';' || code == ':' || code == '?' || code == '!'
+}
+
+priv fn without_space_before_punctuation(characters: [u32]) -> Vec<u32> {
+    let result = Vec.with_capacity<u32>(characters.len)
+    for code in characters {
+        if closing_mark(code) {
+            while result.len() > 0 && whitespace(result[result.len() - 1]) { result.truncate(result.len() - 1) }
+        }
+        result.push(code)
+    }
+    result
+}
+
+priv fn with_space_after_punctuation(characters: [u32]) -> Vec<u32> {
+    let result = Vec.with_capacity<u32>(characters.len)
+    for at in 0..characters.len {
+        let code = characters[at]
+        result.push(code)
+        if at + 1 == characters.len || !closing_mark(code) { continue }
+        let next = characters[at + 1]
+        let separates = code == ',' || code == ';' || code == ':'
+        if (separates && !whitespace(next)) || (!separates && next < 128 && next != '_' && word_character(next)) {
+            result.push(' ')
+        }
+    }
+    result
+}
+
+/// Trims every line, makes runs of spaces and tabs one space and leaves at most one empty line
+/// between paragraphs. `tighten` also removes whitespace before punctuation.
+priv fn tidy_lines(characters: [u32], tighten: bool) -> str {
+    let result = ""
+    let empty: u64 = 0
+    for line in split_at(characters, { code => code == '\n' }) {
+        let spaced = Vec.with_capacity<u32>(line.len())
+        for code in line {
+            let blank = code == ' ' || code == '\t'
+            if blank && spaced.len() > 0 && spaced[spaced.len() - 1] == ' ' { continue }
+            spaced.push(if blank { ' ' } else { code })
+        }
+        let tidy = text_of(trimmed(if tighten { without_space_before_punctuation(spaced) } else { spaced }))
+        if tidy.is_empty() {
+            empty += 1
+            continue
+        }
+        if !result.is_empty() { result.push(if empty > 0 { "\n\n" } else { "\n" }) }
+        result.push(tidy)
+        empty = 0
+    }
+    result
+}
+
+/// How many words a transcript has: the runs of characters between whitespace.
+pub fn word_count(text: str) -> u64 {
+    let count: u64 = 0
+    for part in split_at(scalars(text), { code => whitespace(code) }) { if !part.is_empty() { count += 1 } }
+    count
+}

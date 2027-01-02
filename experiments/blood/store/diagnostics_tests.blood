@@ -1,0 +1,84 @@
+/// The timing ledger against the Rust `diagnostics.rs` and its `released-diagnostics.json`.
+namespace store
+
+@derive(std.Json)
+priv struct Input { mode: str, stage: Stage, provider: Provider, outcome: Outcome, duration_seconds: f64 }
+@derive(std.Json)
+priv struct Refused { name: str, session: str, mode: str, duration_seconds: f64 }
+@derive(std.Json)
+priv struct Released {
+    session: str, inputs: Vec<Input>, recorded_timings: Vec<i64>, recent: Vec<TimingEvent>, invalid: Vec<Refused>,
+    configuration: std.json.Value, exported: std.json.Value, columns: Vec<str>,
+    file_mode: u16, export_mode: u16, directory_mode: u16,
+}
+
+priv fn undated(events: Vec<TimingEvent>) -> Vec<TimingEvent> { events.map({ event => TimingEvent { created_at: "generated", ..event.clone() } }) }
+
+test "the ledger keeps its bound and exports only reviewed facts" {
+    provide { std.sys.Host } {
+        let released = std.json.decode<Released>(fixture("released-diagnostics.json")?)?
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let root = folder.path().clone()
+        let path = "$root/data/diagnostics.sqlite3"
+        let l = Ledger.open(path, 3)?
+        defer Ledger.close(move l)
+        let timings: Vec<i64> = []
+        for input in released.inputs {
+            l.record(released.session, input.mode, input.stage, input.provider, input.outcome, input.duration_seconds)?
+            timings.push(l.recent(1)?[0].duration_ms)
+        }
+        assert timings == released.recorded_timings
+        let kept = l.recent(1000)?
+        assert undated(kept) == released.recent
+        assert l.recent(0)?.is_empty() && l.recent(-1)?.is_empty()
+        for input in released.invalid { assert (try l.record(input.session, input.mode, .Capture, .Local, .Failed, input.duration_seconds)).is_err() }
+        for seconds in [std.f64.NAN, std.f64.INFINITY, -std.f64.INFINITY] {
+            assert (try l.record(released.session, "dictation", .Capture, .Local, .Failed, seconds))
+                == .Err(invalid("Diagnostic duration must be between zero and 24 hours"))
+        }
+        assert l.recent(1000)? == kept
+
+        let output = l.export("$root/export", Config.from_json(released.configuration.encode())?)?
+        let text = std.sys.Fs.read_text(output)?
+        let report = std.json.decode<Report>(text)?
+        assert output == "$root/export/mluva-diagnostics-${report.generated_at.replace("-", "").replace(":", "").replace(".", "").replace("+0000", "")}Z.json"
+        // The released report has a few settings that no longer exist; decoding leaves them out.
+        let expected = std.json.decode<Report>(released.exported.encode())?
+        report.generated_at = "generated"
+        report.events = undated(report.events)
+        assert std.json.encode_pretty(report) == std.json.encode_pretty(expected)
+        assert !text.contains("private-")
+
+        assert columns_of(mut l.db, "diagnostic_events")? == released.columns
+        assert mode_of(path)? == released.file_mode && mode_of(output)? == released.export_mode && mode_of("$root/export")? == released.directory_mode
+        for maximum in [0i64, -1] {
+            let refused = try refused_open(path, maximum)
+            assert refused == .Err(invalid("maximum_events must be positive"))
+        }
+    }
+}
+
+priv fn refused_open(path: str, maximum: i64) needs { std.sys.Fs } fails { Error } { Ledger.close(move Ledger.open(path, maximum)?) }
+
+test "a step for an agent stores the step, the route and its timing" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let l = Ledger.open("${folder.path()}/diagnostics.sqlite3", 100)?
+        defer Ledger.close(move l)
+        let session = "6f1f9c3a-0000-4000-8000-000000000001"
+        l.record_route(session, .CountdownStarted, .GuardedAgent, 0.25)?
+        l.record_route(session, .DraftCancelled, .GuardedAgent, 1.5)?
+        assert (try l.record_route("not a session", .WheelOpened, .Wheel, 0.0)) == .Err(invalid("Invalid diagnostic session identifier"))
+        let described = l.recent(10)?.map({ e => "${e.mode} ${e.stage} ${e.provider} ${e.outcome} ${e.duration_ms}" })
+        assert described == [
+            "agent-voice route-draft-cancelled guarded-agent cancelled 1500",
+            "agent-voice route-countdown-started guarded-agent completed 250",
+        ]
+    }
+}
+
+test "every ElevenLabs model has its own provider name" {
+    assert name_of(Provider.scribe("scribe_v2")) == "elevenlabs-scribe-v2" && name_of(Provider.scribe("scribe_v3")) == "elevenlabs-scribe-v3"
+}

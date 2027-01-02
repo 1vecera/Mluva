@@ -1,0 +1,197 @@
+/// Draws the pictures: the kept part of the screen, the ink on it, a `#N M:SS` badge above it, and the
+/// sheet with all of them.
+namespace annotate
+
+/// The long side of a picture and of the sheet, in pixels.
+priv const MAX_EDGE: f64 = 1600.0
+/// A captured picture larger than this is refused.
+priv const MAX_PICTURE_BYTES: u64 = 67_108_864
+/// The red of all ink.
+priv const INK: Colour = Colour { r: 1.0, g: 0.231, b: 0.188, a: 1.0 }
+priv const WHITE: Colour = Colour { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+/// The dark grey behind badges and between the sheet's pictures.
+priv const BACKGROUND: Colour = Colour { r: 0.12, g: 0.12, b: 0.12, a: 1.0 }
+
+/// Reads a captured JPEG or PNG without following links.
+priv fn load(path: str) -> image.Image needs { std.sys.Fs } fails { Error } {
+    let unreadable = Error { message: "Could not read a captured frame." }
+    let .Ok(data) = (try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_PICTURE_BYTES)) else { fail unreadable }
+    decoded(data.view_of())?
+}
+
+priv fn decoded(data: [u8]) -> image.Image fails { Error } {
+    let found = try image.decode(data, image.Caps.default())
+    if move found is .Ok(picture) { picture } else { fail Error { message: "Could not read a captured frame." } }
+}
+
+/// A picture being drawn on.
+priv struct Painter { canvas: svg.Canvas, edges: svg.RasterScratch, outline: svg.StrokeScratch }
+
+/// Draws on an opaque picture.
+priv fn paint_on(move picture: image.Image) -> Painter {
+    let width = picture.w.to_u64()
+    let height = picture.h.to_u64()
+    Painter { canvas: svg.Canvas { width, height, pixels: move picture.pixels }, edges: svg.raster_scratch_new(width, height), outline: svg.stroke_scratch_new() }
+}
+
+priv fn blank(width: u64, height: u64) -> image.Image {
+    let canvas = svg.Canvas { width, height, pixels: Vec.filled(width * height * 4, 0u8) }
+    svg.canvas_clear(mut canvas, packed(BACKGROUND))
+    image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move canvas.pixels }
+}
+
+priv fn painted(move p: Painter) -> image.Image {
+    let Painter { canvas, .. } = move p
+    image.Image { w: canvas.width.to_u32(), h: canvas.height.to_u32(), pixels: move canvas.pixels }
+}
+
+/// A colour in the canvas's form: red first, each part multiplied by the opacity.
+priv fn packed(c: Colour) -> u32 {
+    part(c.r * c.a) | part(c.g * c.a) << 8 | part(c.b * c.a) << 16 | part(c.a) << 24
+}
+priv fn part(v: f64) -> u32 { std.f64.round(v * 255.0).to_u32() }
+
+priv fn fill(mut p: Painter, path: svg.PathBuf, colour: Colour) {
+    svg.raster_fill_solid(mut p.canvas, path, svg.tf_identity(), .NonZero, packed(colour), mut p.edges)
+}
+
+priv fn Painter.stroke(mut p: Painter, path: svg.PathBuf, width: f64, colour: Colour) {
+    let outline = svg.path_buf_new(path.cmds.len() * 4)
+    svg.expand_stroke(path, svg.StrokeStyle { width, cap: .Round, join: .Round, miter_limit: 4.0 }, 0.1, mut p.outline, mut outline)
+    fill(mut p, outline, colour)
+}
+
+/// Collects a letter's outline at its place and size.
+priv struct Pen { path: svg.PathBuf, x: f64, y: f64, scale: f64 }
+impl text.font.OutlineSink for Pen {
+    fn move_to(mut sink: Self, x: f32, y: f32) { sink.path.move_to(sink.x + x.to_f64() * sink.scale, sink.y - y.to_f64() * sink.scale) }
+    fn line_to(mut sink: Self, x: f32, y: f32) { sink.path.line_to(sink.x + x.to_f64() * sink.scale, sink.y - y.to_f64() * sink.scale) }
+    fn quad_to(mut sink: Self, cx: f32, cy: f32, x: f32, y: f32) {
+        sink.path.quad_to(sink.x + cx.to_f64() * sink.scale, sink.y - cy.to_f64() * sink.scale, sink.x + x.to_f64() * sink.scale, sink.y - y.to_f64() * sink.scale)
+    }
+    fn cubic_to(mut sink: Self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        sink.path.cubic_to(
+            sink.x + c1x.to_f64() * sink.scale, sink.y - c1y.to_f64() * sink.scale, sink.x + c2x.to_f64() * sink.scale, sink.y - c2y.to_f64() * sink.scale,
+            sink.x + x.to_f64() * sink.scale, sink.y - y.to_f64() * sink.scale,
+        )
+    }
+    fn close(mut sink: Self) { sink.path.close() }
+}
+
+/// A line of text in the badge's font: its outline from x = 0 on the baseline y = 0, and its size.
+priv struct Label { path: svg.PathBuf, width: f64, ascent: f64, descent: f64 }
+
+priv fn label_of(font: [u8], letters: str, size: f64) -> Label fails { text.font.Error } {
+    let face = text.font.Face.from_bytes(font)?
+    let metrics = face.metrics()
+    let pen = Pen { path: svg.path_buf_new(256), x: 0.0, y: 0.0, scale: size / metrics.units_per_em.to_f64() }
+    let scratch = text.font.Scratch.new()
+    for c in letters.chars() {
+        let code: u32 = c
+        let glyph = face.glyph_id(code) ?? text.font.GlyphId.NOTDEF
+        face.outline_into(glyph, mut scratch, mut pen)?
+        pen.x += face.advance_width(glyph).to_f64() * pen.scale
+    }
+    Label { width: pen.x, ascent: metrics.ascent.to_f64() * pen.scale, descent: std.f64.abs(metrics.descent.to_f64()) * pen.scale, path: move pen.path }
+}
+
+priv fn Painter.label(mut p: Painter, label: Label, x: f64, baseline: f64) {
+    svg.raster_fill_solid(mut p.canvas, label.path, svg.tf_translate(x, baseline), .NonZero, packed(WHITE), mut p.edges)
+}
+
+/// How screen places become places in the picture.
+@derive(Copy) priv struct View { scale: f64, x: f64, y: f64 }
+priv fn View.place(v: View, x: f64, y: f64) -> Point { Point { x: x * v.scale - v.x, y: y * v.scale - v.y } }
+
+/// One picture, drawn from its frame.
+priv fn keyframe_image(source: image.Image, keyframe: Keyframe, area: Area, marks: [Mark], strokes: [Stroke], screen: Screen, font: [u8]) -> image.Image
+fails { image.Error, text.font.Error } {
+    let sx = source.w.to_f64() / std.f64.max(screen.width, 1.0)
+    let sy = source.h.to_f64() / std.f64.max(screen.height, 1.0)
+    let x = std.f64.floor(area.x0 * sx).to_u32()
+    let y = std.f64.floor(area.y0 * sy).to_u32()
+    let w = std.num.max(std.num.min(std.f64.ceil(area.x1 * sx).to_u32(), source.w), x + 1) - x
+    let h = std.num.max(std.num.min(std.f64.ceil(area.y1 * sy).to_u32(), source.h), y + 1) - y
+    let fit = std.f64.min(MAX_EDGE / std.num.max(w, h).to_f64(), 1.0)
+    let width = std.f64.max(std.f64.round(w.to_f64() * fit), 1.0).to_u32()
+    let height = std.f64.max(std.f64.round(h.to_f64() * fit), 1.0).to_u32()
+    let kept = if fit == 1.0 { image.crop(source, image.Rect { x, y, w, h })? } else { image.resample_region(source, image.Rect { x, y, w, h }, width, height, .Bilinear)? }
+    let painter = paint_on(move kept)
+    let view = View { scale: sx * fit, x: x.to_f64() * fit, y: y.to_f64() * fit }
+    for i in keyframe.marks {
+        if marks[i].screen != screen.name { continue }
+        for s in marks[i].strokes { if strokes[s].pin is .Some(number) { painter.pin(view, strokes[s], number, font)? } else { painter.ink(view, strokes[s]) } }
+    }
+    under_badge(painted(move painter), "#${keyframe.index} ${clock(keyframe.t)}", font)?
+}
+
+/// Draws a stroke in red with a white edge.
+priv fn Painter.ink(mut p: Painter, view: View, stroke: Stroke) {
+    let path = svg.path_buf_new(stroke.points.len())
+    let first = view.place(stroke.points[0].x, stroke.points[0].y)
+    path.move_to(first.x, first.y)
+    for i in 1..stroke.points.len() {
+        let next = view.place(stroke.points[i].x, stroke.points[i].y)
+        path.line_to(next.x, next.y)
+    }
+    if stroke.points.len() == 1 { path.line_to(first.x + 0.1, first.y) }
+    let width = std.f64.max(4.0 * view.scale, 3.0)
+    p.stroke(path, width + std.f64.max(2.5 * view.scale, 2.0), Colour { a: 0.85, ..WHITE })
+    p.stroke(path, width, INK)
+}
+
+/// Draws a numbered disc.
+priv fn Painter.pin(mut p: Painter, view: View, stroke: Stroke, number: u64, font: [u8]) fails { text.font.Error } {
+    let centre = view.place(stroke.points[0].x, stroke.points[0].y)
+    let radius = std.f64.max(13.0 * view.scale, 10.0)
+    let disc = svg.path_buf_new(8)
+    svg.build_ellipse_path(mut disc, centre.x, centre.y, radius, radius)
+    fill(mut p, disc, INK)
+    p.stroke(disc, std.f64.max(2.0 * view.scale, 1.5), WHITE)
+    let label = label_of(font, "$number", radius * 1.1)?
+    p.label(label, centre.x - label.width / 2.0, centre.y + (label.ascent - label.descent) / 2.0)
+}
+
+/// Puts a strip with a badge above a picture, so that the badge hides nothing.
+priv fn under_badge(picture: image.Image, letters: str, font: [u8]) -> image.Image fails { text.font.Error } {
+    let strip = std.f64.round(std.f64.clamp(picture.h.to_f64() * 0.05, 30.0, 44.0))
+    let size = std.f64.round(strip * 0.5)
+    let pad = size * 0.45
+    let painter = paint_on(blank(picture.w.to_u64(), strip.to_u64()))
+    let label = label_of(font, letters, size)?
+    let height = label.ascent + label.descent + pad
+    let top = std.f64.max((strip - height) / 2.0, 0.0)
+    let badge = svg.path_buf_new(16)
+    svg.build_rect_path(mut badge, size * 0.5, top, label.width + 2.0 * pad, height, size * 0.3, size * 0.3)
+    fill(mut painter, badge, INK)
+    painter.label(label, size * 0.5 + pad, top + pad * 0.5 + label.ascent)
+    let result = painted(move painter)
+    result.h += picture.h
+    result.pixels.push_bytes(picture.pixels.view_of())
+    result
+}
+
+/// All pictures in time order on one sheet.
+priv fn contact_sheet(pictures: [image.Image]) -> image.Image fails { image.Error } {
+    let n = pictures.len
+    let columns: u64 = if n <= 2 { n } else if n <= 4 { 2 } else if n <= 9 { 3 } else { 4 }
+    let rows = (n + columns - 1) / columns
+    let gap: u64 = 12
+    let cell_w = (1600 - gap * (columns + 1)) / columns
+    let cell_h = cell_w * 10 / 16
+    let sheet = blank(gap + columns * (cell_w + gap), gap + rows * (cell_h + gap))
+    for i in 0..n {
+        let w = pictures[i].w.to_f64()
+        let h = pictures[i].h.to_f64()
+        let scale = std.f64.min(cell_w.to_f64() / w, cell_h.to_f64() / h)
+        let width = std.f64.max(std.f64.floor(w * scale), 1.0).to_u64()
+        let height = std.f64.max(std.f64.floor(h * scale), 1.0).to_u64()
+        let small = image.resample(pictures[i], width.to_u32(), height.to_u32(), .Bilinear)?
+        let x = gap + i % columns * (cell_w + gap) + (cell_w - width) / 2
+        let y = gap + i / columns * (cell_h + gap) + (cell_h - height) / 2
+        for row in 0..height {
+            sheet.pixels.copy_from_slice(((y + row) * sheet.w.to_u64() + x) * 4, small.pixels, row * width * 4, width * 4)
+        }
+    }
+    sheet
+}

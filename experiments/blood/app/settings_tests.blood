@@ -1,0 +1,125 @@
+namespace mluva.settings
+
+priv fn page(config: store.Config) -> State {
+    let c = config.clone()
+    c.welcome_completed = true
+    State.start(c)
+}
+
+/// Does `m` and returns what the desk was asked to save, if anything.
+priv fn done(mut s: State, move m: Msg) -> Option<store.Config> {
+    let asks: Vec<mluva.window.Ask> = []
+    update(mut s, move m, 1_000, mut asks)
+    saved(asks)
+}
+
+priv fn saved(asks: [mluva.window.Ask]) -> Option<store.Config> {
+    for a in asks { if a is .Library(.Configure(c)) { return .Some(c.clone()) } }
+    .None
+}
+
+test "a service that lacks something stays a draft and other settings are still saved" {
+    let s = page(store.Config { transcription_remote_model: .None, ..store.Config {} })
+    let first = done(mut s, .Set(.Provider("litellm")))
+    assert first is .Some(c) && c.transcription_provider == "elevenlabs"
+    assert s.status == "Choose a speech model or enter its deployment ID."
+    let _ = s.configured(first ?? store.Config {})
+    assert s.config.transcription_provider == "litellm"
+    let second = done(mut s, .Set(.Incognito(true)))
+    assert second is .Some(c) && c.incognito_mode && c.transcription_provider == "elevenlabs"
+    assert s.configured(second ?? store.Config {}).starts_with("Incognito enabled")
+    let _ = done(mut s, .Set(.RemoteModel("whisper-1")))
+    let asks: Vec<mluva.window.Ask> = []
+    s.tick(2_000_000_000, mut asks)
+    let third = saved(asks)
+    assert third is .Some(c) && c.transcription_provider == "litellm" && c.incognito_mode
+    let _ = s.configured(third ?? store.Config {})
+    assert s.status == "Saved automatically. Applies to the next recording."
+}
+
+test "a local model is saved only when it is there" {
+    let s = page(store.Config {})
+    let c = done(mut s, .Set(.Provider("local")))
+    assert c is .Some(c) && c.transcription_provider == "elevenlabs"
+    assert s.status == "This choice will save when the selected model finishes downloading."
+    let _ = s.configured(c ?? store.Config {})
+    let states: Vec<local.State> = []
+    for _ in local.models() { states.push(.Ready) }
+    let asks: Vec<mluva.window.Ask> = []
+    s.hear_models(.Found { states, gpu: "", memory: 8 }, mut asks)
+    assert saved(asks) is .Some(c) && c.transcription_provider == "local"
+}
+
+test "a region as Azure shows it becomes its name, and a wrong one blocks only Microsoft" {
+    let s = page(store.Config {})
+    let _ = done(mut s, .Set(.Provider("microsoft")))
+    let _ = done(mut s, .Set(.AzureRegion("Sweden Central")))
+    assert s.config.microsoft_region == "swedencentral" && s.held_back() is .None
+    let _ = done(mut s, .Set(.AzureRegion("no/where")))
+    assert s.held_back() is .Some(_)
+    let c = done(mut s, .Set(.Provider("mistral")))
+    assert c is .Some(c) && c.transcription_provider == "mistral" && c.microsoft_region.is_empty()
+}
+
+test "a refused change goes back to what holds and says nothing was saved" {
+    let s = page(store.Config {})
+    let _ = done(mut s, .Set(.Lines(9)))
+    let old = store.Config { welcome_completed: true, ..store.Config {} }
+    assert s.configured(old).is_empty()
+    assert s.config.widget_lines == old.widget_lines && s.look_status.is_empty()
+}
+
+test "a key goes to the keyring once, and only its answer says it is kept" {
+    let s = page(store.Config {})
+    let _ = done(mut s, .Key("made-up"))
+    let asks: Vec<mluva.window.Ask> = []
+    s.save_key(mut asks)
+    s.save_key(mut asks)
+    assert asks.len() == 1 && s.key.is_empty() && s.status == "Saving your key…"
+    s.key_kept("The keyring is locked.")
+    assert s.status == "The keyring is locked."
+}
+
+test "the welcome says what is missing before it goes on" {
+    let s = State.start(store.Config { transcription_remote_model: .None, ..store.Config {} })
+    let _ = done(mut s, .Next)
+    assert s.step == 0 && s.welcome_said == "Paste your ElevenLabs key above, or choose another provider."
+    let _ = done(mut s, .Set(.Provider("microsoft")))
+    let _ = done(mut s, .Next)
+    assert s.welcome_said.starts_with("Enter your Azure Speech region above")
+    let _ = done(mut s, .Set(.Provider("litellm")))
+    let _ = done(mut s, .Next)
+    assert s.welcome_said == "Enter the compatible endpoint's model ID before continuing."
+    let _ = done(mut s, .Set(.Provider("elevenlabs")))
+    let _ = done(mut s, .Key("made-up"))
+    let _ = done(mut s, .Next)
+    assert s.step == 0
+    s.key_kept("")
+    assert s.step == 1
+    // A Mac asks for the microphone and for pasting in between.
+    for _ in 2..first_pages().len() { let _ = done(mut s, .Next) }
+    let last = done(mut s, .Next)
+    assert last is .Some(c) && c.welcome_completed
+}
+
+test "a server's answer counts only for the address it was asked at" {
+    let s = page(store.Config { transcription_provider: "litellm", ..store.Config {} })
+    let _ = done(mut s, .AskServer)
+    let place = s.asked.clone()
+    let _ = done(mut s, .Set(.Address("http://localhost:9/v1")))
+    s.served(place, .Some([speech.Model { id: "a", name: "a", is_default: false }]))
+    assert s.offers.is_empty()
+}
+
+test "the list follows the scrolled page" {
+    assert in_sight([10.0, 500.0, 900.0], false) == 0
+    assert in_sight([-400.0, 20.0, 900.0], false) == 1
+    assert in_sight([-400.0, 30.0, 900.0], false) == 0
+    assert in_sight([-900.0, 30.0, 400.0], true) == 2
+}
+
+test "every row of the command list has a name of its own" {
+    let all = page(store.Config {}).places()
+    for i in 0..all.len() { for n in 0..i { assert all[i].title != all[n].title } }
+    assert quick(State {}, 1) is .Find(n) && all[n].row == ["place"]
+}

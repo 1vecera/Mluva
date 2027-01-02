@@ -1,0 +1,37 @@
+namespace mluva.overlay_tests
+
+test "the overlay clock counts minutes and seconds" {
+    assert mluva.overlay.clock(7_400_000_000) == "00:07"
+    assert mluva.overlay.clock(754_000_000_000) == "12:34"
+}
+
+test "a theme needs a background, a foreground and an accent, and mixes the rest" {
+    let full = "background = \"#101010\"\nforeground = \"#f0f0f0\"\naccent = \"#ff0000\"\n"
+    let .Some(c) = mluva.theme.from_text(full) else { assert false; return }
+    assert c.danger == c.action
+    assert c.surface == c.canvas
+    assert mluva.theme.from_text("accent = \"#ff0000\"") is .None
+    assert mluva.theme.from_text(full.replace("#101010", "#10101")) is .None
+}
+
+test "the shell's own colours for pop-ups win, by value or by the name of another colour" {
+    let theme = "background = \"#101010\"\nforeground = \"#f0f0f0\"\naccent = \"#ff0000\"\n"
+    let plain = mluva.theme.popup(theme)
+    assert plain.border == mluva.theme.colors(theme).action
+    let shell = mluva.theme.popup("$theme${mluva.theme.SURFACES}\n[popups]\nbackground = \"#202020\"\nborder = \"accent\"\n[bar]\nbackground = \"#00ff00\"\n")
+    assert shell.paper == ui.Color.from_rgb(0x202020, 1.0)
+    assert shell.border == plain.border
+}
+
+test "a desktop that draws the recorder itself gets everything in one line" {
+    let s = mluva.engine.Shown { phase: .Recording, preview: "said \"this\"", level: 0.5, started_ns: 1_000_000_000, field: true }
+    assert mluva.control.overlay_status(s, "ElevenLabs", 9_500_000_000) == "{\"phase\":\"recording\",\"elapsed\":8,\"level\":0.5,\"detail\":\"Listening\",\"route\":\"ElevenLabs\",\"preview\":\"said \\\"this\\\"\",\"delivery\":\"Paste armed\"}\n"
+    let done = mluva.engine.Shown { told: "Copied.", told_ns: 1 }
+    assert mluva.control.overlay_status(done, "", 4_000_000_000).contains("\"copied\"")
+    assert mluva.control.overlay_status(done, "", 6_000_000_000).contains("\"idle\"")
+}
+
+test "the bar's word copies and the keys' word may also insert" {
+    assert mluva.control.parse("record") == .Some(.Record(.Record))
+    assert mluva.control.parse("global-record") == mluva.control.parse("toggle")
+}

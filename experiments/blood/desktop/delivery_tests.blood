@@ -1,0 +1,106 @@
+/// Delivery against the 315 cases of the Rust test `delivery_contracts.rs`, with stand-in programs.
+namespace desktop
+
+priv const TEXT_OF_FIXTURE: str = "Příliš žluťoučký 😊\nSecond line\r\n"
+
+priv fn has(v: std.json.Value, name: str) -> bool { !member(v, name).is_null() }
+
+/// The trace of one event, as the stand-ins write it.
+priv fn event_line(event: std.json.Value) -> str {
+    if text_at(event, "event") == "helper" {
+        let args = member(event, "args")
+        let words: Vec<str> = []
+        for at in 0..args.len() { if args.at_view(at) is .Some(v) { words.push(v.as_str() ?? "") } }
+        return "${text_at(event, "helper")}|${std.text.join(words, " ")}|${member(event, "input_bytes").encode()}"
+    }
+    "${text_at(event, "event")}|${member(event, "value").encode()}|${member(event, "clipboard_present").encode()}"
+}
+
+priv fn note(root: str, event: str, value: str) needs { std.sys.Fs } {
+    let copied = std.sys.Fs.exists("$root/clipboard.bin") ?? false
+    let before = std.sys.Fs.read_text("$root/trace") ?? ""
+    let _ = try std.sys.write_text("$root/trace", "$before$event|$value|$copied\n")
+}
+
+test "every released delivery uses the same programs in the same order and says the same" {
+    if !(std.os.target() is .Linux) { std.test.skip("the helpers are those of a Linux desktop"); return }
+    provide { std.sys.Host, std.os.Libc } {
+        let desktop = StandIn.start()?
+        defer desktop.stop()
+        let cases = member(fixture("mluva-core/tests/fixtures/released-delivery.json")?, "cases")
+        assert cases.len() == 315
+        let compared: u64 = 0
+        for at in 0..cases.len() {
+            let case = cases.at(at)?
+            let spec = member(case, "spec")
+            // A time limit here cannot be negative or no number, and the shared /tmp is not touched by a test.
+            let seconds = member(spec, "timeout")
+            if seconds.as_str() is .Some(_) || (seconds.as_f64() ?? 0.0) < 0.0 || has(spec, "sandbox") { continue }
+            compared += 1
+            let root = text_at(desktop.tell("{\"do\":\"helpers\",\"spec\":${spec.encode()}}")?, "root")
+            let variables: Vec<(str, str)> = [("PATH", "$root/bin"), ("XDG_RUNTIME_DIR", "$root/r")]
+            let given = member(spec, "environment")
+            for name in ["XDG_SESSION_TYPE", "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY", "YDOTOOL_SOCKET"] {
+                if has(given, name) {
+                    variables.retain({ v => v.0 != name })
+                    variables.push((name.clone(), text_at(given, name).replace("$$ROOT", root)))
+                }
+            }
+            let session = session_with(variables)?
+            let application = text_at(spec, "application")
+            let expected = member(case, "expected")
+            if !has(spec, "availability_environment") {
+                assert (session.paste_command(application) is .Some(_)) == (member(expected, "available").as_bool() == .Some(true))
+            }
+            let text = ""
+            let times = if member(spec, "text_repeat").as_u64() is .Some(n) { n } else { 1 }
+            for _ in 0..times { text.push(if has(spec, "text") { text_at(spec, "text") } else { TEXT_OF_FIXTURE }) }
+            let confirmed: u64 = 0
+            let wait = if seconds.is_null() { CONFIRM_NS } else { ((seconds.as_f64() ?? 0.0) * 1e9).to_u64() }
+            // Only the waiting is not real here.
+            let receipt = provide { std.sys.Clock.Test } {
+                deliver(session, text, member(spec, "auto_paste").as_bool() != .Some(false), application, wait,
+                    { =>
+                        if !has(spec, "direct") && spec.get_view("direct") is .None { return .None }
+                        let value = member(spec, "direct")
+                        note(root, "direct", value.encode())
+                        if value.as_str() is .Some(_) { .Some(false) } else { value.as_bool() }
+                    },
+                    { =>
+                        if !has(spec, "authorize") { return true }
+                        let value = member(spec, "authorize")
+                        note(root, "authorize", value.encode())
+                        if text_at(spec, "remove_at_authorization") != "" { let _ = try std.sys.Fs.remove("$root/bin/${text_at(spec, "remove_at_authorization")}") }
+                        value.as_bool() == .Some(true)
+                    },
+                    { =>
+                        if !has(spec, "confirm") { return .None }
+                        let values = member(spec, "confirm")
+                        let value = (try values.at(std.num.min(confirmed, values.len() - 1))).ok() ?? .Null
+                        confirmed += 1
+                        note(root, "confirm", value.encode())
+                        value.as_bool()
+                    })
+            }
+            let events = member(expected, "events")
+            let lines: Vec<str> = []
+            for e in 0..events.len() { lines.push("${event_line(events.at(e)?)}\n") }
+            let wanted: str = std.text.join(lines, "")
+            let trace = std.sys.Fs.read_text("$root/trace") ?? ""
+            let result = member(expected, "result")
+            let ok = member(result, "ok")
+            let sentence = if has(result, "error_kind") { "Could not copy text to the desktop clipboard." } else if has(result, "error") { text_at(result, "error") } else { text_at(ok, "guidance") }
+            if trace != wanted || receipt.guidance != sentence { std.sys.Stdio.eprintln("${text_at(case, "name")}: ${receipt.guidance}\n$trace expected $sentence\n$wanted") }
+            assert trace == wanted
+            assert receipt.guidance == sentence
+            assert receipt.outcome() == (if has(ok, "history_outcome") { text_at(ok, "history_outcome") } else { "ready" })
+            assert receipt.copied == (member(ok, "copied").as_bool() == .Some(true))
+            assert receipt.confirmed == member(ok, "paste_confirmed").as_bool()
+            let clipboard = std.sys.Fs.read("$root/clipboard.bin") ?? []
+            let exact = !text.is_empty() && clipboard[0..clipboard.len()] == std.bytes.of_str(text)
+            assert exact == (member(expected, "clipboard_exact").as_bool() == .Some(true))
+            assert member(desktop.tell("{\"do\":\"untouched\"}")?, "untouched").as_bool() == .Some(true)
+        }
+        assert compared == 309
+    }
+}

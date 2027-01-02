@@ -1,0 +1,20 @@
+/// Speech recognition on this computer: the managed Qwen server, the ONNX worker program for Whisper
+/// and Parakeet, and the model files they need. Nothing here sends sound to another computer.
+Package {
+    name: "local"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    test_caps: [.Scheduler]
+    ffi: Ffi {
+        symbols: ["mluva_fetch_*"]
+        common: Link {
+            c_sources: ["fetch.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["curl"]
+        }
+    }
+    deps: [
+        Dep { name: "speech", caps: [.Clock, .Env, .Process, .Stdio], allow_ffi: true }
+        // Unpacks the Qwen runtime.
+        Dep { name: "tar", source: .Blood }
+    ]
+}

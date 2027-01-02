@@ -1,0 +1,60 @@
+#!/bin/sh
+# Puts the pinned Blood release, wgpu-native and Blood's own `ui` source in the user's folder.
+# Nothing is installed system-wide and nothing downloaded is run before its checksum matches.
+set -eu
+here=$(dirname "$(readlink -f "$0")")
+root="$HOME/.local/share/blood"
+ver=0.0.28
+commit=c3b7430d145ebedb7248e0b92a86780d14c8c211
+mkdir -p "$root/dl"
+
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64) system=linux-x86_64 sum=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b ;;
+  Darwin-arm64) system=macos-arm64 sum=67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1 ;;
+  *) echo "there is no pinned Blood for this computer" >&2; exit 1 ;;
+esac
+
+fetch() { # url file sha256
+  [ -f "$root/dl/$2" ] || curl -fsSL "$1" -o "$root/dl/$2"
+  if command -v sha256sum >/dev/null; then echo "$3  $root/dl/$2" | sha256sum -c --quiet -
+  else echo "$3  $root/dl/$2" | shasum -a 256 -c -s -; fi
+}
+
+if [ ! -x "$root/$ver/blood" ]; then
+  file="blood-$ver-$system.tar.gz"
+  fetch "https://github.com/anomalyco/blood/releases/download/v$ver/$file" "$file" "$sum"
+  mkdir -p "$root/$ver"
+  tar xzf "$root/dl/$file" -C "$root/$ver" --no-same-owner
+fi
+# On a Mac Blood draws with Metal, so only Linux needs wgpu.
+if [ "$system" = linux-x86_64 ] && [ ! -f "$root/wgpu-29/lib/libwgpu_native.so" ]; then
+  fetch https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip \
+    wgpu-linux-x86_64-release.zip 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
+  unzip -qo "$root/dl/wgpu-linux-x86_64-release.zip" -d "$root/wgpu-29"
+fi
+[ -d "$root-src" ] || git clone -q --depth 1 --branch "v$ver" https://github.com/anomalyco/blood "$root-src"
+[ "$(git -C "$root-src" rev-parse HEAD)" = "$commit" ] || { echo "unexpected Blood source commit" >&2; exit 1; }
+
+# A fetched package may not include headers outside itself, and `ui` needs wgpu's.
+# As workspace members its packages may, so their source is copied here (ignored by git).
+rm -rf "$here/../vendor"
+mkdir -p "$here/../vendor"
+for p in $(cat "$here/vendored"); do
+  mkdir -p "$here/../vendor/$(dirname "$p")"
+  cp -r "$root-src/pkg/$p" "$here/../vendor/$p"
+done
+# Every script and emoji in the installed fonts, where Blood has one face for all missing letters.
+patch -d "$here/../vendor" -p1 -s <"$here/fonts.patch"
+# The recorder can be dragged, which `ui` has no word for.
+patch -s -p1 -d "$here/../vendor" < "$here/vendor.patch"
+scan() { # protocol file, name of the C files
+  wayland-scanner client-header "$1" "$here/../vendor/ui/linux/third_party/$2-client-protocol.h"
+  wayland-scanner private-code "$1" "$here/../vendor/ui/linux/third_party/$2-protocol.c"
+}
+[ "$system" != linux-x86_64 ] || scan /usr/share/wayland-protocols/unstable/xdg-output/xdg-output-unstable-v1.xml xdg-output-unstable-v1
+# Blood compiles its input method support only when these two generated files are there.
+ime=/usr/share/wayland-protocols/unstable/text-input/text-input-unstable-v3.xml
+if [ -f "$ime" ] && command -v wayland-scanner >/dev/null; then
+  scan "$ime" text-input-unstable-v3
+fi
+echo "ready: $("$root/$ver/blood" --version)"

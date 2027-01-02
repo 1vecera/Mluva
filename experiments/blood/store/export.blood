@@ -1,0 +1,154 @@
+/// Files made from a conversation: the note that follows it on disk, and the exports a person asks for.
+namespace store
+
+/// The note of a conversation, in `notes` beside the database.
+pub fn History.note_path(h: History, identifier: str) -> str needs { std.sys.Fs } fails { Error } {
+    let canonical = (try std.Uuid.parse(identifier)) is .Ok(id) && id.text() == identifier
+    require(canonical, "Invalid conversation identifier.")?
+    let folder = sibling(h, "notes")
+    let path = std.path.join(folder, "$identifier.md")
+    require(!is_link(folder) && !is_link(path), "The note path must stay in Mluva's private directory.")?
+    path
+}
+
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } {
+    let found = try std.sys.Fs.lstat(path)
+    found is .Ok(stat) && stat.kind == .Symlink
+}
+
+priv fn remove_note(h: History, identifier: str) needs { std.sys.Fs } fails { Error } {
+    remove_file(h.note_path(identifier)?)?
+}
+
+/// Writes the note of a conversation as it is now, with its pictures, and returns its path.
+pub fn History.write_note(mut h: History, identifier: str) -> str needs { std.sys.Fs } fails { Error } {
+    let entry = h.find(identifier)?
+    let path = h.note_path(identifier)?
+    let note = words.Note { identifier: identifier.clone(), title: entry.title.clone(), text: h.working_text(entry)?, raw_text: entry.raw_text.clone() }
+    h.add_pictures(mut note, identifier)?
+    for segment in h.continuations(identifier)? {
+        note.recordings.push(words.NoteRecording { identifier: segment.identifier.clone(), raw_text: segment.raw_text.clone() })
+        h.add_pictures(mut note, segment.identifier)?
+    }
+    for reply in h.replies(identifier)? { note.replies.push(reply.text.clone()) }
+    write_private(path, words.note_markdown(note), true)?
+    path
+}
+
+/// Adds the screenshots and the drawings that belong to one recording.
+priv fn History.add_pictures(mut h: History, mut note: words.Note, owner: str) needs { std.sys.Fs } fails { Error } {
+    let shots = query(mut h.db, "SELECT identifier, created_at, captured_after_seconds, recording_identifier, saved_at, closed_at, capture_narration, save_narration FROM conversation_screenshots WHERE history_identifier = ?", [text(owner)])?
+    for row in 0..shots.len() {
+        note.screenshots.push(words.NoteScreenshot {
+            identifier: text_at(shots, row, 0), created_at: text_at(shots, row, 1), captured_after_seconds: if shots.cell(row, 2) is .Some(cell) { cell.as_f64() } else { .None }
+            recording: text_or_null(shots, row, 3), saved_at: text_or_null(shots, row, 4), closed_at: text_or_null(shots, row, 5)
+            capture_narration: text_or_null(shots, row, 6), save_narration: text_or_null(shots, row, 7)
+        })
+    }
+    let drawn = query(mut h.db, "SELECT identifier, created_at FROM conversation_annotations WHERE history_identifier = ?", [text(owner)])?
+    for row in 0..drawn.len() {
+        let id = text_at(drawn, row, 0)
+        let folder = std.path.join(sibling(h, "annotations"), id)
+        note.annotations.push(words.NoteAnnotation {
+            identifier: id, created_at: text_at(drawn, row, 1)
+            summary: (try std.sys.Fs.read_text(std.path.join(folder, "summary.md"))).ok(), keyframes: keyframes(folder)
+        })
+    }
+}
+
+/// The marked pictures in a folder of drawings, in their order: `NN.png`, or `frames/frame-NN.png` from earlier releases.
+priv fn keyframes(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for (inside, start) in [("", ""), ("frames/", "frame-")] {
+        let .Ok(there) = (try std.sys.Fs.list("$folder/$inside")) else { continue }
+        for f in there { if f.kind == .File && numbered(f.name, start) { found.push("$inside${f.name}") } }
+    }
+    found.sort()
+    found
+}
+
+priv fn numbered(name: str, start: str) -> bool {
+    if !name.starts_with(start) || !name.ends_with(".png") || name.len() <= start.len() + 4 { return false }
+    for i in start.len()..name.len() - 4 { if !std.text.is_ascii_digit(name.byte(i)) { return false } }
+    true
+}
+
+/// Erases the screenshots of a recording. A name that could lead elsewhere is left alone.
+priv fn remove_screenshots(mut h: History, owner: str) needs { std.sys.Fs } fails { Error } {
+    let folder = sibling(h, "screenshots")
+    if is_link(folder) { return }
+    let shots = query(mut h.db, "SELECT identifier FROM conversation_screenshots WHERE history_identifier = ?", [text(owner)])?
+    for row in 0..shots.len() {
+        let id = text_at(shots, row, 0)
+        if (try std.Uuid.parse(id)) is .Ok(known) && known.text() == id { remove_file(std.path.join(folder, "$id.png"))? }
+    }
+}
+
+/// The file format of an export.
+@derive(Copy, Eq, Show)
+pub enum ExportFormat { Markdown, Json }
+
+/// Everything about one conversation, as the JSON export has it.
+@derive(std.Json)
+priv struct Export {
+    @std.Json(flatten) entry: Entry,
+    working_source: str,
+    rewrites: Vec<Reply>,
+    recording_segments: Vec<Entry>,
+}
+
+/// Writes the conversation with its edited text, replies and added recordings into `folder` and
+/// returns the new file's path.
+pub fn History.export(mut h: History, identifier: str, folder: str, format: ExportFormat) -> str needs { std.sys.Fs } fails { Error } {
+    let entry = h.find(identifier)?
+    let document = Export {
+        working_source: h.working_text(entry)?, rewrites: h.replies(identifier)?,
+        recording_segments: h.continuations(identifier)?, entry,
+    }
+    let moment = document.entry.created_at.clone()
+    let start = moment[0..moment.floor_char_boundary(19)].clone()
+    let (extension, content) = match format {
+        .Json => ("json", pretty(document))
+        .Markdown => ("md", markdown(document))
+    }
+    let path = std.path.join(folder, "mluva-${start.replace(":", "")}-${identifier[0..8]}.$extension")
+    write_private(path, content, false)?
+    path
+}
+
+priv fn markdown(document: Export) -> str {
+    let entry = document.entry
+    let sources = std.text.join(entry.enhancement_context_sources, ", ")
+    let result = "# ${known(entry.title, "Mluva transcript")}\n\n"
+    for (label, value) in [
+        ("Created", entry.created_at.clone()),
+        ("Mode", entry.mode.clone()),
+        ("Language", entry.language_code.clone()),
+        ("Delivery", entry.delivery_outcome.clone()),
+        ("Recognition", known(entry.recognition_route, "Legacy/unknown")),
+        ("Recognition fallback", known(entry.recognition_fallback_reason, "None")),
+        ("Enhancement provider", known(entry.enhancement_provider_id, "None")),
+        ("Enhancement model", known(entry.enhancement_model_identifier, "None")),
+        ("Enhancement context", known(.Some(sources), "None")),
+        ("Enhancement outcome", known(entry.enhancement_outcome, "None")),
+        ("Recognition latency", latency(entry.recognition_ms)),
+        ("Enhancement latency", latency(entry.enhancement_ms)),
+        ("Delivery latency", latency(entry.delivery_ms)),
+        ("Application", known(entry.application_identifier, "Not captured")),
+    ] { result.push("- $label: $value\n") }
+    result.push("\n## Delivered text\n\n${entry.delivered_text}\n\n## Raw transcript\n\n${entry.raw_text}\n")
+    if document.working_source != entry.raw_text { result.push("\n## Edited source\n\n${document.working_source}\n") }
+    for segment in document.recording_segments {
+        result.push("\n## Continued recording · ${segment.created_at}\n\n${segment.raw_text}\n")
+    }
+    for reply in document.rewrites {
+        result.push("\n## Rewrite · ${reply.created_at}\n\n### Instruction\n\n${reply.instruction}\n\n### Result\n\n${reply.text}\n\nModel: ${reply.model}\n")
+    }
+    result
+}
+
+priv fn known(value: Option<str>, otherwise: str) -> str {
+    match value { .Some(text) if !text.is_empty() => text.clone(), _ => otherwise.clone() }
+}
+
+priv fn latency(value: Option<i64>) -> str { match value { .Some(ms) => "$ms ms", .None => "Not recorded" } }

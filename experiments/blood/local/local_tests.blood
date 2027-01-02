@@ -1,0 +1,414 @@
+/// The managed models against stand-ins: the cases of the Rust tests `qwen.rs`, `local_asr.rs` and
+/// `local_assets.rs`. Weights are empty files of the right size.
+namespace local
+
+priv const STAND_IN: str = "experiments/blood/local/tests/fake_local.py"
+
+/// A path in this checkout, whichever folder of the experiment the tests start in.
+priv fn checkout(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let here = std.sys.Fs.resolve(".")?
+    "${here[0..here.find("/experiments/blood")?]}/$path"
+}
+
+priv fn fixture(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
+    std.json.Value.parse(std.sys.Fs.read_text(checkout("rust/mluva-providers/$name")?)?)?
+}
+
+/// A data folder with an installed `id`, whose stand-in behaves as `spec` says.
+priv fn installed(data: str, id: str, spec: str) -> Options needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound, speech.Error } {
+    let m = model(id)?
+    let folder = model_folder(data, m)
+    for file in m.files {
+        private_folder(std.path.parent("$folder/${file.name}")?)?
+        let fd = std.sys.Fs.open("$folder/${file.name}", .ReadWriteCreateTrunc)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, file.size)?
+    }
+    std.sys.write_text("$folder/.ready", m.revision)?
+    for device in ["cpu", "cuda"] {
+        private_folder(std.path.parent(runtime_program(data, device))?)?
+        write_new(runtime_program(data, device), std.bytes.of_str("not a program"), 0o700)?
+        std.sys.write_text("$data/qwen-runtime/$device/.ready", runtime_archive(device)?.sha256)?
+    }
+    let config = "$data/config.json"
+    std.sys.write_text(config, "{\"trace\":\"$data/trace\",${spec[1..spec.len()]}")?
+    Options {
+        data: data.clone(), model: id.clone(), worker: checkout(STAND_IN)?, library: config.clone(), scratch: data.clone()
+        environ: ["PATH=/usr/bin:/bin", "LANG=C.UTF-8", "HOME=$data"], stand_in: ["python3", checkout(STAND_IN)?, "server", config]
+    }
+}
+
+/// The lines a stand-in wrote.
+priv fn trace(data: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let lines: Vec<std.json.Value> = []
+    if !std.sys.Fs.exists("$data/trace")? { return lines }
+    for line in std.sys.Fs.read_text("$data/trace")?.lines() { lines.push(std.json.Value.parse(line)?) }
+    lines
+}
+
+priv fn all_ended(data: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    for line in trace(data)? { if line.get_view("pid") is .Some(pid) && resident_bytes((pid.as_u64() ?? 0).to_u32()) > 0 { return false } }
+    true
+}
+
+/// The text, or the sentence the person sees.
+priv fn say(mut r: Recogniser, language: str) -> str
+    needs { speech.Socket, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random } {
+    let never = std.sync.Atomic.new(false)
+    let loading = std.sync.Atomic.new(false)
+    let heard = r.transcribe(Vec.filled(8, 88u8), language, never, loading) catch { speech.Error { message } => return message }
+    "${heard.language}: ${heard.text}"
+}
+
+priv const HELLO: str = r#""responses":[{"events":[{"choices":[{"delta":{"content":"language English<asr_text>Hello"}}]}]}]}"#
+
+test "the catalogue is the released one" {
+    provide { std.sys.Host } {
+        let released = fixture("resources/local-models.json")?
+        let ours = models()
+        assert released.len() == ours.len()
+        for i in 0..ours.len() {
+            let row = released.at(i)?
+            let m = ours[i].clone()
+            assert [row.get("id")?.as_str() ?? "", row.get("label")?.as_str() ?? "", row.get("repo")?.as_str() ?? "", row.get("revision")?.as_str() ?? ""]
+                == [m.id, m.label, m.repo, m.revision]
+            assert row.get("ram_mb")?.as_u64() == .Some(m.ram_mb)
+            let files = row.get("files")?
+            assert files.len() == m.files.len()
+            for at in 0..files.len() {
+                let file = files.at(at)?
+                assert file.get("name")?.as_str() == .Some(m.files[at].name.clone()) && file.get("sha256")?.as_str() == .Some(m.files[at].sha256.clone())
+                assert file.get("size")?.as_u64() == .Some(m.files[at].size)
+            }
+        }
+        let runtime = fixture("resources/qwen-runtime.json")?.get("assets")?
+        for device in ["cpu", "cuda"] {
+            let archive = runtime_archive(device)?
+            let row = runtime.get(device)?
+            assert row.get("url")?.as_str() == .Some("${Sources {}.runtime}/$RUNTIME_VERSION/${archive.name}")
+            assert row.get("sha256")?.as_str() == .Some(archive.sha256) && row.get("size")?.as_u64() == .Some(archive.size)
+        }
+    }
+}
+
+/// Released cases that differ only in what the server answers, one recording each.
+priv fn about_answers(name: str) -> bool {
+    for start in ["auto-", "forced-", "unicode-", "falsey-", "malformed-", "invalid-utf8", "early-", "done-", "line-", "text-", "length-", "health-", "http-", "unsupported-", "startup-exit", "language-ces", "language-yue"] {
+        if name.starts_with(start) { return true }
+    }
+    false
+}
+
+test "Qwen answers read as released" {
+    if !(std.os.target() is .Linux) { std.test.skip("local models are Linux programs"); return }
+    provide { std.sys.Host, speech.Socket } {
+        let cases = fixture("tests/fixtures/released-qwen.json")?.get("cases")?
+        let compared: u64 = 0
+        for i in 0..cases.len() {
+            let one = cases.at_view(i) ?? fail std.NotFound {}
+            let name = one.get("name")?.as_str() ?? ""
+            let spec = one.get("spec")?
+            let calls = spec.get("calls")?
+            if !about_answers(name) || calls.len() != 1 { continue }
+            let made = std.r#test.TempDir.with_prefix("mluva-local-")?
+            defer { let _ = try std.r#test.TempDir.close(move made) }
+            let data = made.path().clone()
+            let r = Recogniser.new(installed(data, QWEN, spec.encode())?)
+            defer r.close()
+            let call = calls.at(0)?
+            let language = if call.get_view("language") is .Some(l) { l.as_str() ?? "" } else { "auto" }
+            let said = say(mut r, language)
+            let result = one.get("result")?.get("results")?.at(0)?
+            let right = if result.get_view("error") is .Some(e) { e.as_str() ?? "" } else { result.get("ok")?.get("text")?.as_str() ?? "" }
+            // For a detected language ours also carries the one the model named.
+            if name == "text-limit-100000" {
+                // The fixture keeps only the size and a checksum of the text.
+                assert said.len() == "eng: ".len() + 400_000
+                continue
+            }
+            let same = said == right || (result.get_view("ok").is_some() && said.ends_with(": $right") && (language == "auto" || said.starts_with("$language: ")))
+            if !same { dbg((name, said, right)) }
+            assert same
+            assert all_ended(data)?
+            for line in trace(data)? {
+                if line.get("kind")?.as_str() == .Some("request") { assert line.get("allowed")?.as_bool() == .Some(true) }
+            }
+            compared += 1
+        }
+        assert compared == 35
+    }
+}
+
+test "Qwen is asked and started as released" {
+    if !(std.os.target() is .Linux) { std.test.skip("local models are Linux programs"); return }
+    provide { std.sys.Host, speech.Socket } {
+        let made = std.r#test.TempDir.with_prefix("mluva-local-")?
+        defer { let _ = try std.r#test.TempDir.close(move made) }
+        let data = made.path().clone()
+        let r = Recogniser.new(Options { device: "cuda", ..installed(data, QWEN, "{\"devices\":\"Vulkan0: AMD\\rVulkan1: NVIDIA Fixture\\r\",$HELLO")? })
+        defer r.close()
+        assert say(mut r, "ces") == "ces: Hello"
+        assert say(mut r, "auto") == "eng: Hello"
+        let lines = trace(data)?
+        let arguments = lines[0].get("arguments")?.encode()
+        assert arguments.contains("\"-c\",\"2048\",\"-np\",\"1\",\"-t\",\"4\",\"-tb\",\"4\",\"--fit\",\"off\",\"--device\",\"Vulkan1\",\"-ngl\",\"99\"]")
+        assert !arguments.contains("api-key")
+        let sound = "\"role\":\"user\",\"content\":[{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"${std.enc.base64_str(speech.wav(Vec.filled(8, 88u8)), .Standard)}\",\"format\":\"wav\"}}]"
+        let settings = "\"temperature\":0,\"max_tokens\":512,\"stream\":true,\"cache_prompt\":false"
+        assert lines[1].get("payload")?.encode() == "{\"messages\":[{$sound},{\"role\":\"assistant\",\"content\":\"language Czech<asr_text>\"}],$settings,\"continue_final_message\":true,\"add_generation_prompt\":false}"
+        assert lines[3].get("payload")?.encode() == "{\"messages\":[{$sound}],$settings}"
+        assert first_nvidia("CUDA0: NVIDIA Fixture\nVulkan0: AMD\nVulkanX: NVIDIA").is_none()
+        // Without the stand-in the installed file is refused, because it is not a program.
+        let plain = Recogniser.new(Options { stand_in: [], device: "cpu", ..r.o.clone() })
+        defer plain.close()
+        assert say(mut plain, "eng") == FAILED
+    }
+}
+
+test "a kept model is used again, rests, and ends with everything it holds" {
+    if !(std.os.target() is .Linux) { std.test.skip("local models are Linux programs"); return }
+    provide { std.sys.Host, speech.Socket } {
+        let made = std.r#test.TempDir.with_prefix("mluva-local-")?
+        defer { let _ = try std.r#test.TempDir.close(move made) }
+        let data = made.path().clone()
+        let o = installed(data, QWEN, "{\"ignore_term\":true,$HELLO")?
+        let r = Recogniser.new(Options { keep_ns: 60_000_000_000, ..o.clone() })
+        defer r.close()
+        assert say(mut r, "eng") == "eng: Hello" && say(mut r, "eng") == "eng: Hello"
+        assert say(mut r, "slk") == "This language is not supported by Qwen. Choose another local model."
+        r.rest()
+        assert r.is_loaded() && trace(data)?.len() == 3 && !all_ended(data)?
+        r.o.keep_ns = 0
+        r.rest()
+        assert !r.is_loaded() && all_ended(data)?
+        let small = Recogniser.new(Options { largest_memory: 1_000_000, ..o.clone() })
+        defer small.close()
+        assert say(mut small, "eng") == MEMORY_LIMIT && all_ended(data)?
+    }
+}
+
+test "stopping ends the model during a recording" {
+    if !(std.os.target() is .Linux) { std.test.skip("local models are Linux programs"); return }
+    provide { std.sys.Host, std.tasks.PoolTasks, speech.Socket } {
+        for id in [QWEN, "whisper-tiny"] {
+            let made = std.r#test.TempDir.with_prefix("mluva-local-")?
+            defer { let _ = try std.r#test.TempDir.close(move made) }
+            let data = made.path().clone()
+            let r = Recogniser.new(installed(data, id, r#"{"responses":[{"wait":30,"events":[],"json":{"text":""}}]}"#)?)
+            defer r.close()
+            let stop = std.sync.Atomic.new(false)
+            let loading = std.sync.Atomic.new(false)
+            let from = std.sys.Clock.now()
+            let said = scope {
+                let stopper = fork {
+                    std.sys.Clock.sleep(std.time.millis(1_000))
+                    stop.store(true, .Release)
+                }
+                let heard = try r.transcribe([0u8, 0], "eng", stop, loading)
+                std.tasks.Task.join_ok(move stopper)
+                if heard is .Err(e) { e.message.clone() } else { "" }
+            }
+            assert said == CANCELLED && all_ended(data)?
+            assert std.sys.Clock.now() - from < 5_000_000_000
+        }
+    }
+}
+
+test "states and missing files" {
+    if !(std.os.target() is .Linux) { std.test.skip("local models are Linux programs"); return }
+    provide { std.sys.Host, speech.Socket } {
+        let made = std.r#test.TempDir.with_prefix("mluva-local-")?
+        defer { let _ = try std.r#test.TempDir.close(move made) }
+        let data = made.path().clone()
+        let quiet = std.sync.Atomic.new(false)
+        let busy = std.sync.Atomic.new(true)
+        for (id, sentence) in [(QWEN, "Download Qwen and its runtime in Settings → Providers first."), ("parakeet-v3", "Download your local model in Settings → Providers first.")] {
+            let empty = Options { data: data.clone(), model: id.clone() }
+            assert state(empty, quiet) is .Missing
+            let r = Recogniser.new(empty)
+            defer r.close()
+            assert say(mut r, "eng") == sentence
+        }
+        let o = installed(data, QWEN, "{}")?
+        assert state(o, quiet) is .Ready
+        assert state(o, busy) is .Loading
+        remove(data, QWEN)?
+        assert state(o, quiet) is .Missing
+        assert !std.sys.Fs.exists("$data/qwen-runtime")? && std.sys.Fs.exists("$data/models")?
+    }
+}
+
+test "the worker program is spoken to as released" {
+    if !(std.os.target() is .Linux) { std.test.skip("local models are Linux programs"); return }
+    provide { std.sys.Host, speech.Socket } {
+        for (id, language, spec, right) in [
+            ("whisper-tiny", "ces", r#"{"responses":[{"json":{"text":"Dobrý den 😊"}}]}"#, "ces: Dobrý den 😊")
+            ("parakeet-v3", "auto", r#"{"responses":[{"json":{"text":""}}]}"#, "auto: ")
+            ("parakeet-v3", "zho", r#"{"responses":[]}"#, "Parakeet does not support this language. Choose a multilingual Whisper model.")
+            ("whisper-tiny", "eng", r#"{"responses":[],"exit_start":true}"#, WORKER_FAILED)
+            ("whisper-tiny", "eng", r#"{"responses":[{"raw":"{\"other\": \"not text\"}"}]}"#, WORKER_FAILED)
+            ("whisper-tiny", "eng", r#"{"responses":[{"raw":"no json"}]}"#, WORKER_FAILED)
+        ] {
+            let made = std.r#test.TempDir.with_prefix("mluva-local-")?
+            defer { let _ = try std.r#test.TempDir.close(move made) }
+            let data = made.path().clone()
+            let r = Recogniser.new(installed(data, id, spec)?)
+            defer r.close()
+            assert say(mut r, language) == right
+            assert all_ended(data)?
+            for entry in std.sys.Fs.list(data)? { assert !entry.name.ends_with(".wav") }
+            let lines = trace(data)?
+            if language != "ces" { continue }
+            assert lines[0].get("arguments")?.encode() == "[\"$id\",\"$data/models/whisper-tiny-ff4177021cc4\",\"cpu\"]"
+            assert lines[0].get("environment")?.encode().contains("HF_HUB_OFFLINE")
+            assert lines[1].encode() == "{\"kind\":\"request\",\"language\":\"cs\",\"size\":52,\"mode\":384}"
+        }
+        let made = std.r#test.TempDir.with_prefix("mluva-local-")?
+        defer { let _ = try std.r#test.TempDir.close(move made) }
+        let r = Recogniser.new(Options { device: "cuda", ..installed(made.path(), "whisper-tiny", "{}")? })
+        defer r.close()
+        assert say(mut r, "eng") == "Download GPU support in Settings → Providers first, or choose CPU."
+    }
+}
+
+/// A running file server.
+priv linear struct FileServer { child: std.sys.IoChild, address: str }
+
+priv fn FileServer.start(folder: str) -> FileServer needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    let command = std.sys.command("python3")
+    command.args = [checkout(STAND_IN)?, "files", folder.clone()]
+    let server = FileServer { child: std.sys.spawn_io(command, quiet_options(.Capture))?, address: "" }
+    errdefer server.stop()
+    let line = std.bytes.Bytes.new()
+    let _ = server.child.read_stdout_within(mut line, 10_000_000_000)?
+    server.address = line.to_str()?.trim()
+    server
+}
+
+priv fn FileServer.stop(move s: FileServer) needs { std.sys.Process } {
+    let FileServer { child, .. } = move s
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn outcome(result: Result<(), speech.Error>) -> str { match result { .Ok(_) => "installed", .Err(e) => e.message.clone() } }
+
+test "model files are checked, complete or gone" {
+    if !(std.os.target() is .Linux) { std.test.skip("local models are Linux programs"); return }
+    provide { std.sys.Host, Fetch } {
+        let made = std.r#test.TempDir.with_prefix("mluva-local-")?
+        defer { let _ = try std.r#test.TempDir.close(move made) }
+        let data = "${made.path()}/data"
+        let base = "${made.path()}/files/own/tiny/resolve/0123456789abcdef"
+        private_folder("$base/onnx")?
+        let large = Vec.filled(2_097_157, 7u8)
+        std.sys.Fs.write("$base/onnx/large", large)?
+        std.sys.write_text("$base/small", "abc")?
+        let large_file = File { name: "onnx/large", size: large.len(), sha256: std.enc.hex_str(std.crypto.sha256(large)) }
+        let m = Model {
+            id: "tiny", label: "", repo: "own/tiny", revision: "0123456789abcdef", ram_mb: 1
+            files: [File { name: "small", size: 3, sha256: std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("abc"))) }, large_file.clone()]
+        }
+        let server = FileServer.start("${made.path()}/files")?
+        defer server.stop()
+        private_folder("$data/models")?
+        let never = std.sync.Atomic.new(false)
+        let folder = model_folder(data, m)
+        for (path, second, stop, right) in [
+            ("", File { size: 9, ..large_file.clone() }, false, "The model download exceeded its expected size.")
+            ("", File { size: 2_097_158, ..large_file.clone() }, false, "Model verification failed. Please retry the download.")
+            ("", File { sha256: "00", ..large_file.clone() }, false, "Model verification failed. Please retry the download.")
+            ("", File { name: "none", ..large_file.clone() }, false, "HTTP Error 404: Not Found")
+            ("/away", large_file.clone(), false, "The local artifact download failed. Check connectivity and retry.")
+            ("", large_file.clone(), true, DOWNLOAD_CANCELLED)
+            ("/moved", large_file.clone(), false, "installed")
+        ] {
+            let received = std.sync.Atomic.new(0u64)
+            let stopped = std.sync.Atomic.new(stop)
+            let changed = Model { files: [m.files[0].clone(), second.clone()], ..m.clone() }
+            let said = outcome(try install_model(Sources { models: "${server.address}$path" }, data, changed, stopped, received))
+            assert said == right
+            assert std.sys.Fs.exists(folder)? == (right == "installed")
+            if right == "installed" { assert received.load(.Acquire) == m.bytes() && model_ready(data, m) }
+        }
+        assert std.sys.Fs.stat(folder)?.mode & 0o777 == 0o700 && std.sys.Fs.stat("$folder/small")?.mode & 0o777 == 0o600
+        assert !std.sys.Fs.exists("$folder/onnx/large.part")?
+        let lock = exclusive(data)?
+        defer std.sys.Fs.Lock.release(move lock)
+        let received = std.sync.Atomic.new(0u64)
+        assert outcome(try install(data, "whisper-tiny", "cpu", [], never, received)) == "Another model download is running. Try again when it finishes."
+    }
+}
+
+test "the runtime is unpacked only when all of it is safe" {
+    if !(std.os.target() is .Linux) { std.test.skip("local models are Linux programs"); return }
+    provide { std.sys.Host, Fetch } {
+        let never = std.sync.Atomic.new(false)
+        for (pack, right) in [("good", "installed"), ("escape", ARCHIVE_FAILURE), ("link", ARCHIVE_FAILURE)] {
+            let made = std.r#test.TempDir.with_prefix("mluva-local-")?
+            defer { let _ = try std.r#test.TempDir.close(move made) }
+            let data = "${made.path()}/data"
+            private_folder("${made.path()}/files/$RUNTIME_VERSION")?
+            let packed = "${made.path()}/files/$RUNTIME_VERSION/runtime.tar.gz"
+            let command = std.sys.command("python3")
+            command.args = [checkout(STAND_IN)?, "pack", packed.clone(), pack.clone()]
+            let _ = std.sys.Process.run(command)?
+            let bytes = std.sys.Fs.read(packed)?
+            let archive = File { name: "runtime.tar.gz", size: bytes.len(), sha256: std.enc.hex_str(std.crypto.sha256(bytes)) }
+            let server = FileServer.start("${made.path()}/files")?
+            defer server.stop()
+            assert outcome(try install_runtime(Sources { runtime: server.address.clone() }, data, "cpu", archive, never)) == right
+            assert std.sys.Fs.exists("$data/qwen-runtime/cpu")? == (right == "installed")
+            assert !std.sys.Fs.exists("$data/qwen-runtime/cpu.partial")? && !std.sys.Fs.exists("$data/qwen-runtime/outside")?
+            if right != "installed" { continue }
+            let program = runtime_program(data, "cpu")
+            assert std.sys.Fs.stat(program)?.mode & 0o777 == 0o755 && native_program(program)
+            assert std.sys.Fs.read_link(program.replace("llama-server", "lib.so"))? == "lib.so.1"
+        }
+    }
+}
+
+test "storage limits are the released ones" {
+    let enough = "Not enough model storage. Free disk space before downloading."
+    assert outcome(try check_model_storage(4_000_000_000, 1_000_000_000, 1_100_000_000)) == "installed"
+    assert outcome(try check_model_storage(4_000_000_001, 1_000_000_000, 9_000_000_000)) == enough
+    assert outcome(try check_model_storage(0, 1_000_000_000, 1_099_999_999)) == enough
+    assert outcome(try check_runtime_storage(4_750_000_000, RUNTIME_BUDGET)) == "installed"
+    assert outcome(try check_runtime_storage(0, RUNTIME_BUDGET - 1)) != "installed"
+}
+
+test "what the computer lacks is said before the large download" {
+    assert outcome(try check_onnx_storage("cpu", 0, 1_000_000_000)) == "installed"
+    assert outcome(try check_onnx_storage("cuda", 1_000_000_000, 7_000_000_000)) == "installed"
+    assert outcome(try check_onnx_storage("cuda", 2_000_000_000, 7_000_000_000)).starts_with("GPU support needs 3.5 GB")
+    assert outcome(try check_onnx_storage("cuda", 0, 5_000_000_000)).starts_with("GPU installation needs 6 GB")
+    assert outcome(try check_onnx_storage("cpu", 0, 1_000)).starts_with("Not enough local model storage")
+}
+
+test "a wheel gives its named file only when size and checksum fit" {
+    if !(std.os.target() is .Linux) { std.test.skip("local models are Linux programs"); return }
+    provide { std.sys.Host, Fetch } {
+        let made = std.r#test.TempDir.with_prefix("mluva-onnx-")?
+        defer { let _ = try std.r#test.TempDir.close(move made) }
+        let files = "${made.path()}/files"
+        private_folder(files)?
+        let zip = std.sys.command("python3")
+        zip.args = ["-c", "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1],'w'); z.writestr('pkg/capi/lib.so','native'); z.writestr('pkg/other','x')", "$files/a.whl"]
+        assert std.sys.run_bytes(zip, 4_096)?.status == .Code(0)
+        let packed = std.sys.Fs.read("$files/a.whl")?
+        let server = FileServer.start(files)?
+        defer server.stop()
+        let never = std.sync.Atomic.new(false)
+        let stage = "${made.path()}/stage"
+        private_folder(stage)?
+        for (sum, right) in [("bef32d2c315a289576f2a6828d27edb16bb316a4d85c271f2d794045f3ea668d", "installed"), ("00", "Runtime verification failed. Download again.")] {
+            let wheel = Wheel {
+                address: "a.whl", size: packed.len(), sha256: std.enc.hex_str(std.crypto.sha256(packed))
+                members: [Member { member: "pkg/capi/lib.so", path: "lib/lib.so", size: 6, sha256: sum.clone() }]
+            }
+            assert outcome(try fetch_wheels("${server.address}/", [wheel], stage, never)) == right
+        }
+        assert std.sys.Fs.read_text("$stage/lib/lib.so")? == "native"
+        assert !std.sys.Fs.exists("$stage/pkg")?
+        assert !onnx_ready(stage, "cpu")
+    }
+}

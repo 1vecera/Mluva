@@ -1,0 +1,78 @@
+/// Microsoft MAI-Transcribe-2 live: the WebSocket protocol of Azure Speech. Text messages are a block
+/// of headers, an empty line and JSON; sound messages start with the length of their headers.
+namespace speech
+
+priv const MICROSOFT_REALTIME_MODEL: str = "mai-transcribe-2-streaming"
+priv const JSON: str = "application/json"
+
+priv fn microsoft_realtime_endpoint(place: str) -> str fails { Error } {
+    "wss://${azure_region(place)?}.stt.speech.microsoft.com/stt/speech/universal/v2"
+}
+
+priv fn microsoft_head(id: str, path: str, now: str, kind: str) -> str {
+    "Path: $path\r\nX-RequestId: $id\r\nX-Timestamp: $now\r\nContent-Type: $kind\r\n"
+}
+
+priv fn microsoft_opening(id: str, locale: str, now: str) -> Vec<Frame> {
+    let source = r#"{"type":"Stream","samplerate":"16000","bitspersample":"16","channelcount":"1"}"#
+    let system = "{\"name\":\"Mluva\",\"version\":\"$VERSION\"}"
+    let language = if locale.is_empty() { "" } else { ",\"language\":${std.json.encode(locale)}" }
+    let context = "{\"phraseDetection\":{\"mode\":\"CONVERSATION\"$language},\"model\":{\"name\":\"$MICROSOFT_REALTIME_MODEL\"},\"audio\":{\"streams\":{\"1\":null}}}"
+    [
+        text_frame("${microsoft_head(id, "speech.config", now, JSON)}\r\n{\"context\":{\"system\":$system,\"audio\":{\"source\":$source}}}")
+        text_frame("${microsoft_head(id, "speech.context", now, JSON)}\r\n$context")
+    ]
+}
+
+/// One sound message. Without sound it ends the turn.
+priv fn microsoft_frame(id: str, sound: [u8], now: str) -> Frame {
+    let head = microsoft_head(id, "audio", now, "audio/x-wav")
+    let bytes: Vec<u8> = []
+    bytes.push_u16_be(head.len().to_u16())
+    bytes.push_bytes(std.bytes.of_str(head))
+    bytes.push_bytes(sound)
+    Frame { binary: true, bytes }
+}
+
+/// Sound, after a WAV header of unknown length when it is the first.
+priv fn microsoft_sound(id: str, pcm: [u8], first: bool, now: str) -> Vec<Frame> {
+    let frames: Vec<Frame> = []
+    if first {
+        let header = wav([])
+        // The length of the file: unknown, so zero.
+        for at in 4..8 { header[at] = 0 }
+        frames.push(microsoft_frame(id, header, now))
+    }
+    frames.push(microsoft_frame(id, pcm, now))
+    frames
+}
+
+/// The value of the `Path` header.
+priv fn microsoft_path(head: str) -> str {
+    for line in head.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        if std.text.eq_ignore_ascii_case(trim(line[0..colon]), "path") { return trim(line[colon + 1..line.len()]).to_owned() }
+    }
+    ""
+}
+
+priv fn microsoft_heed(message: [u8]) -> Option<Heeded> {
+    let text = std.text.from_utf8_lossy(message)
+    let blank = text.find("\r\n\r\n") ?? return .None
+    let path = microsoft_path(text[0..blank])
+    if path == "turn.end" { return .Some(.Done) }
+    let body = std.json.Value.parse(text[blank + 4..text.len()]) catch { std.json.Bad { .. } => std.json.Value.Null }
+    if path == "speech.hypothesis" { return text_field(body, "Text").map({ move words => Heeded.Interim(words) }) }
+    if path != "speech.phrase" { return .None }
+    match text_field(body, "RecognitionStatus") ?? "" {
+        // Offsets are unique, so a repeated phrase replaces itself.
+        "Success" => .Some(.Segment {
+            key: if body.get_view("Offset") is .Some(at) { at.as_i64() } else { .None }
+            text: text_field(body, "DisplayText") ?? ""
+        })
+        // The mark before the end of the turn; it has no text.
+        "EndOfDictation" => .None
+        "NoMatch" | "InitialSilenceTimeout" | "BabbleTimeout" => .Some(.Discard)
+        _ => .Some(.Failed("Microsoft realtime transcription reported an error."))
+    }
+}

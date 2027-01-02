@@ -1,0 +1,13 @@
+#!/bin/sh
+# Stands in for the microphone: plays the PCM file in $MLUVA_TEST_PCM at real pace, then silence. The computer's own
+# sound breaks off after $MLUVA_TEST_SINK_ENDS seconds.
+case "$*" in *capture.sink*) export MLUVA_TEST_ENDS="${MLUVA_TEST_SINK_ENDS:-}" ;; esac
+exec python3 -c '
+import os, sys, time
+data = open(os.environ["MLUVA_TEST_PCM"], "rb").read()
+out, step, start, i = sys.stdout.buffer, 640, time.monotonic(), 0
+ends = float(os.environ.get("MLUVA_TEST_ENDS") or 1e9)
+while time.monotonic() < start + ends:
+    out.write(data[i * step:(i + 1) * step].ljust(step, b"\0")); out.flush(); i += 1
+    time.sleep(max(0, start + i * 0.02 - time.monotonic()))
+'

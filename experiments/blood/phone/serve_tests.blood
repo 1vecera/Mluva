@@ -1,0 +1,265 @@
+/// The whole page on a private port of this computer, with a scripted phone and a scripted app.
+namespace phone
+
+priv const ORIGIN: str = "https://recorder.example"
+priv const TEAM: str = "https://test.cloudflareaccess.com"
+
+/// The synthetic key pair of the Rust tests; it opens nothing.
+priv fn fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let here = std.sys.Fs.resolve(".")?
+    let root = here[0..here.find("/experiments/blood")?].clone()
+    "$root/rust/mluva-web/tests/fixtures/$name"
+}
+
+priv layer FixtureKeys: Keys needs { std.sys.Fs } {
+    fn fetch(address: str) -> Option<str> {
+        if address != "$TEAM/cdn-cgi/access/certs" { return .None }
+        let path = fixture("keys.json") ?? return .None
+        let text = std.sys.Fs.read_text(path) ?? return .None
+        .Some(text)
+    }
+}
+
+priv struct Seen { sounds: Vec<Vec<u8>> = [], clipboard: str = "", saved: Vec<Reply> = [], incognito: bool = false }
+
+/// An app whose recognition answers with the length of the sound.
+priv layer FakeComputer(seen: std.sync.Shared<std.sync.Mutex<Seen>>): Computer {
+    fn obstacle() -> str { "" }
+    fn incognito() -> bool { std.sync.Shared.with_mutex(seen, { s => s.incognito }) }
+    fn recent() -> Vec<Reply> fails { Error } { std.sync.Shared.with_mutex(seen, { s => s.saved.clone() }) }
+    fn find(identifier: str) -> Option<Reply> fails { Error } {
+        std.sync.Shared.with_mutex(seen, { s => s.saved.find({ r => r.identifier == identifier }) })
+    }
+    fn copy(text: str) -> bool {
+        std.sync.Shared.with_mutex(seen, { mut s => s.clipboard = text.clone() })
+        true
+    }
+    fn recognise(move recording: Recording) -> Answer {
+        let text = "Heard ${recording.sound.len()} bytes."
+        std.sync.Shared.with_mutex(seen, { mut s =>
+            s.clipboard = text.clone()
+            s.sounds.push(recording.sound.clone())
+            if !recording.incognito {
+                s.saved.push(Reply { identifier: recording.identifier.clone(), phase: "completed", text: text.clone(), copied: true })
+            }
+        })
+        Answer { text, copied: true }
+    }
+}
+
+priv fn base64url(bytes: [u8]) -> str fails { std.Malformed } {
+    let out = Vec.filled(std.enc.base64_encoded_len(bytes.len(), .UrlNoPad), 0u8)
+    std.enc.base64_encode_into(bytes, .UrlNoPad, mut out)
+    std.bytes.to_str(out)?
+}
+
+priv const HEADER: str = "{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"test-key\"}"
+priv const CLAIMS: str = "{\"iss\":\"https://test.cloudflareaccess.com\",\"aud\":[\"app\"],\"exp\":4000000000,\"nbf\":0,\"type\":\"app\"}"
+
+/// A sign-in as Cloudflare Access makes it, signed with the synthetic key.
+priv fn token(folder: str, header: str, claims: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.NotFound, std.Malformed } {
+    let text = "${base64url(std.bytes.of_str(header))?}.${base64url(std.bytes.of_str(claims))?}"
+    std.sys.Fs.write("$folder/claims", std.bytes.of_str(text))?
+    std.sys.Process.run(std.sys.Command {
+        program: "openssl"
+        args: ["dgst", "-sha256", "-sign", fixture("signing-key.der")?, "-keyform", "DER", "-out", "$folder/signature", "$folder/claims"]
+        cwd: ""
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 10 * SECOND
+    })?
+    "$text.${base64url(std.sys.Fs.read("$folder/signature")?)?}"
+}
+
+test "only a current sign-in to this page of this team is accepted" {
+    provide { std.sys.Host, FixtureKeys, Signature } {
+        let folder = std.test.TempDir.new()?
+        defer folder.close_quiet()
+        let door = open_door("$TEAM/", "app")?
+        let good = token(folder.path(), HEADER, CLAIMS)?
+        assert door.accepts(good)
+        for (from, to) in [
+            ("https://test.", "https://other.")
+            ("[\"app\"]", "[\"other-app\"]")
+            ("4000000000", "1")
+            ("\"nbf\":0", "\"nbf\":4000000000")
+            ("\"type\":\"app\"", "\"type\":\"org\"")
+            ("\"exp\":4000000000,", "")
+            (",\"type\":\"app\"", "")
+        ] {
+            let claims = std.text.replace(CLAIMS, from, to)
+            assert claims != CLAIMS
+            assert !door.accepts(token(folder.path(), HEADER, claims)?)
+        }
+        assert !door.accepts(token(folder.path(), "{\"alg\":\"none\",\"kid\":\"test-key\"}", CLAIMS)?)
+        assert !door.accepts(token(folder.path(), "{\"alg\":\"RS256\",\"kid\":\"another\"}", CLAIMS)?)
+        // The same signature over other claims, and a changed signature.
+        let dot = std.text.find(good, ".") ?? 0
+        let last = std.text.rfind(good, ".") ?? 0
+        let other = base64url(std.bytes.of_str(std.text.replace(CLAIMS, "4000000000", "4000000001")))?
+        assert !door.accepts("${good[0..dot]}.$other${good[last..good.len()]}")
+        let changed = if good.byte(last + 1) == 'A' { "B" } else { "A" }
+        assert !door.accepts("${good[0..last + 1]}$changed${good[last + 2..good.len()]}")
+        assert !door.accepts("malformed") && !door.accepts("")
+        for team in ["http://test.cloudflareaccess.com", "https://cloudflareaccess.com.example", "https://a@test.cloudflareaccess.com", "https://test.cloudflareaccess.com/x"] {
+            assert (try open_door(team, "app")) is .Err(_)
+        }
+        assert (try open_door(TEAM, "")) is .Err(_)
+    }
+}
+
+test "the page's own address is an encrypted origin without a path" {
+    for good in ["https://recorder.example", "https://recorder.example:8443"] { assert valid_origin(good) }
+    for bad in ["http://recorder.example", "https://recorder.example/", "https://Recorder.example", "https://recorder.example:443", "https://recorder.example:08", "https://a@b", "https://", ""] {
+        assert !valid_origin(bad)
+    }
+}
+
+priv struct Heard { status: str, whole: str }
+
+/// One request of the phone. `length` is what it announces, which may be more than it sends.
+priv fn send(port: u16, method: str, path: str, headers: [str], body: [u8], length: u64) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let line = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let head = "$method $path HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: $length\r\n"
+    for h in headers { head.push("$h\r\n") }
+    head.push("\r\n")
+    // A refused request may be closed while its body is still on the way.
+    std.sys.Net.send(line, std.bytes.of_str(head)) ?? ()
+    if body.len() > 0 { std.sys.Net.send(line, body) ?? () }
+    line
+}
+
+priv fn ask(port: u16, method: str, path: str, headers: [str], body: [u8], length: u64) -> Heard needs { std.sys.Net } fails { std.sys.IoError } {
+    let line = send(port, method, path, headers, body, length)?
+    defer std.sys.Net.close_quiet(move line)
+    let answer = std.bytes.Bytes.new()
+    while (std.sys.Net.recv_upto(line, mut answer, 65536) ?? 0) > 0 { }
+    let whole = std.text.from_utf8_lossy(answer.view_of())
+    Heard { status: if whole.len() >= 12 { whole[9..12].clone() } else { "" }, whole }
+}
+
+/// A page being served, as the scripted phone sees it.
+priv struct Phone { port: u16, signed: str }
+
+priv fn Phone.get(p: Phone, path: str) -> Heard needs { std.sys.Net } fails { std.sys.IoError } { ask(p.port, "GET", path, [p.signed.clone()], [], 0)? }
+
+priv fn Phone.post(p: Phone, path: str, kind: str, body: [u8]) -> Heard needs { std.sys.Net } fails { std.sys.IoError } {
+    ask(p.port, "POST", path, [p.signed.clone(), "Origin: $ORIGIN", "Content-Type: $kind"], body, body.len())?
+}
+
+/// Asks until the recording is no longer processing.
+priv fn Phone.result(p: Phone, path: str) -> Heard needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..400 {
+        let heard = p.get(path)?
+        if !heard.whole.contains("\"processing\"") { return heard }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    p.get(path)?
+}
+
+priv fn script(p: Phone, seen: std.sync.Shared<std.sync.Mutex<Seen>>, runtime: str) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let live = "/api/live/$A"
+    let post = "Origin: $ORIGIN"
+    // Without a sign-in nothing answers, not even an unknown address.
+    for path in ["/", "/app.js", "/icons/mluva-512.png", "/api/recordings", live.clone(), "/unknown"] {
+        assert ask(p.port, "GET", path, [], [], 0)?.status == "401"
+        let refused = ask(p.port, "GET", path, ["Cf-Access-Jwt-Assertion: wrong"], [], 0)?
+        assert refused.status == "401" && refused.whole.contains("Open the Cloudflare-protected Mluva URL and sign in.")
+        assert refused.whole.contains("private, no-store")
+    }
+    // Another site cannot act for the person.
+    for origin in ["X-Origin: none", "Origin: https://other.example"] {
+        let refused = ask(p.port, "POST", live, [p.signed.clone(), origin.clone()], [], 0)?
+        assert refused.status == "403" && refused.whole.contains("This request did not come from the Mluva page.")
+    }
+    // The page itself.
+    let page = p.get("/")?
+    assert page.status == "200" && page.whole.contains("text/html") && page.whole.contains("live.js")
+    assert page.whole.contains("frame-ancestors 'none'") && page.whole.contains("microphone=(self)")
+    assert p.get("/icons/mluva-192.png")?.whole.contains("image/png")
+    assert p.get("/unknown")?.status == "404"
+    assert p.get("/api/live/not-a-name")?.whole.contains("Invalid recording ID.")
+    assert p.get(live)?.status == "409"
+    // Too large: one piece of live sound, and a whole recording, which is refused before it is sent.
+    let second = Vec.filled(32_000, 1u8)
+    assert p.post(live, "application/json", [])?.whole.contains("\"recording\"")
+    assert ask(p.port, "POST", "$live/chunks/0", [p.signed.clone(), post.clone()], [], 32_002)?.status == "413"
+    assert ask(p.port, "POST", "/api/recordings/$B", [p.signed.clone(), post.clone()], [], MAX_UPLOAD + 1)?.status == "413"
+    assert p.post("$live/chunks/0", "application/octet-stream", [1])?.status == "400"
+    // A dropped connection leaves no half piece behind.
+    std.sys.Net.close_quiet(send(p.port, "POST", "$live/chunks/0", [p.signed.clone(), post.clone()], second[0..100], 32_000)?)
+    // Sound goes in, a second phone is refused, text comes out.
+    assert p.post("$live/chunks/0", "application/octet-stream", second)?.whole.contains("\"sequence\":1")
+    assert p.post("$live/chunks/0", "application/octet-stream", second)?.whole.contains("\"sequence\":1")
+    assert p.post("$live/chunks/1", "application/octet-stream", [2, 2])?.whole.contains("\"sequence\":2")
+    let other = p.post("/api/live/$B", "application/json", [])?
+    assert other.status == "409" && other.whole.contains("Finish the current PC recording first.")
+    assert p.post("$live/stop", "application/json", std.bytes.of_str("{\"sequence\":2}"))?.whole.contains("\"processing\"")
+    assert p.result(live)?.whole.contains("Heard 32002 bytes.")
+    std.sync.Shared.with_mutex(seen, { s => assert s.sounds.len() == 1 && s.sounds[0].len() == 32_002 && s.sounds[0][32_000] == 2 })
+    // The same recording sent again is answered from the history.
+    assert p.post("/api/recordings/$A", "audio/wav", second)?.whole.contains("Heard 32002 bytes.")
+    assert p.get("/api/recordings")?.whole.contains(A)
+    std.sync.Shared.with_mutex(seen, { mut s => s.clipboard = "" })
+    assert p.post("/api/recordings/$A/copy", "application/json", [])?.whole.contains("{\"copied\":true}")
+    std.sync.Shared.with_mutex(seen, { s => assert s.clipboard == "Heard 32002 bytes." && s.sounds.len() == 1 })
+    // Incognito: a sent file is recognised, and nothing stays behind.
+    std.sync.Shared.with_mutex(seen, { mut s => s.incognito = true })
+    let sent = "/api/recordings/$B"
+    assert p.post(sent, "audio/flac", second)?.status == "415"
+    assert p.post(sent, "audio/wav", [])?.whole.contains("The recording is empty.")
+    assert p.post(sent, "audio/wav; codecs=1", wave(3200))?.status == "202"
+    assert p.result(sent)?.whole.contains("Heard 3200 bytes.")
+    assert p.get("/api/recordings")?.whole.ends_with("[]")
+    std.sync.Shared.with_mutex(seen, { s => assert s.saved.len() == 1 })
+    assert std.sys.Fs.list(runtime)?.is_empty()
+    // A file that is no sound.
+    let broken = "/api/recordings/7f9d1c0e-3a55-4a0b-8a51-2c8f2a7f6b11"
+    assert p.post(broken, "audio/webm", second)?.status == "202"
+    assert p.result(broken)?.whole.contains("The audio could not be read.")
+    assert std.sys.Fs.list(runtime)?.is_empty()
+}
+
+priv fn number(mut into: Vec<u8>, value: u64, size: u64) { for i in 0..size { into.push(((value >> (8 * i)) & 255).to_u8()) } }
+
+/// Silence as a WAV file with `length` bytes of 16 kHz mono sound.
+priv fn wave(length: u64) -> Vec<u8> {
+    let out = std.bytes.of_str("RIFF")
+    number(mut out, 36 + length, 4)
+    out.push_bytes(std.bytes.of_str("WAVEfmt "))
+    for (value, size) in [(16u64, 4u64), (1, 2), (1, 2), (16000, 4), (32000, 4), (2, 2), (16, 2)] { number(mut out, value, size) }
+    out.push_bytes(std.bytes.of_str("data"))
+    number(mut out, length, 4)
+    out.push_bytes(Vec.filled(length, 0u8))
+    out
+}
+
+test "a phone signs in, speaks, and receives its text" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, FixtureKeys, Signature } {
+        let folder = std.test.TempDir.new()?
+        defer folder.close_quiet()
+        let seen = std.sync.Shared.new_mutex<Seen>(Seen {})
+        defer std.sync.Shared.release_mutex(move seen)
+        let line = Line.new()
+        defer line.release()
+        let signed = "Cf-Access-Jwt-Assertion: ${token(folder.path(), HEADER, CLAIMS)?}"
+        let runtime = "${folder.path()}/phone"
+        let settings = Settings { port: 0, origin: ORIGIN, team: TEAM, audience: "app", page: "phone/web", runtime: runtime.clone() }
+        scope {
+            let served = fork {
+                let mine = line.share()
+                defer mine.release()
+                let result: Result<(), Error> = provide { FakeComputer(seen) } { try serve(settings, mine) }
+                result is .Ok(_)
+            }
+            for _ in 0..200 { if line.status().port == 0 { std.sys.Clock.sleep(std.time.millis(10)) } }
+            let port = line.status().port
+            let went = try script(Phone { port, signed }, seen, runtime)
+            line.close()
+            assert served.join_ok()
+            assert port != 0
+            went?
+        }
+        assert line.status().port == 0
+    }
+}

@@ -1,0 +1,17 @@
+/// Mluva's speech client: streams 16 kHz, 16-bit mono PCM to one of four live services, or sends a
+/// finished recording to one of five services, and returns text. The system's libcurl carries the
+/// encrypted WebSocket through `websocket.c` and the requests through `http.c`.
+Package {
+    name: "speech"
+    caps: [.Clock, .Env, .Process, .Stdio]
+    test_caps: [.Fs, .Scheduler]
+    ffi: Ffi {
+        symbols: ["mluva_ws_*", "mluva_http_*"]
+        common: Link {
+            c_sources: ["websocket.c", "http.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["curl"]
+        }
+        macos: Link { c_sources: ["websocket_mac.m"], c_flags: ["-fobjc-arc"], frameworks: ["Foundation"] }
+    }
+}

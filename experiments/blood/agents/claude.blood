@@ -1,0 +1,233 @@
+/// Claude Code sessions, read from the registry Claude Code keeps itself: one small file per running
+/// process in `<config>/sessions`. The `.key` files beside them are secrets and are never opened.
+namespace agents
+
+priv const MAX_REGISTRY_FILES: u64 = 4_096
+priv const MAX_SESSIONS: u64 = 128
+priv const MAX_ENTRY: u64 = 65_536
+/// The longest folder name Claude Code writes whole.
+priv const MAX_FOLDER_NAME: u64 = 200
+/// The longest socket path that can be bound whole.
+priv const MAX_SOCKET_PATH: u64 = 103
+
+/// One running Claude Code session.
+@derive(Eq) struct Session {
+    pid: u64, started: str, session_id: str, folder: str, started_ms: u64, status: Status,
+    /// The name the person gave it, or the handle Claude Code made up.
+    user_name: str, handle: str,
+    /// What `--agent` named, which Claude Code also shows as the terminal's title.
+    agent: str,
+    inbox: Option<Inbox>, host: Host, desktop: bool,
+    /// The titles its transcript records: given by the person and generated.
+    custom: str = "", generated: str = "", active_ms: u64 = 0,
+}
+
+fn Session.own_title(s: Session) -> str {
+    if !s.user_name.is_empty() { return s.user_name.clone() }
+    if !s.custom.is_empty() { s.custom.clone() } else { s.generated.clone() }
+}
+
+/// The titles found so far in one transcript.
+struct Transcript { tail: Tail = Tail {}, custom: str = "", generated: str = "", agent: str = "" }
+
+/// What is kept between two looks at the registry.
+struct Registry {
+    transcripts: Map<str, Transcript> = Map.new<str, Transcript>(),
+    /// The last whole entry of each process, so a file caught half-written does not hide a session.
+    last: Vec<Session> = [],
+}
+
+/// Every running session, in the order they started, without what the program `own` started itself.
+fn Registry.sessions(mut r: Registry, config: str, own: u64) -> Vec<Session> needs { std.os.Libc, std.sys.Fs } {
+    let found = r.live("$config/sessions", own)
+    found.sort_by({ (a: Session, b: Session) -> std.Ordering => if a.started_ms == b.started_ms { a.pid.cmp(b.pid) } else { a.started_ms.cmp(b.started_ms) } })
+    let transcripts = Map.new<str, Transcript>()
+    for session in mut found {
+        let known = r.transcripts.remove(session.session_id) ?? Transcript {}
+        if transcript_path(config, session.folder, session.session_id) is .Some(path) {
+            known.refresh(path)
+            if (try std.sys.Fs.lstat(path)) is .Ok(stat) { session.active_ms = (stat.modified.ns / 1_000_000).to_u64() }
+        }
+        session.custom = known.custom.clone()
+        session.generated = known.generated.clone()
+        if session.agent.is_empty() { session.agent = known.agent.clone() }
+        transcripts.insert(session.session_id.clone(), move known)
+    }
+    r.transcripts = move transcripts
+    found
+}
+
+priv fn Registry.live(mut r: Registry, folder: str, own: u64) -> Vec<Session> needs { std.os.Libc, std.sys.Fs } {
+    let found: Vec<Session> = []
+    if own_entry(folder, .Folder, OTHERS_WRITE) {
+        for name in names_in(folder, MAX_REGISTRY_FILES, { name => name.ends_with(".json") }) {
+            let .Some(pid) = whole_number(name[0..name.len() - 5]) else { continue }
+            if found.len() >= MAX_SESSIONS { break }
+            if pid <= 1 { continue }
+            let started = process_start(pid)
+            if started.is_empty() || descends(pid, own) { continue }
+            match read_entry("$folder/$name", pid) {
+                .Found(session) => if session.started == started { found.push(session.clone()) },
+                .Unreadable => for old in r.last { if old.pid == pid && old.started == started { found.push(old.clone()) } },
+                .Refused => {},
+            }
+        }
+    }
+    r.last = found.clone()
+    found
+}
+
+/// A registry file: a session, something that is none, or a file that could not be read whole now.
+priv enum Entry { Found(Session), Refused, Unreadable }
+
+priv fn read_entry(path: str, pid: u64) -> Entry needs { std.os.Libc, std.sys.Fs } {
+    let .Ok(fd) = (try open_own(path)) else { return .Refused }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(bytes) = (try std.sys.Fs.read_regular_bounded_fd(fd, MAX_ENTRY)) else { return .Refused }
+    let .Ok(v) = (try std.json.Value.parse_bytes(bytes)) else { return .Unreadable }
+    if !v.is_object() { return .Unreadable }
+    let kind = field(v, "kind")
+    let session_id = field(v, "sessionId")
+    let domain = field(v, "pidDomain")
+    let spare = if v.get_view("spare") is .Some(s) { s.as_bool() ?? false } else { false }
+    let ours = number(v, "pid") == pid && !spare && (domain.is_empty() || same_process_numbers(domain))
+    if !ours || !(kind == "interactive" || kind == "bg") || !plain_id(session_id) { return .Refused }
+    let ticks = number(v, "procStart")
+    let started = if ticks > 0 { "$ticks" } else { field(v, "procStart") }
+    let socket = field(v, "messagingSocketPath")
+    let reachable = number(v, "peerProtocol") == 1 && socket.starts_with("/") && socket.len() <= MAX_SOCKET_PATH && label(socket, MAX_SOCKET_PATH) == socket
+    let entrypoint = field(v, "entrypoint")
+    let pane = label(field(v, "tmux").trim(), 128)
+    let host: Host = if kind == "bg" { .Background } else if !pane.is_empty() { .Tmux(pane) } else if entrypoint.is_empty() || entrypoint == "cli" { .Terminal } else { .App }
+    let name = label(field(v, "name").trim(), MAX_TITLE)
+    let by_person = field(v, "nameSource") == "user"
+    .Found(Session {
+        pid, started, session_id, folder: label(field(v, "cwd"), 4_096), started_ms: number(v, "startedAt"), status: claude_status(v),
+        user_name: if by_person { name.clone() } else { "" }, handle: if by_person { "" } else { name }, agent: label(field(v, "agent").trim(), MAX_TITLE),
+        inbox: if reachable { .Some(Inbox { entry: path.clone(), socket }) } else { .None }, host, desktop: entrypoint.starts_with("claude-desktop"),
+    })
+}
+
+/// `shell` means the turn is over but a command still runs, which Claude Code shows as working too.
+priv fn claude_status(v: std.json.Value) -> Status {
+    let status = field(v, "status")
+    if status == "waiting" || !field(v, "waitingFor").trim().is_empty() { return .Blocked }
+    match status { "busy" | "shell" => .Working, "idle" => .Idle, _ => .Unknown }
+}
+
+/// Session IDs become file names, so only letters, digits, `-` and `_` are accepted.
+priv fn plain_id(id: str) -> bool {
+    !id.is_empty() && id.len() <= 128 && std.bytes.of_str(id).all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' })
+}
+
+/// The name Claude Code gives a project's transcript folder: the path with everything but letters
+/// and digits as `-`, two for characters that take two units in JavaScript.
+priv fn folder_name(folder: str) -> str {
+    let result = ""
+    for c in folder.chars() {
+        let code: u32 = c
+        if code < 128 && std.text.is_ascii_alnum(code.to_u8()) { result.push_char(c) } else { result.push(if code > 0xFFFF { "--" } else { "-" }) }
+    }
+    result
+}
+
+/// Where a session writes its transcript; `.None` before its folder exists.
+priv fn transcript_path(config: str, folder: str, session_id: str) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
+    let projects = "$config/projects"
+    let name = folder_name(folder)
+    if name.len() <= MAX_FOLDER_NAME {
+        if !own_entry("$projects/$name", .Folder, OTHERS_WRITE) { return .None }
+        return .Some("$projects/$name/$session_id.jsonl")
+    }
+    // A shortened name ends in a code of Claude Code's own, so the start is compared instead.
+    let start = "${name[0..MAX_FOLDER_NAME]}-"
+    for other in names_in(projects, MAX_REGISTRY_FILES, { n => n.starts_with(start) }) {
+        let path = "$projects/$other/$session_id.jsonl"
+        if own_entry("$projects/$other", .Folder, OTHERS_WRITE) && there(path) { return .Some(path) }
+    }
+    .None
+}
+
+/// Reads only the title records among the new lines; the conversation itself is never parsed.
+priv fn Transcript.refresh(mut t: Transcript, path: str) needs { std.os.Libc, std.sys.Fs } {
+    let (restarted, lines) = t.tail.read(path, BLOCK, 4_096)
+    if restarted { t.custom = ""; t.generated = ""; t.agent = "" }
+    for line in lines {
+        if !line.starts_with("{") || !(line.contains("-title\"") || line.contains("\"agent-setting\"")) { continue }
+        let .Ok(record) = (try std.json.Value.parse(line)) else { continue }
+        match field(record, "type") {
+            "custom-title" => t.custom = label(field(record, "customTitle").trim(), MAX_TITLE),
+            "ai-title" => t.generated = label(field(record, "aiTitle").trim(), MAX_TITLE),
+            "agent-setting" => t.agent = label(field(record, "agentSetting").trim(), MAX_TITLE),
+            _ => {},
+        }
+    }
+}
+
+/// One list: Herdr's sessions first, in Herdr's order, then the Claude Code sessions it does not show.
+/// A Claude agent in Herdr is recognised by its session ID or, on this computer, by its process.
+priv fn merge_claude(mut targets: Vec<Target>, sessions: [Session]) needs { std.sys.Fs } {
+    let joined: Vec<str> = []
+    for target in mut targets {
+        if target.kind != .ClaudeCode { continue }
+        let at = session_in(target, sessions, joined)
+        let found: Option<Session> = if at is .Some(i) { .Some(sessions[i].clone()) } else { .None }
+        if found is .Some(session) {
+            joined.push(session.session_id.clone())
+            join(mut target, session)
+        }
+        name_in_herdr(mut target, found)
+    }
+    for session in sessions {
+        // What an agent in a pane of this computer starts for itself belongs to that pane.
+        if joined.contains(session.session_id) || targets.any({ t => t.kind is .ClaudeCode && in_core(t) && runs_in(t, session.pid) }) { continue }
+        targets.push(Target {
+            kind: if session.desktop { .ClaudeDesktop } else { .ClaudeCode },
+            name: if session.handle.is_empty() { "claude-${session.pid}" } else { session.handle.clone() },
+            title: session.own_title(), project: session.folder.clone(), status: session.status, session_id: session.session_id.clone(),
+            pid: session.pid, started: session.started.clone(), inbox: session.inbox.clone(), host: session.host.clone(), active_ms: session.active_ms,
+        })
+    }
+}
+
+priv fn in_core(t: Target) -> bool { if t.herdr is .Some(pane) { pane.epoch.starts_with("core:") } else { false } }
+
+/// Which of the sessions runs in this pane. Its process is the one Herdr sees in front or, when a
+/// launcher started it, one below that.
+priv fn session_in(target: Target, sessions: [Session], joined: Vec<str>) -> Option<u64> needs { std.sys.Fs } {
+    if !target.session_id.is_empty() { return sessions.find_index({ s => s.session_id == target.session_id }) }
+    let exact = sessions.find_index({ s => s.pid == target.pid && runs_in(target, s.pid) })
+    if exact.is_some() { return exact }
+    sessions.find_index({ s => !joined.contains(s.session_id) && runs_in(target, s.pid) })
+}
+
+/// True when the process runs in the target's pane on this computer. Process numbers of another
+/// machine mean nothing here.
+priv fn runs_in(target: Target, pid: u64) -> bool needs { std.sys.Fs } { target.pid > 1 && target.machine().is_empty() && descends(pid, target.pid) }
+
+/// Adds what the registry knows to a session Herdr shows; Herdr keeps its own way in and its status.
+priv fn join(mut target: Target, session: Session) {
+    target.session_id = session.session_id.clone()
+    target.pid = session.pid
+    target.started = session.started.clone()
+    target.inbox = session.inbox.clone()
+    if target.project.is_empty() { target.project = session.folder.clone() }
+    if target.active_ms == 0 { target.active_ms = session.active_ms }
+    // Herdr never answers a waiting prompt, but the session's own inbox can queue behind it.
+    if target.status is .Blocked && target.inbox.is_some() {
+        if target.herdr is .Some(pane) { target.herdr = .Some(Pane { socket: pane.socket.clone(), epoch: pane.epoch.clone(), id: pane.id.clone() }) }
+    }
+}
+
+/// The session's own title, then Herdr's label, then the terminal's title unless it only names the
+/// `--agent`, then Claude Code's own handle.
+priv fn name_in_herdr(mut target: Target, session: Option<Session>) {
+    let pane = if target.herdr is .Some(p) { p.id.clone() } else { "" }
+    let labelled = !target.name.trim().is_empty() && target.name != pane
+    let own = if session is .Some(s) { s.own_title() } else { "" }
+    let agent = if session is .Some(s) { s.agent.clone() } else { "" }
+    if !own.is_empty() { target.title = own; return }
+    if labelled || (!agent.is_empty() && std.text.eq_ignore_ascii_case(target.title.trim(), agent)) { target.title = "" }
+    if labelled || !target.title.is_empty() { return }
+    if session is .Some(s) { if !s.handle.is_empty() { target.name = s.handle.clone() } }
+}

@@ -1,0 +1,709 @@
+/// `mluva-blood` runs the app or brings its window back; `mluva-blood press|release|toggle|cancel|quit` and
+/// `mluva-blood show|history|settings|commands|agent` steer the running one. `mluva-blood background` starts without the window.
+namespace mluva
+
+@derive(Copy, Eq)
+priv enum Win {
+    /// The number grows when the overlay needs a new place or size, which takes a new window.
+    Overlay(u64)
+    /// What is drawn on a screen, and the glass over it that catches the pointer while the key is held.
+    Ink(u64)
+    Glass(u64)
+    /// The session wheel, a new window for every opening.
+    Wheel(u64)
+    Main
+}
+
+/// Where the text editor is in the main window.
+fn editor_place() -> ui.Id { ui.key("main").child("window").child("frame").child("body").child("page").child("content").child("workspace").child("workspace") }
+
+/// Where the settings are in it.
+fn settings_place() -> ui.Id { ui.key("main").child("window").child("frame").child("body").child("page").child("content").child("settings").child("settings") }
+
+priv enum Msg { Bell, End, Second, Ink { screen: u64, x: f32, y: f32 }, Pin { screen: u64, x: f32, y: f32 }, Theme, Turn(f32), Hide, Window(mluva.window.Msg), Wheel(mluva.wheel.Msg) }
+
+priv struct App { window: mluva.window.State, overlay: mluva.overlay.State, theme: str, visible: bool, place: str, places: u64 = 0, layers: Vec<Win> = [], pending: bool = false, ink: Ink = Ink {}, menu: Menu = Menu {} }
+
+/// What a Mac's menu-bar item shows now, and the sessions its entries count.
+priv struct Menu { entries: Vec<desktop.Entry> = [], recording: bool = false, sessions: Vec<agents.Target> = [] }
+
+/// What the overlays of the screens show now.
+priv struct Ink { screens: Vec<annotate.Screen> = [], shapes: Vec<annotate.Shapes> = [], held: bool = false, moving: bool = false }
+
+/// The layer-shell request that `ui.Window.open_layer` stages for the next window of this thread.
+@repr(C) @derive(Copy)
+priv struct Layer {
+    layer: u32
+    anchors: u32
+    top: i32
+    right: i32
+    bottom: i32
+    left: i32
+    zone: i32
+    keyboard: u32
+    output: u32
+}
+
+/// The recorder's place: above every window, 48 points over the bottom edge and never focused.
+fn layer(position: str) -> Layer {
+    let side: u32 = match position { "bottom-left" => 4, "bottom-right" => 8, _ => 0 }
+    Layer { layer: 3, anchors: 2 + side, top: 0, right: 24, bottom: 48, left: 24, zone: 0, keyboard: 0, output: std.u32.MAX }
+}
+
+/// A whole screen under the pointer or over it, without the keyboard.
+fn sheet(screen: u64) -> Layer { Layer { layer: 3, anchors: 15, top: 0, right: 0, bottom: 0, left: 0, zone: -1, keyboard: 0, output: screen.to_u32() } }
+
+/// The wheel's place: the whole screen above every window, with the keyboard to itself.
+fn wheel_layer() -> Layer { Layer { layer: 3, anchors: 15, top: 0, right: 0, bottom: 0, left: 0, zone: -1, keyboard: 1, output: std.u32.MAX } }
+
+priv extern service LayerHost {
+    fn stage(request: [Layer]) = "blood_linux_stage_layer"
+    /// The next one can be dragged, until it is hidden.
+    fn stage_movable() = "blood_linux_stage_movable"
+}
+
+/// Every face of the interface is JetBrains Mono: Mluva's own file beside the program, or the installed family.
+priv fn load_fonts(mut r: ui.app.Runner<Win, Msg>) needs { std.sys.Fs, std.sys.Process, ui.WindowHost } {
+    let names = ["Regular", "Medium", "Bold", "Italic"]
+    for i in 0..names.len() {
+        let file = mluva.platform.beside("JetBrainsMono-${names[i]}.ttf")
+        let found = std.sys.Fs.exists(file) catch { _ => false }
+        r.font(mluva.look.REGULAR + i.to_u8(), if found { file } else { "JetBrains Mono" }, 0)
+    }
+}
+
+/// Takes over the desktop's colours when its theme has changed.
+priv fn App.follow_theme(mut a: App, now: str) {
+    if now == a.theme { return }
+    a.theme = now.clone()
+    let colors = mluva.theme.colors(now)
+    a.overlay.colors = colors
+    a.overlay.popup = mluva.theme.popup(now)
+    a.window.look = mluva.look.Look { c: colors, ..a.window.look }
+}
+
+/// The keys that the settings ask for. The agent's wait until the settings make sense.
+priv fn App.wanted_keys(a: App) -> mluva.keys.Wanted {
+    let record = a.window.settings.config.global_recording_key
+    let agent = a.window.agent.settings
+    if !agent.enabled || agent.trouble(record) is .Some(_) { return mluva.keys.Wanted { record: record.clone() } }
+    mluva.keys.Wanted { record: record.clone(), agent: agent.agent_key.clone(), keep: agent.draft_key.clone() }
+}
+
+/// Asks the desktop for the next window that is not an ordinary one. It takes one request per turn.
+priv fn App.open_layers(mut a: App) needs { LayerHost } {
+    let wanted: Vec<(Win, Layer)> = [(Win.Overlay(a.places), layer(a.place))]
+    if a.window.agent.wheel.open { wanted.push((Win.Wheel(a.window.agent.wheel.opens), wheel_layer())) }
+    for i in 0..a.ink.screens.len() {
+        wanted.push((Win.Ink(i), sheet(i)))
+        wanted.push((Win.Glass(i), sheet(i)))
+    }
+    a.layers.retain({ have => wanted.any({ w => w.0 == have }) })
+    let missing: u64 = 0
+    for (win, request) in wanted {
+        if a.layers.contains(win) { continue }
+        if missing == 0 {
+            LayerHost.stage([request])
+            if win is .Overlay(_) { LayerHost.stage_movable() }
+            a.layers.push(win)
+        }
+        missing += 1
+    }
+    a.pending = missing > 1
+}
+
+/// Looks at what is drawn now.
+priv fn App.follow_ink(mut a: App, paper: std.sync.Mutex<mluva.ink.Paper>, now: u64) {
+    a.ink = paper.with { mut p =>
+        let next = Ink {}
+        if p.on {
+            let t = p.time(now)
+            next.held = p.drawing.drawing()
+            next.moving = next.held || p.drawing.moving(t)
+            next.screens = p.screens.clone()
+            for s in p.screens { next.shapes.push(p.drawing.shapes(s.name, t)) }
+        }
+        next
+    }
+}
+
+/// Why words could not be recognised now, so that nobody speaks into the phone for nothing.
+priv fn App.unready(a: App, shared: mluva.engine.Shared) -> str {
+    let c = a.window.settings.config
+    if !c.welcome_completed { return "Mluva is not ready. Open Mluva on the PC and finish its setup or pending work." }
+    if c.transcription_provider == "local" { return "" }
+    let checked = shared.keys.with { mut k => try mluva.setup.speech_setup(c, k).check() }
+    if checked is .Err(e) { e.message.clone() } else { "" }
+}
+
+/// Passes recordings from the phone's page on, and what the keys want of it back.
+priv fn App.follow_phone(mut a: App, hub: std.sync.Shared<std.sync.Mutex<mluva.phone.Hub>>, shared: mluva.engine.Shared) needs { std.sys.Clock } {
+    let meeting = a.window.meeting.busy()
+    let config = a.window.settings.config
+    let wish = shared.talking.load(.Relaxed)
+    let ended = wish == mluva.engine.PHONE_ENDS || wish == mluva.engine.PHONE_DROPS
+    let idle = a.window.live.phase is .Idle | .Failed
+    let (status, waiting, told) = std.sync.Shared.with_mutex(hub, { mut h =>
+        h.obstacle = if meeting { "Finish the meeting on the computer first." } else if !idle { "Finish the current PC recording first." } else if a.window.settings.phone.enabled { a.unready(shared) } else { "" }
+        h.incognito = config.incognito_mode
+        if wish == mluva.engine.PHONE_ENDS { h.stop = true }
+        if wish == mluva.engine.PHONE_DROPS { h.cancel = true }
+        (h.status, std.mem.replace(mut h.waiting, []), h.told())
+    })
+    for r in waiting { shared.order(.Phone { id: r.identifier.clone(), pcm: r.sound.clone(), incognito: r.incognito, inbox: r.inbox }) }
+    a.window.settings.phone_told = told
+    shared.talking.store(if meeting { mluva.engine.MEETING } else if status.recording && !ended { mluva.engine.PHONE } else { 0 }, .Relaxed)
+}
+
+priv fn App.command(mut a: App, place: mluva.control.Place) needs { desktop.Mac, std.sys.Clock } {
+    if place is .Agent {
+        if a.window.agent.press() is .Some(why) { a.window.say(why) }
+        return
+    }
+    if place is .Transcript { mluva.window.update(mut a.window, .Agent(.Wheel(.Transcript))); return }
+    if place is .Cancelled { a.window.agent.call_off(); return }
+    if place is .Left {
+        // Nobody is there to stop it any more: what was said stays a draft.
+        if a.window.agent.disarm(.Interrupted) && a.window.agent.attempt.phase is .Recording { a.window.asks.push(.Agent(.Stop)) }
+        return
+    }
+    if place is .Calm(calm) {
+        a.overlay.calm = calm
+        a.window.look = mluva.look.Look { calm, ..a.window.look }
+        return
+    }
+    if place is .Keep { mluva.window.update(mut a.window, .Agent(.Keep)); return }
+    a.visible = true
+    desktop.come_forward()
+    match place {
+        .History => mluva.window.update(mut a.window, .Past)
+        .Settings => mluva.window.update(mut a.window, .Show(.Settings))
+        .Commands => mluva.window.update(mut a.window, .Commands(true))
+        .Latest => a.window.open_latest()
+        .Left | .Transcript | .Cancelled | .Calm(_) => ()
+        .Window | .Agent | .Keep => ()
+    }
+}
+
+/// Keeps a Mac's menu-bar item as the window knows things.
+priv fn App.follow_menu(mut a: App, bell: std.os.Fd) needs { desktop.Mac } {
+    let entries = mluva.mac.entries(mluva.mac.facts(a.window))
+    let recording = a.window.live.phase is .Recording
+    if entries == a.menu.entries && recording == a.menu.recording { return }
+    desktop.show_menu(entries, recording, bell)
+    a.menu = Menu { entries, recording, sessions: a.window.agent.wheel.entries.clone() }
+}
+
+/// Does what was picked in the menu.
+priv fn App.pick(mut a: App, word: str, shared: mluva.engine.Shared) needs { desktop.Mac, std.sys.Clock } {
+    match word {
+        "" => ()
+        "toggle" => shared.order(.Toggle(.Copy))
+        "agent" => a.command(.Agent)
+        "copy" => a.window.asks.push(.Library(.CopyLatest))
+        "open" => { a.command(.History); if !a.window.rows.is_empty() { a.window.asks.push(.Library(.Inspect(a.window.rows[0].id.clone()))) } }
+        "history" => a.command(.History)
+        "settings" => a.command(.Settings)
+        "setup" => {
+            a.window.settings.section = if a.window.settings.key_state is .Missing && a.window.settings.config.is_cloud_provider() { .Speech } else { .Privacy }
+            a.command(.Settings)
+        }
+        "quit" => shared.order(.Quit)
+        _ => for i in 0..a.menu.sessions.len() { if word == "session $i" { a.window.agent.choose(.Some(a.menu.sessions[i].clone())); return } }
+    }
+}
+
+/// Follows the recorder's settings, but never moves it during a recording.
+priv fn App.place_overlay(mut a: App) {
+    let c = a.window.settings.config
+    a.overlay.opacity = c.widget_opacity.to_f32() / 100.0
+    if !(a.overlay.phase is .Idle) || (a.place == c.widget_position && a.overlay.lines == c.widget_lines.to_u64()) { return }
+    a.place = c.widget_position.clone()
+    a.overlay.lines = c.widget_lines.to_u64()
+    a.places += 1
+}
+
+priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, speech.Socket, account.Wire, local.Fetch, phone.Signature, words.LocalTime, ui.WindowHost, LayerHost, desktop.Mac } {
+    let path = mluva.control.path()
+    if (try std.os.unix_connect(path)) is .Ok(fd) {
+        std.os.close_quiet(move fd)
+        let _ = try mluva.control.send("show")
+        return 0
+    }
+    let _ = try std.sys.Fs.remove(path)
+    let .Ok(listener) = (try std.os.unix_listen_with_mode(path, 8, 0o600)) else { return 1 }
+    defer std.os.close_quiet(move listener)
+    let .Ok((bell_in, bell_out)) = (try std.os.unix_pair_nonblocking()) else { return 1 }
+    defer std.os.close_quiet(move bell_in)
+    defer std.os.close_quiet(move bell_out)
+    let paths = store.Paths.current() catch { e => {
+        std.sys.Stdio.eprintln(e.text())
+        return 1
+    } }
+    // Ctrl+C, a closed terminal and a logout end the app as Quit does, so that nothing it holds is lost.
+    let .Ok(ends) = (try std.sys.Signals.open([.Hup, .Int, .Term])) else { return 1 }
+    defer { let _ = try std.sys.Signals.close(move ends) }
+    let trouble = ""
+    let config = store.load(paths.settings_file()) catch { e => {
+        trouble = e.text()
+        store.Config {}
+    } }
+    // The settings' own first choice is F9, where the other Mluva listens. Without a readable choice this one takes F8.
+    let written = std.sys.Fs.read_text(paths.settings_file()) catch { _ => "" }
+    if !trouble.is_empty() || !written.contains("\"global_recording_key\"") { config.global_recording_key = "F8" }
+    let session = desktop.Session.read()
+    let program = mluva.platform.program()
+    let guard = mluva.keys.guard(session, program)
+    defer { if move guard is .Some(g) { let _ = try std.sys.IoChild.wait(move g) } }
+    let .Ok(made) = (try desktop.Breaks.new(session)) else { return 1 }
+    let breaks = move made
+    defer breaks.close()
+    let .Ok(opened) = (try desktop.Fields.open(session)) else { return 1 }
+    let fields = move opened
+    let ink_file = std.path.join(paths.config, "screen-annotations.json")
+    let (ink, ink_trouble) = mluva.ink.load(ink_file)
+    if !ink_trouble.is_empty() { trouble = ink_trouble }
+    let easel = mluva.ink.Desk { runtime: mluva.platform.runtime_dir(), signature: std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? "", program: program.clone() }
+    let shared = mluva.engine.Shared {
+        orders: std.sync.Channel.unbounded<mluva.engine.Order>()
+        places: std.sync.Channel.unbounded<mluva.control.Place>()
+        pressed: std.sync.Atomic.new(0u64)
+        choosing: std.sync.Atomic.new(false)
+        fields
+        home: mluva.models.home(paths, program)
+        loading: std.sync.Atomic.new(false)
+        cut: std.sync.Atomic.new(false)
+        fetched: std.sync.Atomic.new(0u64)
+        fetch_stop: std.sync.Atomic.new(false)
+        drawing: std.sync.Mutex.new(ink.clone())
+        talking: std.sync.Atomic.new(0u64)
+        paper: std.sync.Mutex.new(mluva.ink.blank())
+        camera: std.sync.Channel.unbounded<mluva.ink.Job>()
+        returned: std.sync.Channel.unbounded<str>()
+        phone_sound: std.sync.Channel.unbounded<(str, Vec<u8>)>()
+        wishes: std.sync.Channel.unbounded<str>()
+        wished: std.sync.Channel.unbounded<str>()
+        sketches: std.sync.Channel.unbounded<mluva.ink.Sketch>()
+        desk: std.sync.Channel.unbounded<mluva.desk.Ask>()
+        shown: std.sync.Mutex.new(mluva.engine.Shown {})
+        config: std.sync.Mutex.new(config.clone())
+        keys: std.sync.Mutex.new(speech.Keys.read())
+        recordings: std.path.join(paths.data, "recordings")
+    }
+    let news = std.sync.Channel.unbounded<mluva.desk.News>()
+    let agent_file = std.path.join(paths.config, "agent-voice.json")
+    let (agent_settings, chosen, agent_trouble) = mluva.agent.load(agent_file)
+    if !agent_trouble.is_empty() { trouble = agent_trouble }
+    let places = mluva.recipient.here()
+    let jobs = std.sync.Channel.unbounded<mluva.agent.Job>()
+    let words = std.sync.Channel.unbounded<mluva.agent.Word>()
+    let codex = agents.Codex.new()
+    let stop = std.sync.Atomic.new(false)
+    // A spoken status falls silent as soon as someone records.
+    let hush = std.sync.Atomic.new(false)
+    let models = std.sync.Channel.unbounded<mluva.models.Ask>()
+    let stock = std.sync.Channel.unbounded<mluva.models.News>()
+    let phone_file = std.path.join(paths.config, "phone.json")
+    let phone_settings = mluva.phone.load(phone_file)
+    let hub = std.sync.Shared.new_mutex<mluva.phone.Hub>(mluva.phone.Hub {})
+    let dials = std.sync.Channel.unbounded<mluva.phone.Settings>()
+    let _ = dials.send(phone_settings.clone())
+    let page = mluva.platform.beside("phone")
+    // A phone's sound passes through a file only in memory; without such a folder the page stays off.
+    let sound = if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(memory) { std.path.join(memory, "mluva-blood-phone") } else { "" }
+    let wanted = std.sync.Channel.unbounded<mluva.keys.Wanted>()
+    let theme = mluva.theme.read()
+    let colors = mluva.theme.colors(theme)
+    let app = App {
+        overlay: mluva.overlay.State { colors, popup: mluva.theme.popup(theme), radius: session.rounding(), lines: config.widget_lines.to_u64(), opacity: config.widget_opacity.to_f32() / 100.0 }
+        place: config.widget_position.clone()
+        theme
+        window: mluva.window.State {
+            look: mluva.look.Look { c: colors }, sidebar: config.history_sidebar_visible
+            settings: mluva.settings.State { ink, phone: phone_settings, allowed: mluva.mac.look(), ..mluva.settings.State.start(config) }
+            agent: mluva.agent.State { settings: agent_settings, wheel: mluva.wheel.State { motion: mluva.dial.Motion {}, selected: chosen, transcript_key: config.global_recording_key.clone() } }
+        }
+        visible
+    }
+    app.window.start()
+    app.window.meeting.start()
+    let talks = mluva.meeting.Shared.open(paths.data)
+    let accounts = account.Shared.new()
+    let account_home = account.Home.of(paths, config.incognito_mode, program)
+    app.window.settings.account = mluva.account.State.start(config.incognito_mode)
+    if !trouble.is_empty() { app.window.say(trouble) }
+    scope {
+        let ears = fork { mluva.control.serve(listener, shared, bell_out) }
+        let worker = fork { mluva.engine.run(shared, bell_out) }
+        let eyes = fork { shared.fields.follow() }
+        let watchman = fork { mluva.control.watch_breaks(breaks, shared, bell_out) }
+        let porter = fork { mluva.models.run(shared.home, models, stock, shared, bell_out) }
+        let phone_hub = hub.share()
+        let operator = fork { mluva.phone.run(phone_hub, shared, dials, page, sound, paths.history_file()) }
+        let hands = fork { mluva.keys.run(session, wanted, program, shared, news, bell_out) }
+        let camera = fork { mluva.ink.run(easel, shared.paper, shared.camera, shared.sketches, news, bell_out) }
+        let taper = fork { mluva.meeting.recorder(talks, shared.config, shared.keys, bell_out) }
+        let clerk = fork { mluva.meeting.clerk(talks, shared.config, bell_out) }
+        let syncer = fork { account.run(account_home, accounts, bell_out) }
+        let listener_there = fork { account.listen(accounts, bell_out) }
+        let desk = fork { mluva.desk.run(paths, shared.desk, news, shared.config, shared.fields, shared.sketches, bell_out) }
+        let couriers = (fork { mluva.agent.courier(jobs, words, places, codex, session, shared.keys, stop, hush, bell_out) }, fork { mluva.agent.courier(jobs, words, places, codex, session, shared.keys, stop, hush, bell_out) }, fork { mluva.agent.courier(jobs, words, places, codex, session, shared.keys, stop, hush, bell_out) })
+        let r = ui.app.Runner.open<Win, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        load_fonts(mut r)
+        let quit = false
+        let bell_fd = bell_in.borrow().raw_fd()
+        let end_fd = if std.sys.Signals.poll_fd(ends) is .Some(fd) { fd.raw_fd() } else { bell_fd }
+        // The service whose key the settings already know about.
+        let asked = app.window.settings.key_wanted()
+        shared.keys.with { mut k => app.window.settings.know_keys(k) }
+        let bound = mluva.keys.Wanted { record: "" }
+        let spot: Option<(f32, f32)> = .None
+        while !quit && {
+            app.open_layers()
+            // A Mac has no layers that place a window. While the recorder is hidden its place follows the active screen.
+            if app.overlay.phase is .Idle { spot = desktop.corner(app.place, mluva.overlay.WIDTH) }
+            if desktop.on_mac() && app.overlay.phase is .Idle {
+                let around = annotate.mac_screens(desktop.screen_lines())
+                shared.paper.with { mut p => p.around = around.clone() }
+            }
+            r.next(
+            mut app,
+            { a, mut sh =>
+                let motion: ui.MotionPref = if a.window.look.calm { .Reduced } else { .Full }
+                sh.window_with(.Overlay(a.places), "Mluva Blood recorder", ui.app.WindowSpec { kind: .OverlayHud {
+                    size: ui.Size { w: mluva.overlay.WIDTH, h: mluva.overlay.height(a.overlay.lines) }
+                    origin: if spot is .Some(at) { .Some(ui.app.Point { x: at.0, y: at.1 }) } else { .None }
+                    visible: !(a.overlay.phase is .Idle)
+                }, motion })
+                for i in 0..a.ink.screens.len() {
+                    let size = ui.Size { w: a.ink.screens[i].width.to_f32(), h: a.ink.screens[i].height.to_f32() }
+                    let origin: Option<ui.app.Point> = if desktop.on_mac() { let at = annotate.mac_corner(a.ink.screens, i); .Some(ui.app.Point { x: at.x.to_f32(), y: at.y.to_f32() }) } else { .None }
+                    if a.layers.contains(.Ink(i)) { sh.window_with(.Ink(i), "Mluva Blood drawing", ui.app.WindowSpec { kind: .OverlayHud { size, origin, ignores_mouse: true, level: .ScreenSaver }, capacity: 64 }) }
+                    if a.layers.contains(.Glass(i)) { sh.window_with(.Glass(i), "Mluva Blood pen", ui.app.WindowSpec { kind: .OverlayHud { size, origin, visible: a.ink.held, level: .ScreenSaver }, capacity: 64 }) }
+                }
+                if a.pending { sh.every("windows", std.time.millis(1), .Second) }
+                if a.ink.moving { sh.every("ink", std.time.millis(8), .Second) }
+                if a.window.agent.wheel.open && a.layers.contains(.Wheel(a.window.agent.wheel.opens)) {
+                    sh.window_with(.Wheel(a.window.agent.wheel.opens), "Choose a session", ui.app.WindowSpec {
+                        kind: .FloatingPanel { size: ui.Size { w: 1920.0, h: 1080.0 }, focus: .Activating, close: .Close }
+                        theme: if a.window.look.c.dark { .Dark } else { .Light }
+                        motion
+                        capacity: 1024
+                    })
+                    sh.every("wheel", std.time.millis(8), .Second)
+                }
+                sh.window_with(.Main, "Mluva Blood", ui.app.WindowSpec {
+                    kind: .Standard { initial_size: ui.Size { w: 1050.0, h: 770.0 }, min: .Some(ui.Size { w: 420.0, h: 480.0 }), close: .Hide, visible: a.visible }
+                    theme: if a.window.look.c.dark { .Dark } else { .Light }
+                    motion
+                    capacity: 4096
+                })
+                sh.on_close(.Hide)
+                if a.window.workspace.editor.blinks() { sh.every("caret", std.time.millis(530), .Window(.Workspace(.Edit(.Blink)))) }
+                if a.window.history.blinks() { sh.every("correction-caret", std.time.millis(530), .Window(.History(.Edit(.Blink)))) }
+                sh.fd(bell_fd, .Bell)
+                if end_fd != bell_fd { sh.fd(end_fd, .End) }
+                // Whoever comes back from System Settings wants to see what changed there.
+                sh.every("theme", std.time.millis(if desktop.on_mac() && a.visible { 1_000 } else { 3_000 }), .Theme)
+                if a.overlay.phase is .Recording || a.window.settings.models.busy || a.window.notice.len() > 0 || a.window.settings.account.ticks() || a.window.settings.unsaved > 0 || a.window.settings.phone_changed > 0 || a.window.workspace.changed_ns > 0 { sh.every("clock", std.time.millis(200), .Second) }
+                if a.window.meeting.ticks() { sh.every("meeting", std.time.millis(250), .Second) }
+                if a.window.settings.phone.enabled { sh.every("phone", std.time.millis(200), .Second) }
+                if a.window.agent.enabled() { sh.every("agents", std.time.millis(if a.window.agent.ticks() { 100 } else { 2_000 }), .Second) }
+            },
+            { w, a, mut v => match w {
+                .Overlay(_) => mluva.overlay.draw(a.overlay, mut v, { dy => Msg.Turn(dy) })
+                .Ink(i) => if i < a.ink.shapes.len() {
+                    let shapes = a.ink.shapes[i]
+                    v.canvas("ink", ui.Size { w: a.ink.screens[i].width.to_f32(), h: a.ink.screens[i].height.to_f32() }) { mut c, _t => mluva.ink.paint(mut c, shapes) }
+                }
+                .Glass(i) => {
+                    // A Mac lets clicks fall through what is quite clear; there the pointer is followed without the glass.
+                    let pane = v.style(ui.Style { bg: .Some(if desktop.on_mac() { ui.Color.from_rgb(0, 0.004) } else { ui.Color.clear() }), ..ui.Style.plain() })
+                    v.col("glass", ui.Box { style: pane, ..ui.Box.fill() }) { mut _v => () }
+                    v.on_input { move e =>
+                        if desktop.on_mac() { if e.kind is .Down { button: .Left, .. } { .Send(.Pin { screen: i, x: e.x, y: e.y }) } else { .Pass } }
+                        else if e.kind is .Move { .Send(.Ink { screen: i, x: e.x, y: e.y }) } else { .Pass }
+                    }
+                }
+                .Wheel(_) => v.scope("wheel", .Wheel) { mut v => mluva.wheel.draw(mut v, a.window.agent.wheel, a.window.look) }
+                .Main => v.scope("main", .Window) { mut v => mluva.window.draw(mut v, a.window) }
+            } },
+            { mut a, move msg, mut _cmds =>
+                match move msg {
+                    .Bell => {
+                        let drop: [u8; 256] = [0; 256]
+                        let _ = try bell_in.read(mut drop)
+                        shared.shown.with { mut now =>
+                            a.overlay.hear(now.preview, std.sys.Clock.now())
+                            a.overlay.phase = now.phase
+                            a.overlay.level = now.level
+                            a.overlay.started_ns = now.started_ns
+                            a.window.live = now.clone()
+                            quit = now.quit
+                        }
+                        a.pick(desktop.picked(), shared)
+                        while shared.places.try_recv() is .Ok(c) { a.command(c) }
+                        while shared.wishes.try_recv() is .Ok(w) { let _ = shared.wished.send(mluva.recipient.obey(mut a.window.agent, w, a.window.settings.config.incognito_mode)) }
+                        // The clock below stands still while nothing moves; a message counts its time from now.
+                        a.window.now_ns = std.sys.Clock.now()
+                        while news.try_recv() is .Ok(n) {
+                            match n {
+                                .Phoned { id, answer } => std.sync.Shared.with_mutex(hub, { mut h => h.answers.push((id.clone(), answer.clone())) })
+                                .Delivered(said) => shared.shown.with { mut s =>
+                                    s.told = said.clone()
+                                    s.told_ns = std.sys.Clock.now()
+                                }
+                                _ => ()
+                            }
+                            a.window.hear(n)
+                        }
+                        while stock.try_recv() is .Ok(n) { a.window.settings.hear_models(n, mut a.window.asks) }
+                        while talks.words.try_recv() is .Ok(w) { a.window.meeting.hear(w) }
+                        while accounts.words.try_recv() is .Ok(w) { a.window.settings.account.hear(w.clone()) }
+                        while shared.returned.try_recv() is .Ok(uri) {
+                            a.window.settings.account.come_back(uri)
+                            a.command(.Settings)
+                            a.window.settings.go(.Account)
+                        }
+                        while words.try_recv() is .Ok(w) { match move w {
+                            .Said(text) => a.window.say(text)
+                            .Devices { found, trouble, told } => {
+                                if told { a.window.say(if found is .Some(all) { "Audio devices refreshed: ${all.microphones.len().saturating_sub(1)} microphone source(s), ${all.outputs.len().saturating_sub(1)} system output(s)." } else { trouble }) }
+                                a.window.settings.hear_devices(found, trouble)
+                            }
+                            .KeyKept(trouble) => {
+                                a.window.settings.key_kept(trouble)
+                                if !trouble.is_empty() { a.window.say(trouble) }
+                                asked = ""
+                            }
+                            .Served { place, found } => a.window.settings.served(place, found)
+                            other => a.window.agent.hear(move other)
+                        } }
+                    }
+                    .End => if (try std.sys.Signals.try_recv(ends)) is .Ok(.Some(_)) { shared.order(.Quit) }
+                    .Second => ()
+                    .Ink { screen, x, y } => mluva.ink.draw(shared.paper, shared.camera, screen, x, y, std.sys.Clock.now())
+                    .Pin { screen, x, y } => mluva.ink.pin(shared.paper, shared.camera, screen, x, y, std.sys.Clock.now())
+                    .Turn(dy) => a.overlay.turn(dy)
+                    .Theme => {
+                        a.follow_theme(mluva.theme.read())
+                        a.overlay.radius = session.rounding()
+                        a.window.settings.allowed = mluva.mac.look()
+                    }
+                    .Hide => a.visible = false
+                    .Wheel(m) => mluva.window.update(mut a.window, .Agent(.Wheel(move m)))
+                    .Window(m) => mluva.window.update(mut a.window, move m)
+                }
+                a.place_overlay()
+                a.follow_ink(shared.paper, std.sys.Clock.now())
+                let t = std.sys.Clock.now()
+                a.overlay.now_ns = t
+                a.window.now_ns = t
+                a.window.agent.wall = std.time.wall_ns().to_u64()
+                a.window.agent.watched = a.visible && a.window.page is .Workspace
+                if asked != a.window.settings.key_wanted() {
+                    asked = a.window.settings.key_wanted()
+                    shared.keys.with { mut k => a.window.settings.know_keys(k) }
+                }
+                a.window.settings.tick(t, mut a.window.asks)
+                a.window.tick()
+                let typed = a.window.workspace.editor.revision()
+                let still_typing = a.window.workspace.changed_ns > 0
+                let shown_text = a.window.workspace.editor.words()
+                a.window.workspace.pictures.follow(shown_text, typed, still_typing, a.window.look, t)
+                let open_note = a.window.workspace.open.id.clone()
+                let typing = a.window.workspace.changed_ns > 0
+                a.window.settings.account.tick(accounts, t, a.window.settings.config.incognito_mode, a.window.live, open_note, typing)
+                for id in a.window.settings.account.take_changed() {
+                    a.window.hear(.Changed)
+                    // `.Opened` turns to the workspace, so an open note is only shown again while the person is there.
+                    if id == open_note && !id.is_empty() && !typing && a.window.page is .Workspace { a.window.asks.push(.Library(.Open(id.clone()))) }
+                }
+                a.follow_phone(hub, shared)
+                a.window.settings.models.received = shared.fetched.load(.Relaxed)
+                if a.window.agent.busy || a.window.meeting.busy() || !a.window.agent.settings.spoken { hush.store(true, .Relaxed) }
+                a.window.workspace.save(t, false, mut a.window.asks)
+                if a.window.notice.len() > 0 && t > a.window.notice_until { a.window.notice = "" }
+                while (try a.window.asks.remove(0)) is .Ok(ask) {
+                    match move ask {
+                        .Toggle => shared.order(.Toggle(.Copy))
+                        .Retry { id, file } => shared.order(.Retry { id, file })
+                        .Continue(id) => shared.order(.Continue(id))
+                        .Copy { text, said } => a.window.say(if mluva.platform.copy(text) { said } else { "Could not copy text to the desktop clipboard." })
+                        .SaveKey { provider, key } => {
+                            let _ = jobs.send(.SaveKey { provider, key })
+                        }
+                        .Paste(board) => {
+                            let text = mluva.platform.clipboard(board is .Marked)
+                            if a.window.page is .History { a.window.history.paste(text, mut a.window.asks) } else { a.window.workspace.paste(text, t, mut a.window.asks) }
+                        }
+                        .Mark(text) => mluva.platform.mark(text)
+                        .Quit => shared.order(.Quit)
+                        .Models(ask) => { let _ = models.send(move ask) }
+                        .Ink(next) => {
+                            shared.drawing.with { mut d => d = next.clone() }
+                            if (try next.save(ink_file)) is .Err(_) { a.window.say("Screen annotation settings could not be saved.") }
+                        }
+                        .Phone(next) => {
+                            let _ = dials.send(next.clone())
+                            if (try next.save(phone_file)) is .Err(_) { a.window.say("The phone recorder's settings could not be saved.") }
+                        }
+                        .Mac(wish) => {
+                            let trouble = mluva.mac.grant(wish)
+                            if !trouble.is_empty() { a.window.say(trouble) }
+                            a.window.settings.allowed = mluva.mac.look()
+                        }
+                        .StopDownload => shared.fetch_stop.store(true, .Relaxed)
+                        .Tell(m) => mluva.window.update(mut a.window, .Agent(move m))
+                        .Agent(what) => match move what {
+                            .Listen { agent } => shared.order(.Toggle(if agent { .Agent } else { .Keep }))
+                            .Stop => shared.order(.Release)
+                            .Drop => shared.order(.Cancel)
+                            .Job(job) => {
+                                if job is .Speak { .. } { hush.store(false, .Relaxed) }
+                                let _ = jobs.send(move job)
+                            }
+                            .Outcome { id, outcome } => { let _ = shared.desk.send(.Outcome { id, outcome }) }
+                            .Step { session, event, route, seconds } => { let _ = shared.desk.send(.Step { session, event, route, seconds }) }
+                            .CopyText(text) => a.window.say(if mluva.platform.copy(text) { "Copied." } else { "Could not copy text to the desktop clipboard." })
+                            .Hush => hush.store(true, .Relaxed)
+                            .Remember => if !a.window.settings.config.incognito_mode { let _ = try a.window.agent.save(agent_file) }
+                            .Save => if a.window.agent.settings.trouble(a.window.settings.config.global_recording_key) is .None {
+                                if (try a.window.agent.save(agent_file)) is .Err(_) { a.window.say("Agent routing settings could not be saved.") }
+                            }
+                        }
+                        .Focus(id) => a.window.focus = .Some(id)
+                        .Meeting(what) => match move what {
+                            .Order(o) => { let _ = talks.orders.send(o) }
+                            .Errand(e) => { let _ = talks.errands.send(e) }
+                            .CopyText(text) => a.window.say(if mluva.platform.copy(text) { "Copied." } else { "Could not copy text to the desktop clipboard." })
+                            .ShowText(text) => {
+                                a.window.workspace.save(t, true, mut a.window.asks)
+                                a.window.workspace.show(mluva.desk.Conversation { title: "Incognito meeting", text: text.clone(), raw: text })
+                                a.window.workspace.watching = false
+                                a.window.page = .Workspace
+                            }
+                            .Timing { id, stage, provider, outcome, seconds } => { let _ = shared.desk.send(.Meeting { id, stage, provider, outcome, seconds }) }
+                        }
+                        .Library(q) => { let _ = shared.desk.send(move q) }
+                    }
+                }
+            },
+            )
+        } {
+            // After a turn, because AppKit has started only then.
+            if desktop.on_mac() { app.follow_menu(bell_out) }
+            if app.window.page is .Settings && mluva.settings.tend(mut r, .Main, settings_place(), mut app.window.settings) { app.window.settings.save_key(mut app.window.asks) }
+            mluva.editor.tend(mut r, .Main, editor_place().child("editor").child("text"), mut app.window.workspace.editor)
+            mluva.editor.tend(mut r, .Main, editor_place().child("heard").child("take-${app.window.workspace.take}").child("text"), mut app.window.workspace.heard)
+            if app.window.history.place() is .Some(at) && app.window.history.correcting is .Some((which, words)) {
+                let next = words.clone()
+                mluva.editor.tend(mut r, .Main, at, mut next)
+                app.window.history.correcting = .Some((which.clone(), next))
+            }
+            let narrow = if r.window(.Main) is .Some(info) { info.w > 0.0 && info.w < mluva.window.NARROW } else { false }
+            if narrow != app.window.narrow { app.window.narrow = narrow; r.invalidate(.Main) }
+            shared.choosing.store(app.window.agent.wheel.open, .Relaxed)
+            let now = app.wanted_keys()
+            if now != bound { bound = now.clone(); app.window.agent.wheel.transcript_key = now.record.clone(); let _ = wanted.send(now) }
+            // Only a message sent to the window itself may move its keyboard focus.
+            if app.window.focus is .Some(id) {
+                app.window.focus = .None
+                let _ = r.send(mut app, .Main, .Second, { mut _a, move _m, mut c => c.focus(id) })
+            }
+        }
+        // What was typed last has not been handed over yet.
+        let last: Vec<mluva.window.Ask> = []
+        let later = std.sys.Clock.now() + 60_000_000_000
+        app.window.workspace.save(later, true, mut last)
+        app.window.settings.tick(later, mut last)
+        while (try last.remove(0)) is .Ok(ask) {
+            match move ask {
+                .Library(q) => { let _ = shared.desk.send(move q) }
+                .Phone(next) => { let _ = try next.save(phone_file) }
+                _ => ()
+            }
+        }
+        stop.store(true, .Relaxed)
+        hush.store(true, .Relaxed)
+        jobs.close()
+        talks.close()
+        accounts.close()
+        wanted.close()
+        shared.fetch_stop.store(true, .Relaxed)
+        models.close()
+        dials.close()
+        shared.fields.stop()
+        breaks.stop()
+        shared.order(.Quit)
+        let _ = try mluva.control.send("quit")
+        std.tasks.Task.join_ok(move worker)
+        std.tasks.Task.join_ok(move ears)
+        shared.camera.close()
+        std.tasks.Task.join_ok(move camera)
+        std.tasks.Task.join_ok(move eyes)
+        std.tasks.Task.join_ok(move watchman)
+        std.tasks.Task.join_ok(move hands)
+        std.tasks.Task.join_ok(move porter)
+        std.tasks.Task.join_ok(move operator)
+        std.sync.Shared.release_mutex(move phone_hub)
+        std.tasks.Task.join_ok(move taper)
+        std.tasks.Task.join_ok(move clerk)
+        std.tasks.Task.join_ok(move syncer)
+        std.tasks.Task.join_ok(move listener_there)
+        let (one, two, three) = move couriers
+        std.tasks.Task.join_ok(move one)
+        std.tasks.Task.join_ok(move two)
+        std.tasks.Task.join_ok(move three)
+        // Last, because the worker may still have handed it a recording.
+        shared.desk.close()
+        std.tasks.Task.join_ok(move desk)
+    }
+    std.sync.Channel.release(move wanted)
+    std.sync.Channel.release(move models)
+    std.sync.Channel.release(move dials)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Channel.release(move stock)
+    std.sync.Channel.release(move news)
+    agents.Codex.close(move codex)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move words)
+    mluva.meeting.Shared.release(move talks)
+    account.Shared.release(move accounts)
+    mluva.engine.Shared.release(move shared)
+    let _ = try std.sys.Fs.remove(path)
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, speech.Socket, account.Wire, local.Fetch, phone.Signature, words.LocalTime, ui.WindowHost, LayerHost, desktop.Mac } {
+        std.sys.Process.ignore_sigpipe()
+        let args = std.os.args()
+        if args.len() == 0 { return run_app(true) }
+        if args[0] == "background" { return run_app(false) }
+        if args[0] == "guard" {
+            mluva.keys.stand_guard(desktop.Session.read())
+            return 0
+        }
+        if args[0] == "watch" {
+            mluva.control.watch(args.len() > 1 && args[1] == "--overlay")
+            return 0
+        }
+        if args[0] == "status" {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(mluva.control.ask("status") catch { _ => mluva.control.STOPPED }))
+            return 0
+        }
+        if args[0] == "agents" { return mluva.recipient.run(args[1..]) }
+        // A Mac's recorder, player and keys are this program again.
+        if desktop.helper(args) is .Some(code) { return code }
+        if !mluva.control.known(args[0]) {
+            std.sys.Stdio.eprintln("usage: mluva-blood [background|show|history|settings|commands|agent|agents|keep|latest|press|release|toggle|record|global-record|cancel|status|watch [--overlay]|quit]")
+            return 2
+        }
+        if (try mluva.control.send(args[0])).is_ok() { return 0 }
+        std.sys.Stdio.eprintln("mluva-blood is not running")
+        1
+    }
+}

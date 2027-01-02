@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "mluva.blood",
+  "name": "Mluva Blood",
+  "version": "0.1.0",
+  "author": "Mluva contributors",
+  "license": "Apache-2.0",
+  "description": "Starts, stops and shows Mluva Blood",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Widget.qml" },
+  "barWidget": {
+    "displayName": "Mluva Blood",
+    "category": "Audio",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {},
+    "schema": [{ "key": "command", "type": "string", "label": "Mluva Blood program" }]
+  }
+}

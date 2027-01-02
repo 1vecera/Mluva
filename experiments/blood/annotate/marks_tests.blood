@@ -1,0 +1,156 @@
+/// Recognising marks, timing words and choosing pictures: the cases of the Rust tests in `sketch.rs`,
+/// `timing.rs`, `keyframes.rs` and `geometry.rs`.
+namespace annotate
+
+priv fn drawn(points: [(f64, f64)], t0: u64) -> Stroke {
+    let path: Vec<StrokePoint> = []
+    for p in points { path.push(StrokePoint { x: p.0, y: p.1, t: t0 + 10 * path.len() }) }
+    Stroke { t0, t1: t0 + 10 * points.len, screen: "DP-1", points: path }
+}
+
+priv fn loop_around(x: f64, y: f64, rx: f64, ry: f64) -> Vec<(f64, f64)> {
+    let points: Vec<(f64, f64)> = []
+    for i in 0..=64 { let a = i.to_f64() / 32.0 * std.f64.PI; points.push((x + rx * std.f64.cos(a), y + ry * std.f64.sin(a))) }
+    points
+}
+
+priv fn row(t0: u64, y: f64) -> Stroke {
+    let points: Vec<(f64, f64)> = []
+    for i in 0..20 { points.push((100.0 + 20.0 * i.to_f64(), y)) }
+    let stroke = drawn(points, t0)
+    stroke.t1 = t0 + 400
+    stroke
+}
+
+priv fn monitor(name: str) -> Screen { Screen { name: name.clone(), x: 0.0, y: 0.0, width: 1920.0, height: 1080.0, scale: 1.0 } }
+
+priv fn shade(t: u64, level: f64) -> Frame { Frame { t, screen: "DP-1", path: "", width: 1920, height: 1080, grey: Vec.filled(GREY_PIXELS, level) } }
+
+priv fn capture(move strokes: Vec<Stroke>, move frames: Vec<Frame>, duration_ms: u64) -> Capture { Capture { duration_ms, screens: [monitor("DP-1")], strokes: move strokes, frames: move frames } }
+
+test "common marks are recognised" {
+    let arrow: Vec<(f64, f64)> = [(100.0, 100.0), (200.0, 200.0), (300.0, 300.0), (260.0, 300.0), (220.0, 300.0), (300.0, 300.0), (300.0, 260.0), (300.0, 220.0)]
+    let marks = marks_of([
+        drawn(loop_around(400.0, 300.0, 80.0, 80.0), 0), drawn([(100.0, 500.0), (300.0, 502.0), (500.0, 504.0)], 5000), drawn(arrow, 10_000),
+        drawn([(50.0, 50.0), (52.0, 51.0)], 15_000), drawn([(0.0, 0.0), (90.0, 80.0), (180.0, 170.0)], 20_000),
+        drawn([(0.0, 0.0), (90.0, 80.0), (0.0, 170.0), (90.0, 250.0)], 25_000),
+    ])
+    assert(marks.map({ m => m.shape }) == [.Circle, .Underline, .Arrow, .Tap, .Line, .Mark])
+    assert(marks[0].description == "circled" && marks[0].area.x0 > 300.0 && marks[0].area.x1 < 500.0)
+    assert(marks[2].from_point == .Some(Point { x: 100.0, y: 100.0 }) && marks[2].to_point == .Some(Point { x: 300.0, y: 300.0 }))
+}
+
+test "an arrow may be drawn in parts" {
+    let marks = marks_of([drawn([(0.0, 0.0), (200.0, 0.0)], 0), drawn([(180.0, -15.0), (200.0, 0.0)], 300), drawn([(180.0, 15.0), (200.0, 0.0)], 600)])
+    assert(marks.len() == 1 && marks[0].shape == .Arrow && marks[0].description == "drew an arrow")
+    assert(marks[0].to_point == .Some(Point { x: 200.0, y: 0.0 }))
+}
+
+test "a circle's tail is not part of what was circled" {
+    let points = loop_around(400.0, 300.0, 80.0, 60.0)
+    points.push((560.0, 330.0))
+    let marks = marks_of([drawn(points, 0)])
+    assert(marks[0].shape == .Circle && marks[0].area.x1 < 500.0)
+}
+
+test "quick strokes on one screen are one mark and pins stay apart" {
+    let pin = drawn([(10.0, 10.0)], 600)
+    pin.pin = .Some(1)
+    let other = drawn([(0.0, 0.0), (100.0, 0.0)], 700)
+    other.screen = "HDMI-A-1"
+    let marks = marks_of([drawn([(0.0, 0.0), (100.0, 0.0)], 0), drawn([(0.0, 20.0), (100.0, 20.0)], 300), pin, other])
+    assert(marks.len() == 3 && marks[0].strokes == [0, 1] && marks[0].description == "underlined (2 strokes)")
+    assert(marks[1].shape == .Pin && marks[1].description == "pin 1" && marks[2].screen == "HDMI-A-1")
+}
+
+test "the live text places words and never changes them" {
+    let said = "first look here. then the second panel"
+    let timed = transcript(said, [], [Growth { t: 2000, words: 2 }, Growth { t: 4000, words: 3 }, Growth { t: 9000, words: 7 }], 10_000)
+    assert(timed.timing == .Preview && timed.text == said && timed.words.len() == 7)
+    assert(timed.words[3].t0 < 4000 && timed.words[3].t0 > 2000)
+    for i in 1..timed.words.len() { assert(timed.words[i - 1].t0 <= timed.words[i].t0) }
+}
+
+test "words are spread evenly unless the service timed them" {
+    let even = transcript("a b c d", [], [], 4000)
+    assert(even.timing == .Even && even.words[2].t0 == 2000)
+    let word = Word { t0: 5, t1: 9, text: "a" }
+    let given = transcript("a", [word.clone()], [], 10)
+    assert(given.timing == .Provider && given.words == [word])
+}
+
+test "clauses are divided between the pictures" {
+    let timed = transcript("This button is wrong. And this label overlaps.", [], [], 8000)
+    assert(said_at([1000, 5000], timed) == ["This button is wrong.", "And this label overlaps."])
+}
+
+test "separate gestures keep their own pictures and words" {
+    let c = capture([row(1000, 100.0), row(2000, 140.0), row(7000, 500.0)], [shade(1000, 0.4)], 10_000)
+    let timed = transcript("This header is wrong. And this footer overlaps.", [], [Growth { t: 3000, words: 4 }, Growth { t: 9000, words: 8 }], 10_000)
+    let marks = marks_of(c.strokes)
+    let pictures = keyframes_of(c, marks, timed)
+    assert(marks.len() == 2 && pictures.len() == 2 && pictures[0].marks == [0] && pictures[1].marks == [1])
+    assert(pictures[0].t == 1000 && pictures[1].t == 7000 && pictures[1].frame == 0)
+    assert(pictures[0].said == "This header is wrong." && pictures[1].said == "And this footer overlaps.")
+}
+
+test "more marks than the limit share twelve pictures" {
+    let strokes: Vec<Stroke> = []
+    let frames: Vec<Frame> = []
+    for i in 0..16 { strokes.push(row(i * 3000, 100.0 + i.to_f64())); frames.push(shade(i * 3000 + 450, i.to_f64() / 16.0)) }
+    let c = capture(move strokes, move frames, 50_000)
+    let marks = marks_of(c.strokes)
+    let pictures = keyframes_of(c, marks, transcript("", [], [], 50_000))
+    let shown: u64 = 0
+    for k in pictures { shown += k.marks.len() }
+    assert(marks.len() == 16 && pictures.len() == MAX_KEYFRAMES && shown == 16)
+}
+
+/// The grey copy of a light screen with one red box, in logical pixels at `scale`.
+priv fn grey_with(width: u64, height: u64, scale: f64, box_at: Area) -> Vec<f64> {
+    let pixels = Vec.filled(width * height * 4, 240u8)
+    for y in (box_at.y0 * scale).to_u64()..(box_at.y1 * scale).to_u64() {
+        for x in (box_at.x0 * scale).to_u64()..(box_at.x1 * scale).to_u64() {
+            let i = (y * width + x) * 4
+            pixels[i] = 179
+            pixels[i + 1] = 38
+            pixels[i + 2] = 30
+        }
+    }
+    grey_of(pixels, width, height)
+}
+
+test "a banner is a new screen and a moving pointer is not" {
+    let sizes: Vec<(u64, u64, f64)> = [(1280, 720, 1.0), (1920, 1080, 1.0), (2880, 1800, 1.5)]
+    for size in sizes {
+        let empty = grey_with(size.0, size.1, size.2, Area { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 })
+        let banner = grey_with(size.0, size.1, size.2, Area { x0: 770.0, y0: 266.0, x1: 1270.0, y1: 330.0 })
+        assert(screen_diff(empty, banner) >= 0.03)
+        let here = grey_with(size.0, size.1, size.2, Area { x0: 300.0, y0: 300.0, x1: 324.0, y1: 324.0 })
+        let there = grey_with(size.0, size.1, size.2, Area { x0: 900.0, y0: 500.0, x1: 924.0, y1: 524.0 })
+        assert(screen_diff(here, there) < 0.02)
+    }
+}
+
+/// What is kept around one mark with these windows on the screen.
+priv fn kept(area: Area, windows: [Area]) -> Area {
+    let frame = shade(0, 0.0)
+    for w in windows { frame.windows.push(WindowBox { area: w, active: false }) }
+    let mark = Mark { id: "m1", strokes: [0], t0: 0, t1: 0, screen: "DP-1", area, shape: .Circle }
+    crop(Keyframe { index: 1, t: 0, frame: 0, event: "", marks: [0], pins_only: false }, [mark], frame, monitor("DP-1"))
+}
+
+test "marks keep whole windows" {
+    let browser = Area { x0: 0.0, y0: 30.0, x1: 960.0, y1: 1080.0 }
+    let terminal = Area { x0: 960.0, y0: 30.0, x1: 1920.0, y1: 1080.0 }
+    let dialog = Area { x0: 300.0, y0: 300.0, x1: 700.0, y1: 600.0 }
+    let whole = Area { x0: 0.0, y0: 0.0, x1: 1920.0, y1: 1080.0 }
+    assert(kept(Area { x0: 400.0, y0: 500.0, x1: 520.0, y1: 560.0 }, [browser, terminal]) == Area { x0: 0.0, y0: 14.0, x1: 976.0, y1: 1080.0 })
+    // A floating window wins, and marks that reach past it stay inside.
+    assert(kept(Area { x0: 400.0, y0: 400.0, x1: 500.0, y1: 450.0 }, [browser, dialog]) == Area { x0: 284.0, y0: 284.0, x1: 716.0, y1: 616.0 })
+    assert(kept(Area { x0: 600.0, y0: 400.0, x1: 800.0, y1: 450.0 }, [browser, dialog]) == Area { x0: 284.0, y0: 284.0, x1: 828.0, y1: 616.0 })
+    // Over no window, every window it touches; without any, the whole screen.
+    assert(kept(Area { x0: 900.0, y0: 0.0, x1: 1000.0, y1: 20.0 }, [browser, terminal]) == whole)
+    assert(kept(Area { x0: 100.0, y0: 2.0, x1: 200.0, y1: 10.0 }, [dialog]) == whole)
+    assert(kept(Area { x0: 10.0, y0: 10.0, x1: 50.0, y1: 50.0 }, []) == whole)
+}

@@ -1,0 +1,275 @@
+/// One meeting as it is kept: the same fields, limits and sentences as the installed app's `meetings.json`.
+namespace meeting
+
+@derive(Copy, Eq, Show)
+pub enum Source { Microphone, System }
+
+pub fn Source.label(s: Source) -> str { match s { .Microphone => "microphone", .System => "system" } }
+
+/// What one person said without a break, in seconds from the start.
+@derive(Eq, Show)
+pub struct Turn { pub speaker: str, pub text: str, pub start: f64, pub end: f64 }
+
+/// Sentences taken over literally; nothing is generated.
+@derive(Eq, Show)
+pub struct Insights { pub summary: str = "", pub decisions: Vec<str> = [], pub actions: Vec<str> = [] }
+
+@derive(Eq, Show)
+pub struct Record {
+    pub id: str
+    pub title: Option<str> = .None
+    pub transcript: str = ""
+    pub turns: Vec<Turn> = []
+    pub insights: Insights = Insights {}
+    pub timestamp: str
+    pub duration: f64 = 0.0
+    pub provider: str = "elevenlabsScribeV2"
+    pub language: str = "eng"
+    pub sources: Vec<Source> = []
+    /// The name of its sound file in the recordings folder.
+    pub recording: Option<str> = .None
+    /// Whether the recognition failed, so that the kept sound waits for another try.
+    pub failed: bool = false
+    pub transcription: Option<str> = .None
+    pub warnings: Vec<str> = []
+}
+
+priv fn wrong(message: str) -> store.Error { .Invalid(message.clone()) }
+
+/// The words of a text, without the space between them.
+pub fn split_words(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let word = ""
+    for c in text.chars() {
+        if !words.whitespace(c) { std.text.push_char(mut word, c) } else if !word.is_empty() { found.push(std.mem.take(mut word)) }
+    }
+    if !word.is_empty() { found.push(word) }
+    found
+}
+
+/// Whether this names a meeting: a UUID, also in braces or without its hyphens.
+priv fn identifier(id: str) -> bool {
+    let bare = if id.starts_with("{") && id.ends_with("}") { id[1..id.len() - 1].clone() } else { id.clone() }
+    if bare.len() == 32 && bare.is_char_boundary(8) && bare.is_char_boundary(12) && bare.is_char_boundary(16) && bare.is_char_boundary(20) {
+        bare = "${bare[0..8]}-${bare[8..12]}-${bare[12..16]}-${bare[16..20]}-${bare[20..32]}"
+    }
+    (try std.Uuid.parse(bare)) is .Ok(_)
+}
+
+/// The record in its stored form: a valid identifier, no empty title, each source once.
+fn Record.settled(r: Record) -> Record fails { store.Error } {
+    if !identifier(r.id) { fail wrong("badly formed hexadecimal UUID string") }
+    let title = words.trim(r.title ?? "")
+    let sources: Vec<Source> = []
+    for s in [Source.Microphone, Source.System] { if r.sources.contains(s) { sources.push(s) } }
+    Record { title: if title.is_empty() { .None } else { .Some(title) }, duration: std.num.max(r.duration, 0.0), sources, ..r.clone() }
+}
+
+priv fn text_value(text: str) -> std.json.Value { .Str { value: text.clone() } }
+priv fn maybe_value(text: Option<str>) -> std.json.Value { match text { .Some(t) => text_value(t), .None => .Null } }
+
+priv fn list_value(move items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.items } }
+priv fn texts_value(texts: [str]) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for t in texts { items.push(text_value(t)) }
+    list_value(move items)
+}
+
+/// The record as JSON, its names in alphabetical order.
+fn Record.document(r: Record) -> std.json.Value {
+    let notes = std.json.object()
+    notes.push("actionItems", texts_value(r.insights.actions))
+    notes.push("decisions", texts_value(r.insights.decisions))
+    notes.push("summary", text_value(r.insights.summary))
+    let turns: Vec<std.json.Value> = []
+    for t in r.turns {
+        let o = std.json.object()
+        o.push("endedAt", .from_f64(t.end))
+        o.push("speaker", text_value(t.speaker))
+        o.push("startedAt", .from_f64(t.start))
+        o.push("text", text_value(t.text))
+        turns.push(o.finish())
+    }
+    let sources: Vec<str> = []
+    for s in r.sources { sources.push(s.label()) }
+    let o = std.json.object()
+    o.push("audioSources", texts_value(sources))
+    o.push("duration", .from_f64(r.duration))
+    o.push("id", text_value(r.id))
+    o.push("insights", notes.finish())
+    o.push("language", text_value(r.language))
+    o.push("provider", text_value(r.provider))
+    o.push("recognitionStatus", text_value(if r.failed { "failed" } else { "completed" }))
+    o.push("recordingFilename", maybe_value(r.recording))
+    o.push("speakers", list_value(move turns))
+    o.push("timestamp", text_value(r.timestamp))
+    o.push("title", maybe_value(r.title))
+    o.push("transcript", text_value(r.transcript))
+    o.push("transcriptionID", maybe_value(r.transcription))
+    o.push("warnings", texts_value(r.warnings))
+    o.finish()
+}
+
+priv fn required(v: std.json.Value, key: str, label: str, may_be_empty: bool) -> str fails { store.Error } {
+    if v.get_view(key) is .Some(x) { if x.as_str() is .Some(t) { if may_be_empty || !words.trim(t).is_empty() { return t } } }
+    fail wrong("Meeting $label must be a non-empty string.")
+}
+
+priv fn optional(v: std.json.Value, key: str) -> Option<str> fails { store.Error } {
+    let .Some(x) = v.get_view(key) else { return .None }
+    if x.is_null() { return .None }
+    .Some(x.as_str() ?? fail wrong("Meeting $key must be a string or null."))
+}
+
+priv fn number(v: std.json.Value, key: str) -> f64 fails { store.Error } {
+    let .Some(x) = v.get_view(key) else { fail wrong("Meeting $key must be a number.") }
+    if !x.is_number() { fail wrong("Meeting $key must be a number.") }
+    let n = x.as_f64() ?? fail wrong("Meeting $key must be finite.")
+    if !std.f64.is_finite(n) { fail wrong("Meeting $key must be finite.") }
+    n
+}
+
+priv fn texts(v: std.json.Value, key: str) -> Vec<str> fails { store.Error } {
+    let found: Vec<str> = []
+    let .Some(list) = v.get_view(key) else { return found }
+    if !list.is_array() { fail wrong("Meeting $key must be an array of strings.") }
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { continue }
+        found.push(x.as_str() ?? fail wrong("Meeting $key must be an array of strings."))
+    }
+    found
+}
+
+priv fn sources_of(v: std.json.Value) -> Vec<Source> fails { store.Error } {
+    let found: Vec<Source> = []
+    for name in texts(v, "audioSources")? {
+        found.push(match name {
+            "microphone" => .Microphone
+            "system" | "system-audio" => .System
+            _ => fail wrong("'$name' is not a valid MeetingAudioSource")
+        })
+    }
+    found
+}
+
+priv fn turns_of(v: std.json.Value) -> Vec<Turn> fails { store.Error } {
+    let found: Vec<Turn> = []
+    let .Some(list) = v.get_view("speakers") else { return found }
+    let bad = "Meeting speakers must be an array of objects."
+    if !list.is_array() { fail wrong(bad) }
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) { if !x.is_object() { fail wrong(bad) } } }
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { continue }
+        let speaker = required(x, "speaker", "speaker", false)?
+        let text = required(x, "text", "speaker text", false)?
+        let start = std.num.max(number(x, "startedAt")?, 0.0)
+        found.push(Turn { speaker, text, start, end: std.num.max(number(x, "endedAt")?, start) })
+    }
+    found
+}
+
+/// Reads one stored meeting, or says what is wrong with it.
+fn Record.read(v: std.json.Value) -> Record fails { store.Error } {
+    if !v.is_object() { fail wrong(NOT_A_LIST) }
+    let turns = turns_of(v)?
+    let notes = Insights {}
+    if v.get_view("insights") is .Some(n) {
+        if !n.is_object() { fail wrong("Meeting insights must be an object.") }
+        notes = Insights {
+            summary: if n.get_view("summary") is .None { "" } else { required(n, "summary", "summary", true)? }
+            decisions: texts(n, "decisions")?, actions: texts(n, "actionItems")?
+        }
+    }
+    let sources = sources_of(v)?
+    let failed = false
+    if v.get_view("recognitionStatus") is .Some(x) {
+        let status = x.as_str() ?? fail wrong("Meeting recognitionStatus must be a string.")
+        if status != "completed" && status != "failed" { fail wrong("'$status' is not a valid MeetingRecognitionStatus") }
+        failed = status == "failed"
+    }
+    Record {
+        id: required(v, "id", "id", false)?, title: optional(v, "title")?, transcript: required(v, "transcript", "transcript", true)?
+        turns, insights: notes, timestamp: required(v, "timestamp", "timestamp", false)?, duration: number(v, "duration")?
+        provider: required(v, "provider", "provider", false)?, language: required(v, "language", "language", false)?, sources
+        recording: optional(v, "recordingFilename")?, failed, transcription: optional(v, "transcriptionID")?, warnings: texts(v, "warnings")?
+    }.settled()?
+}
+
+/// A moment of the meeting as minutes and seconds.
+pub fn moment(seconds: f64) -> str {
+    let s = std.num.max(seconds + 0.5, 0.0).to_u64()
+    "${s / 60}:${two(s % 60)}"
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Who said what and when, one line for each turn; empty without speaker labels.
+pub fn Record.conversation(r: Record, bullet: str) -> str {
+    let lines: Vec<str> = []
+    for t in r.turns { lines.push("$bullet[${moment(t.start)}] ${t.speaker}: ${t.text}") }
+    std.text.join(lines, "\n")
+}
+
+/// The items as a list, or the words for an empty one.
+pub fn bullets(items: [str], mark: str) -> str {
+    let lines: Vec<str> = []
+    for i in items { lines.push("$mark$i") }
+    if lines.is_empty() { "None recorded." } else { std.text.join(lines, "\n") }
+}
+
+/// The meeting as a Markdown note.
+pub fn Record.markdown(r: Record) -> str {
+    let sources: Vec<str> = []
+    for s in r.sources { sources.push(s.label()) }
+    let audio = if sources.is_empty() { "none" } else { std.text.join(sources, ", ") }
+    let turns = r.conversation("- ")
+    let out = "# ${r.title ?? "Mluva meeting"}\n\n- Captured: ${r.timestamp}\n- Provider: ${r.provider}\n- Language: ${r.language}\n"
+    out.push("- Audio: $audio\n- Recognition: ${if r.failed { "failed" } else { "completed" }}\n\n## Summary\n\n${r.insights.summary}\n\n")
+    out.push("## Decisions\n\n${bullets(r.insights.decisions, "- ")}\n\n## Action items\n\n${bullets(r.insights.actions, "- ")}\n\n")
+    out.push("## Speakers\n\n${if turns.is_empty() { "Speaker labels unavailable." } else { turns }}\n\n## Transcript\n\n${r.transcript}\n")
+    out
+}
+
+/// The first sentences, and those that name a decision or something to do.
+priv fn insights(transcript: str) -> Insights {
+    let sentences: Vec<str> = []
+    let open = ""
+    for word in split_words(transcript) {
+        if open.ends_with(".") || open.ends_with("!") || open.ends_with("?") { sentences.push(std.mem.take(mut open)) }
+        if !open.is_empty() { open.push(" ") }
+        open.push(word)
+    }
+    if !open.is_empty() { sentences.push(open) }
+    let out = Insights { summary: std.text.join(sentences.slice(0, std.num.min(3, sentences.len())), " ") }
+    for s in sentences {
+        let folded = words.fold(s)
+        if mentions(folded, ["we decided", "we agreed", "agreed to", "the decision", "decision:"]) { out.decisions.push(s.clone()) }
+        if mentions(folded, ["action item", "follow up", "follow-up", "todo", "to-do"]) || names_owner(s) { out.actions.push(s.clone()) }
+    }
+    out
+}
+
+priv fn mentions(text: str, markers: [str]) -> bool {
+    for m in markers { if text.contains(m) { return true } }
+    false
+}
+
+/// A letter as names have them. A word character that is a decimal digit in any script is none.
+priv fn letter(c: u32) -> bool { c != '_' && words.word_character(c) && !words.decimal(c) }
+
+/// Whether somebody other than "we" will do something: "Anna will test".
+priv fn names_owner(sentence: str) -> bool {
+    let c = words.scalars(sentence)
+    let n = c.len()
+    for start in 0..n {
+        if !letter(c[start]) || (start > 0 && words.word_character(c[start - 1])) { continue }
+        if c[start] is 'w' | 'W' && start + 1 < n && c[start + 1] is 'e' | 'E' && (start + 2 >= n || !words.word_character(c[start + 2])) { continue }
+        let end = start + 1
+        while end < n && (letter(c[end]) || c[end] is '\'' | '’' | '-') { end += 1 }
+        let name_end = end
+        while end < n && words.whitespace(c[end]) { end += 1 }
+        if end == name_end || end + 4 > n { continue }
+        if c[end] is 'w' | 'W' && c[end + 1] is 'i' | 'I' | 'ı' | 'İ' && c[end + 2] is 'l' | 'L' && c[end + 3] is 'l' | 'L' && (end + 4 >= n || !words.word_character(c[end + 4])) { return true }
+    }
+    false
+}

@@ -1,0 +1,16 @@
+/// Mluva's optional account: signs in through the browser and keeps the text of chosen conversations the same on all of
+/// one person's devices. Text only; no sound, key or setting of the speech services goes through here. No window.
+Package {
+    name: "account"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    test_caps: [.Scheduler]
+    ffi: Ffi {
+        // The connection is the one of `speech`; `method.c` only adds the methods PUT and DELETE to it.
+        symbols: ["mluva_account_*", "mluva_ws_*"]
+        common: Link { c_sources: ["method.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"], libs: ["curl"] }
+    }
+    deps: [
+        Dep { name: "store", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "speech", caps: [.Clock, .Env, .Process, .Stdio], allow_ffi: true }
+    ]
+}

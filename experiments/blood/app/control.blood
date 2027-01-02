@@ -1,0 +1,210 @@
+/// The control socket. A desktop key binding runs `mluva-blood press` and `mluva-blood release`,
+/// and those reach the running app here.
+namespace mluva.control
+
+@derive(Copy, Eq, Show)
+pub enum Command { Press, Release, Toggle
+    /// Like `Toggle`, but the words only go to the clipboard.
+    Record, Cancel, Quit }
+
+/// What to bring up in the main window.
+@derive(Copy, Eq, Show)
+pub enum Place { Window, History, Settings, Commands, Agent, Keep, Latest, Left, Transcript, Cancelled
+    /// The person wants the desktop to keep still, or to move again.
+    Calm(bool) }
+
+@derive(Copy, Eq, Show)
+pub enum Order { Record(Command), Bring(Place) }
+
+pub fn parse(word: str) -> Option<Order> {
+    match word {
+        "press" => .Some(.Record(.Press))
+        "release" => .Some(.Record(.Release))
+        "toggle" | "global-record" => .Some(.Record(.Toggle))
+        "record" => .Some(.Record(.Record))
+        "cancel" => .Some(.Record(.Cancel))
+        "quit" => .Some(.Record(.Quit))
+        "show" => .Some(.Bring(.Window))
+        "history" => .Some(.Bring(.History))
+        "settings" => .Some(.Bring(.Settings))
+        "commands" => .Some(.Bring(.Commands))
+        "agent" => .Some(.Bring(.Agent))
+        "keep" => .Some(.Bring(.Keep))
+        "latest" => .Some(.Bring(.Latest))
+        _ => .None
+    }
+}
+
+/// Whether the running app understands a word. The drawing words come only from the keys of a recording.
+pub fn known(word: str) -> bool { parse(word).is_some() || (word is "ink" | "ink-up" | "pin") || word.starts_with("mluva://account") }
+
+pub fn path() -> str needs { std.sys.Env } { "${mluva.platform.runtime_dir()}/mluva-blood.sock" }
+
+/// Sends one command to the running app.
+pub fn send(word: str) needs { std.sys.Env, std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.unix_connect(path())?
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, std.bytes.of_str(word))?
+}
+
+pub const STOPPED: str = "{\"phase\":\"stopped\",\"elapsed\":0}\n"
+
+/// How long the desktop's own status says what became of the words.
+priv const TOLD_NS: u64 = 5_000_000_000
+/// The end of the words is what matters in one row.
+priv const PREVIEW: u64 = 180
+
+/// Everything a recorder drawn by the desktop needs, as one line: GNOME has no place for a window of ours.
+fn overlay_status(s: mluva.engine.Shown, route: str, now: u64) -> str {
+    let recording = s.phase is .Recording
+    let copied = s.phase is .Idle && s.told_ns > 0 && now < s.told_ns + TOLD_NS
+    let count: u64 = 0
+    for _ in s.preview.chars() { count += 1 }
+    let preview = ""
+    let at: u64 = 0
+    for c in s.preview.chars() { at += 1; if at + PREVIEW > count { preview.push_char(c) } }
+    let detail = match s.phase {
+        .Preparing => "Opening microphone"
+        .Recording => if s.preview.is_empty() { "Listening · no speech yet" } else { "Listening" }
+        .Processing => "Finishing transcription…"
+        .Failed => "Dictation needs attention. Open Mluva."
+        .Idle => if copied { s.told.clone() } else { "" }
+    }
+    let busy = s.phase is .Preparing | .Recording
+    let phase = if copied { "copied" } else { word(s.phase) }
+    let level = if recording { std.f64.round(s.level.to_f64() * 50.0) / 50.0 } else { 0.0 }
+    let delivery = if !busy { "" } else if s.field { "Paste armed" } else { "Copy only" }
+    "{\"phase\":\"$phase\",\"elapsed\":${seconds(s, now)},\"level\":$level,\"detail\":${quoted(detail)},\"route\":${quoted(if busy { route.clone() } else { "" })},\"preview\":${quoted(if s.phase is .Idle | .Failed { "" } else { preview })},\"delivery\":${quoted(delivery)}}\n"
+}
+
+priv fn quoted(text: str) -> str { std.json.Value.Str { value: text.clone() }.encode() }
+
+priv fn provider(id: str) -> str {
+    match id { "elevenlabs" => "ElevenLabs", "microsoft" => "Microsoft", "xai" => "xAI", "mistral" => "Mistral", "local" => "This computer", _ => "Compatible service" }
+}
+
+priv fn word(phase: mluva.overlay.Phase) -> str {
+    match phase { .Idle => "idle", .Preparing => "preparing", .Recording => "recording", .Processing => "processing", .Failed => "error" }
+}
+
+priv fn seconds(s: mluva.engine.Shown, now: u64) -> u64 { if s.phase is .Recording && now > s.started_ns { (now - s.started_ns) / 1_000_000_000 } else { 0 } }
+
+/// What the bar's button shows, as one line.
+priv fn status(s: mluva.engine.Shown, now: u64) -> str {
+    "{\"phase\":\"${word(s.phase)}\",\"elapsed\":${seconds(s, now)}}\n"
+}
+
+/// Prints the running app's status each time it changes, for as long as somebody reads it; `whole` with the words.
+pub fn watch(whole: bool) needs { std.sys.Env, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let last = ""
+    loop {
+        let now = (try ask(if whole { "overlay" } else { "status" })).ok() ?? STOPPED.clone()
+        if now != last {
+            let told = try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(now))
+            if told is .Err(_) { return }
+            last = now
+        }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+}
+
+/// Sends one word and reads the answer until the app hangs up.
+pub fn ask(word: str) -> str needs { std.sys.Env, std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.unix_connect(path())?
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, std.bytes.of_str(word))?
+    let heard: Vec<u8> = []
+    loop {
+        let buf: [u8; 1024] = [0; 1024]
+        let n = fd.read(mut buf)?
+        if n == 0 { break }
+        heard.push_bytes(buf[0..n])
+    }
+    std.text.from_utf8_slice(heard.view_of()) catch { _ => "" }
+}
+
+/// A key records for the field in front, so its words may be inserted there.
+priv fn order(c: Command) -> mluva.engine.Order {
+    match c {
+        .Press | .Toggle => .Toggle(.Field)
+        .Record => .Toggle(.Copy)
+        .Release => .Release
+        .Cancel => .Cancel
+        .Quit => .Quit
+    }
+}
+
+/// Does what one word asks for. False when it was the last one.
+pub fn obey(a: mluva.engine.Shared, word: str, bell: std.os.Fd) -> bool needs { std.os.Libc, std.sys.Clock } {
+    match parse(word) {
+        .Some(.Bring(place)) => {
+            let _ = a.places.send(place)
+            let _ = try std.os.write_all(bell, [1])
+        }
+        .Some(.Record(c)) => {
+            if c is .Press { a.pressed.store(std.sys.Clock.now(), .Relaxed) }
+            // The desktop catches these keys before the wheel sees them.
+            if c is .Cancel { let _ = a.places.send(.Cancelled) }
+            if c is .Press | .Toggle | .Record && a.choosing.load(.Relaxed) {
+                let _ = a.places.send(.Transcript)
+                let _ = try std.os.write_all(bell, [1])
+                return true
+            }
+            if c is .Release && !mluva.keys.ends(a.pressed.load(.Relaxed), std.sys.Clock.now()) { return true }
+            a.order(order(c))
+            if c is .Quit { return false }
+        }
+        .None => match word {
+            "ink" => mluva.ink.touch(a.paper, a.camera, .Down)
+            "ink-up" => mluva.ink.touch(a.paper, a.camera, .Up)
+            "pin" => mluva.ink.touch(a.paper, a.camera, .Pin)
+            _ => return true
+        }
+    }
+    let _ = try std.os.write_all(bell, [1])
+    true
+}
+
+/// Tells the window when the person leaves the computer, and whether the desktop's animations are off.
+pub fn watch_breaks(b: desktop.Breaks, a: mluva.engine.Shared, bell: std.os.Fd) needs { std.os.Libc, std.sys.Clock } {
+    b.follow({ =>
+        let _ = a.places.send(.Left)
+        let _ = try std.os.write_all(bell, [1])
+    }, { calm: bool =>
+        let _ = a.places.send(.Calm(calm))
+        let _ = try std.os.write_all(bell, [1])
+    })
+}
+
+/// A window that is busy answers later than this only when something is wrong.
+priv const ANSWER_NS: u64 = 2_000_000_000
+
+/// Receives words until `quit`.
+pub fn serve(listener: std.os.Fd, a: mluva.engine.Shared, bell: std.os.Fd) needs { std.os.Libc, std.sys.Clock } {
+    let more = true
+    while more {
+        let .Ok(fd) = (try std.os.unix_accept(listener)) else { break }
+        let buf: [u8; 4096] = [0; 4096]
+        let n = (try fd.read(mut buf)).ok() ?? 0
+        let word = std.text.from_utf8_slice(buf[0..n]) catch { _ => "" }
+        if word.starts_with("mluva://account") {
+            let _ = a.returned.send(word.trim())
+            let _ = try std.os.write_all(bell, [1])
+        } else if mluva.recipient.mine(word) {
+            // Only the window's thread knows the recipient.
+            let _ = a.wishes.send(word.clone())
+            let _ = try std.os.write_all(bell, [1])
+            let _ = try std.os.write_all(fd, std.bytes.of_str(a.wished.recv_timeout(ANSWER_NS).ok() ?? ""))
+        } else if word.trim() == "overlay" {
+            let route = a.config.with { mut c => provider(c.transcription_provider) }
+            let line = a.shown.with { mut s => overlay_status(s, route, std.sys.Clock.now()) }
+            let _ = try std.os.write_all(fd, std.bytes.of_str(line))
+        } else if word.trim() == "status" {
+            let line = a.shown.with { mut s => status(s, std.sys.Clock.now()) }
+            let _ = try std.os.write_all(fd, std.bytes.of_str(line))
+        } else {
+            more = obey(a, word.trim(), bell)
+        }
+        std.os.close_quiet(move fd)
+    }
+}

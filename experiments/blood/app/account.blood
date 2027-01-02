@@ -1,0 +1,317 @@
+/// The Account & devices page: signing in and out, which devices receive live words, and changes to review.
+/// The work is done by the package `account` on two threads of its own.
+namespace mluva.account
+
+priv const SIGNED_OUT: str = "Signed out · local recording is ready"
+/// So long a finished recording may take to be saved before its live words are ended without it.
+priv const SAVING_NS: u64 = 20_000_000_000
+
+pub enum Msg {
+    Name(str)
+    SaveName
+    SignIn
+    /// The address the browser returned to, typed or pasted by hand.
+    Address(str)
+    Finish
+    SignOut
+    SyncNew
+    /// Asks first.
+    Share
+    KeepLocal
+    ShareNow
+    Retry
+    /// Sends live words to this device, or stops that.
+    Pick(str)
+    Remove(str)
+    Unfold(str)
+    UseTheirs(str)
+    KeepMine(str)
+}
+
+priv struct Conflict { theirs: store.Note, mine: str, open: bool = false }
+
+pub struct State {
+    /// The one line about the account, also for the button in the toolbar.
+    pub said: str = "Signed out · local recording is ready"
+    /// What another device is saying; empty when nothing is. It is only shown, never copied or pasted.
+    pub incoming: str = ""
+    name: str = "My Linux PC"
+    signed_in: bool = false
+    /// Signing out left downloaded notes behind and has to be tried again.
+    unclean: bool = false
+    /// The browser is being opened.
+    opening: bool = false
+    /// The sign-in is in the person's own browser, and the address that is pasted here.
+    by_hand: bool = false
+    address: str = ""
+    secret: bool = false
+    choices: store.SyncChoices = store.SyncChoices {}
+    devices: Vec<account.Device> = []
+    conflicts: Vec<Conflict> = []
+    /// The conversation in the workspace, and the one that the person is asked about.
+    open: str = ""
+    sharing: str = ""
+    orders: Vec<account.Order> = []
+    leaving: bool = false
+    changed: Vec<str> = []
+    listening: account.Listening = account.Listening {}
+    speaking: account.Speaking = account.Speaking {}
+    /// The recording that is spoken of: its live identifier, when it began and when it stopped.
+    live: str = ""
+    began: u64 = 0
+    ended: u64 = 0
+    recorded: Option<str> = .None
+}
+
+/// The state at the start. In Incognito nothing is sent or received from the first moment.
+pub fn State.start(secret: bool) -> State {
+    let s = State { secret }
+    if secret { s.said = "Incognito · account sync and incoming history are paused" }
+    s
+}
+
+/// The browser returned to `uri`, a `mluva://account` address.
+pub fn State.come_back(mut s: State, uri: str) { s.orders.push(.Callback { uri: uri.clone(), name: s.name.clone() }) }
+
+/// The history changed here, for example because a recording was saved.
+pub fn State.look(mut s: State) { if s.signed_in && !s.secret { s.orders.push(.Sync) } }
+
+/// Conversations that the account replaced, empty names for those it removed. The window shows its history again, and
+/// a replaced conversation that is open.
+pub fn State.take_changed(mut s: State) -> Vec<str> { std.mem.take(mut s.changed) }
+
+pub fn State.hear(mut s: State, move w: account.Word) {
+    match move w {
+        .Status(text) => if !s.secret { s.said = text }
+        .Ready => s.opening = false
+        .ByHand(on) => { s.by_hand = on; s.address = "" }
+        .Connected(choices) => {
+            s.signed_in = true
+            s.unclean = false
+            s.choices = choices
+            if !s.secret { s.said = "Connected · text sync ready" }
+        }
+        .SignedOut { clean } => {
+            s = State { name: s.name.clone(), secret: s.secret, open: s.open.clone(), unclean: !clean, changed: s.changed.clone() }
+            s.said = if clean { "Signed out · local recordings and models are preserved" } else { "Sync stopped. Downloaded account notes could not be cleared. Retry Sign out before connecting another account." }
+        }
+        .Devices { name, others } => {
+            if !name.is_empty() { s.name = name }
+            s.choices.selected.retain { id => others.any({ d => d.id == id }) }
+            s.devices = others
+        }
+        .Conflict { theirs, mine } => {
+            // One entry for each note, however often it is tried.
+            if !s.conflicts.any({ c => c.theirs.id == theirs.id }) {
+                s.conflicts.push(Conflict { theirs, mine })
+                s.said = "Concurrent changes need review in Account settings."
+            }
+        }
+        .Settled(id) => s.conflicts.retain { c => c.theirs.id != id }
+        .Changed { id } => s.changed.push(id)
+        .Recorded(text) => s.recorded = .Some(text)
+        .Heard(h) => if !s.secret { if s.listening.hear(h) is .Some(shown) { s.incoming = shown } }
+    }
+}
+
+pub fn update(mut s: State, move m: Msg) {
+    match move m {
+        .Name(t) => s.name = move t
+        .SaveName => s.orders.push(.Rename(s.name.clone()))
+        .SignIn => if !s.secret && !s.opening {
+            s.opening = true
+            s.said = "Opening secure sign-in in your browser…"
+            s.orders.push(.SignIn)
+        }
+        .Address(t) => s.address = move t
+        .Finish => if !s.address.trim().is_empty() {
+            s.come_back(s.address.trim())
+            s.address = ""
+        }
+        .SignOut => s.leaving = true
+        .SyncNew => if !s.secret {
+            s.choices.sync_new = !s.choices.sync_new
+            s.orders.push(.Choices(s.choices.clone()))
+        }
+        .Share => {
+            if s.secret { s.said = "Account sharing is paused in Incognito." }
+            else if s.open.is_empty() { s.said = "Open a saved conversation to share it." }
+            else if !s.signed_in { s.said = "Sign in before sharing a conversation." }
+            else { s.sharing = s.open.clone() }
+        }
+        .KeepLocal => s.sharing = ""
+        .ShareNow => {
+            if !s.secret && !s.sharing.is_empty() { s.orders.push(.Share(s.sharing.clone())) }
+            s.sharing = ""
+        }
+        .Retry => s.orders.push(.Sync)
+        .Pick(id) => {
+            if s.choices.selected.contains(id) { s.choices.selected.retain { one => one != id } } else { s.choices.selected.push(move id) }
+            s.orders.push(.Choices(s.choices.clone()))
+        }
+        .Remove(id) => s.orders.push(.Remove(move id))
+        .Unfold(id) => for i in 0..s.conflicts.len() { if s.conflicts[i].theirs.id == id { s.conflicts[i].open = !s.conflicts[i].open } }
+        .UseTheirs(id) => for c in s.conflicts { if c.theirs.id == id { s.orders.push(.UseTheirs(c.theirs.clone())) } }
+        .KeepMine(id) => for c in s.conflicts { if c.theirs.id == id { s.orders.push(.KeepMine(c.theirs.clone())) } }
+    }
+}
+
+/// Once per turn of the window: hands the work to the threads. `open` is the conversation in the workspace,
+/// `unsaved` whether it has edits that are not saved yet, and `live` what the recorder shows.
+pub fn State.tick(mut s: State, a: account.Shared, now: u64, secret: bool, live: mluva.engine.Shown, open: str, unsaved: bool) needs { std.sys.Random } {
+    s.open = open.clone()
+    a.unsaved.with { mut id => id = if unsaved { open.clone() } else { "" } }
+    if secret != s.secret {
+        // First, so that nothing more goes out while the order waits.
+        let at = a.interrupt()
+        let _ = a.orders.send(.Private { on: secret, at })
+        s.secret = secret
+        s.sharing = ""
+        s.opening = false
+        s.incoming = ""
+        s.speaking = account.Speaking {}
+        s.recorded = .None
+        s.said = if secret { "Incognito · account sync and incoming history are paused" } else { SIGNED_OUT }
+    }
+    if s.leaving {
+        s.leaving = false
+        let at = a.interrupt()
+        let _ = a.orders.send(.SignOut { at })
+    }
+    while (try s.orders.remove(0)) is .Ok(order) { let _ = a.orders.send(move order) }
+    s.speak(a, now, live)
+}
+
+/// Sends the words of a recording to the chosen devices while it runs, and its final text once it is saved.
+priv fn State.speak(mut s: State, a: account.Shared, now: u64, live: mluva.engine.Shown) needs { std.sys.Random } {
+    let to = s.choices.selected.clone()
+    let recording = live.phase is .Recording
+    if !s.signed_in || s.secret || !s.choices.sync_new || to.is_empty() {
+        s.speaking.stop(a, to)
+        s.recorded = .None
+        return
+    }
+    if recording {
+        if s.live.is_empty() || s.began != live.started_ns {
+            s.speaking.stop(a, to)
+            s.live = new_name()
+            s.began = live.started_ns
+            s.recorded = .None
+        }
+        s.ended = 0
+        s.speaking.preview(a, s.live, live.preview, to)
+        return
+    }
+    if s.ended == 0 { s.ended = now }
+    if s.recorded is .Some(text) {
+        if !s.speaking.active() { s.speaking.preview(a, if s.live.is_empty() { new_name() } else { s.live.clone() }, "", to) }
+        if !s.speaking.finish(a, text, to) { s.said = "Live receiver is behind. The complete note will sync through History." }
+        s.recorded = .None
+        s.live = ""
+    } else if s.speaking.active() && (live.phase is .Failed || now > s.ended + SAVING_NS) {
+        s.speaking.stop(a, to)
+        s.live = ""
+    }
+}
+
+priv fn new_name() -> str needs { std.sys.Random } { (try std.Uuid.v4()).ok().map({ move u => u.text() }) ?? "" }
+
+/// Whether the page needs the clock soon.
+pub fn State.ticks(s: State) -> bool { s.speaking.active() }
+
+priv fn part(mut v: ui.View<Msg>, l: mluva.look.Look, key: str, title: str, about: str) {
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        mluva.look.heading(mut v, l, "title", title, .Title)
+        if !about.is_empty() { mluva.look.text(mut v, l, "about", about, .Quiet) }
+    }
+}
+
+pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+    part(mut v, l, "account", "One account, your devices", "Optional text sync. Native recognition keeps its selected provider. Local models and microphone audio stay on this PC.")
+    mluva.look.text(mut v, l, "status", s.said, .Body)
+    v.row("name", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        mluva.look.field(mut v, l, "field", "This device’s name", s.name, .Fill, { move t => .Name(move t) })
+        v.key(.Enter, ui.Mods {}, .SaveName)
+        mluva.look.button(mut v, l, "save", "Save device name", .Plain, .SaveName)
+    }
+    v.row("sign", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        if !s.signed_in && !s.unclean && !s.secret && !s.opening { mluva.look.button(mut v, l, "in", "Sign in with browser", .Primary, .SignIn) }
+        if s.signed_in || s.unclean { mluva.look.button(mut v, l, "out", "Sign out & disconnect this device", .Plain, .SignOut) }
+    }
+    if s.by_hand && !s.signed_in {
+        mluva.look.text(mut v, l, "by-hand", "No Chromium browser was found, so the sign-in is in your default browser. The mluva:// address it returns to may open another Mluva or nothing. Copy that address and paste it here to finish.", .Small)
+        v.row("address", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            mluva.look.field(mut v, l, "field", "mluva://account?…", s.address, .Fill, { move t => .Address(move t) })
+            v.key(.Enter, ui.Mods {}, .Finish)
+            mluva.look.button(mut v, l, "finish", "Finish sign-in", .Plain, .Finish)
+        }
+    }
+    if s.signed_in || s.unclean { mluva.look.text(mut v, l, "leaving", "Sync or export unfinished changes first. Downloaded account notes are removed from this PC; original local recordings stay.", .Small) }
+    if s.secret {
+        // Old: the switch rests. Nothing syncs until Incognito ends.
+        mluva.look.text(mut v, l, "new", "Sync new recordings automatically", .Body)
+        mluva.look.text(mut v, l, "rests", "Paused while Incognito is on.", .Small)
+    } else {
+        mluva.look.switch_row(mut v, l, "new", "Sync new recordings automatically", "Shared conversations sync their saved edits. Existing private history stays local until you share it.", s.choices.sync_new, .SyncNew)
+    }
+    if s.sharing.is_empty() {
+        v.row("more", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            mluva.look.button(mut v, l, "share", "Share the open conversation…", .Plain, .Share)
+            mluva.look.button(mut v, l, "retry", "Reconnect & retry sync", .Plain, .Retry)
+        }
+    } else {
+        mluva.look.card(mut v, l, "sure") { mut v =>
+            mluva.look.text(mut v, l, "title", "Share this conversation?", .Strong)
+            mluva.look.text(mut v, l, "what", "Its original words, saved edits and completed rewrites will be stored in your account. Retained audio and screenshots stay on this PC.", .Body)
+            v.row("answer", ui.Box { gap: 4.0 }) { mut v =>
+                mluva.look.button(mut v, l, "keep", "Keep local", .Plain, .KeepLocal)
+                mluva.look.button(mut v, l, "share", "Share text", .Primary, .ShareNow)
+            }
+        }
+    }
+    part(mut v, l, "send", "Send live words to", "Choose receivers. Incoming words never copy or paste automatically.")
+    for d in s.devices {
+        v.row(d.id, ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.col("pick", ui.Box { w: .Fill }) { mut v =>
+                mluva.look.switch_row(mut v, l, "row", d.name, if d.online { "Connected" } else { "Offline" }, s.choices.selected.contains(d.id), .Pick(d.id.clone()))
+            }
+            mluva.look.button(mut v, l, "remove", "Remove", .Plain, .Remove(d.id.clone()))
+        }
+    }
+    if s.conflicts.is_empty() { return }
+    part(mut v, l, "review", "Changes to review", "")
+    for c in s.conflicts { review(mut v, l, c) }
+}
+
+priv fn review(mut v: ui.View<Msg>, l: mluva.look.Look, c: Conflict) {
+    let id = c.theirs.id
+    mluva.look.card(mut v, l, id) { mut v =>
+        v.row("head", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.on_click(.Unfold(id.clone()))
+            v.describe_label("${c.theirs.title} · changed on another device")
+            v.col("words", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                mluva.look.text(mut v, l, "title", "${c.theirs.title} · changed on another device", .Strong)
+                mluva.look.text(mut v, l, "about", "Your saved edit is kept. Compare before choosing a version.", .Small)
+            }
+            mluva.icon.draw(mut v, "fold", if c.open { mluva.icon.UP } else { mluva.icon.DOWN }, 16.0, l.c.ink_muted)
+        }
+        if c.open {
+            for (key, title, words) in [("mine", "Your saved version", c.mine.clone()), ("theirs", "Account version", c.theirs.text.clone())] {
+                v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+                    mluva.look.text(mut v, l, "title", title, .Strong)
+                    mluva.look.text(mut v, l, "text", words, .Body)
+                }
+            }
+            v.row("answer", ui.Box { gap: 4.0 }) { mut v =>
+                mluva.look.button(mut v, l, "theirs", "Use the account version", .Plain, .UseTheirs(id.clone()))
+                mluva.look.button(mut v, l, "mine", "Keep my saved version", .Plain, .KeepMine(id.clone()))
+            }
+        }
+    }
+}
+
+/// The words of another device, for the top of the window.
+pub fn draw_incoming<M>(mut v: ui.View<M>, l: mluva.look.Look, s: State) {
+    if s.incoming.is_empty() { return }
+    v.col("incoming", ui.Box { pad: ui.Insets.xy(24.0, 8.0) }) { mut v => mluva.look.text(mut v, l, "words", s.incoming, .Body) }
+}

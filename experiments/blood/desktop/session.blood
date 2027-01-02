@@ -1,0 +1,26 @@
+/// What the environment says about the desktop session.
+namespace desktop
+
+/// The session's environment, read once at the start because only the main thread may read it.
+pub struct Session {
+    priv env: std.sys.EnvMap
+    /// This program itself, which a Mac starts again for what only its frameworks can do.
+    priv own: str = ""
+}
+
+pub fn Session.read() -> Session needs { std.sys.Env, std.sys.Process } { Session { env: std.sys.Env.snapshot(), own: std.sys.Process.self_path() ?? "" } }
+
+/// The variable, or nothing when it is not set.
+fn Session.variable(s: Session, name: str) -> str { s.env.get(name) ?? "" }
+
+/// The full path of an installed program.
+fn Session.program(s: Session, name: str) -> Option<str> needs { std.os.Libc } {
+    for folder in (s.env.get("PATH") ?? "/bin:/usr/bin").split(":") {
+        let path = "${if folder.is_empty() { "." } else { folder }}/$name"
+        if (try std.os.stat_bytes(std.bytes.of_str(path))) is .Ok(found) {
+            let mode = std.sys.stat_mode(found)
+            if mode & 0o170000 == 0o100000 && mode & 0o111 != 0 { return .Some(path) }
+        }
+    }
+    .None
+}

@@ -1,0 +1,205 @@
+/// Text fields against the Rust fixture `text-target-cases.json`, with a stand-in for a program with a
+/// field. It speaks the desktop's accessibility protocol on a bus of its own.
+namespace desktop
+
+priv const NAMES: [str; 2] = ["wl-copy", "wtype"]
+
+/// A session on the stand-in's bus, with programs for the clipboard and the paste key.
+priv fn beside_field(mut desktop: StandIn, setup: str) -> (Session, str) fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
+    let _ = desktop.tell("{\"do\":\"field\",\"setup\":$setup}")?
+    let root = text_at(desktop.tell("{\"do\":\"helpers\",\"spec\":{\"helpers\":[\"${NAMES[0]}\",\"${NAMES[1]}\"],\"pastes\":true}}")?, "root")
+    (session_with([("PATH", "$root/bin"), ("DBUS_SESSION_BUS_ADDRESS", desktop.address.clone()), ("DBUS_SYSTEM_BUS_ADDRESS", desktop.address.clone()), ("XDG_SESSION_TYPE", "wayland")])?, root)
+}
+
+/// Finds the field that already has the keyboard, as `follow` does first.
+priv fn look(fields: Fields) needs { std.os.Libc, std.sys.Clock } { fields.focus.with { mut focus => focus.search() } }
+
+test "released targets are remembered, restored, edited and confirmed the same" {
+    if !(std.os.target() is .Linux) { std.test.skip("text fields are found over D-Bus"); return }
+    provide { std.sys.Host, std.os.Libc, Mac } {
+        let desktop = StandIn.start()?
+        defer desktop.stop()
+        let cases = member(fixture("mluva-gtk/tests/fixtures/text-target-cases.json")?, "cases")
+        let compared: u64 = 0
+        for at in 0..cases.len() {
+            let case = cases.at(at)?
+            let input = member(case, "input")
+            let expected = member(case, "expected")
+            // Command mode is not in this app; the others need a second window or a dead program.
+            if text_at(input, "mode") != "delivery" || has(input, "own_focus") || has(input, "close") || has(input, "nontext") || has(input, "disabled") || has(input, "kill") { continue }
+            compared += 1
+            let (session, _) = beside_field(mut desktop, member(input, "setup").encode())?
+            let fields = Fields.open(session)?
+            defer fields.close()
+            assert fields.why_not() == ""
+            look(fields)
+            let snapshot = member(expected, "snapshot")
+            let target = fields.remember()
+            assert (target is .Some(_)) == !snapshot.is_null()
+            let .Some(.Field(field)) = target else { continue }
+            let selection = member(snapshot, "selection")
+            assert field.editable == (member(snapshot, "editable").as_bool() == .Some(true))
+            assert field.caret.to_i64() == (member(snapshot, "caret").as_i64() ?? -1)
+            assert (if field.selection is .Some((start, end)) { "[$start,$end]" } else { "null" }) == selection.encode()
+            let before = member(input, "before")
+            match text_at(before, "operation") {
+                "caret" => { let _ = desktop.tell("{\"do\":\"caret\",\"offset\":${member(before, "offset").encode()}}")? }
+                "selection" => { let _ = desktop.tell("{\"do\":\"selection\",\"start\":${member(before, "start").encode()},\"end\":${member(before, "end").encode()}}")? }
+                "button" => { let _ = desktop.tell("{\"do\":\"focus\",\"to\":\"button\"}")? }
+                _ => ()
+            }
+            let payload = text_at(input, "payload")
+            let restored = fields.focus.with { mut focus => focus.restore(field) }
+            assert restored == (member(expected, "restored").as_bool() == .Some(true))
+            let inserted = fields.focus.with { mut focus => focus.insert(field, payload) }
+            assert inserted == member(expected, "inserted").as_bool()
+            let confirmed = fields.focus.with { mut focus => focus.confirm(field, payload) }
+            assert confirmed == member(expected, "confirmed").as_bool()
+            let now = desktop.tell("{\"do\":\"observe\"}")?
+            let observed = member(expected, "observed")
+            assert text_at(now, "text") == text_at(observed, "text")
+            assert member(now, "caret").encode() == member(observed, "caret").encode()
+            assert member(now, "edits").encode() == member(expected, "edits").encode()
+            // Nothing that the person wrote is ever read.
+            assert !member(now, "asked").encode().contains("GetText")
+        }
+        assert compared == 18
+    }
+}
+
+test "the whole way: remember, edit, and only copy once the field is gone" {
+    if !(std.os.target() is .Linux) { std.test.skip("text fields are found over D-Bus"); return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mac } {
+        let desktop = StandIn.start()?
+        defer desktop.stop()
+        let (session, root) = beside_field(mut desktop, "{\"text\":\"Ahoj světe\",\"start\":5,\"end\":5,\"focus\":\"button\"}")?
+        let fields = Fields.open(session)?
+        defer fields.close()
+        let played: Option<()> = .None
+        scope {
+            let worker = fork { fields.follow() }
+            played = try whole_way(fields, mut desktop, root)
+            fields.stop()
+            worker.join_ok()
+        }
+        assert played is .Some(_)
+    }
+}
+
+priv fn whole_way(fields: Fields, mut desktop: StandIn, root: str) needs { Mac, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
+    // A button has the keyboard, then the field gets it.
+    assert fields.remember() is .None
+    let _ = desktop.tell("{\"do\":\"focus\",\"to\":\"field\"}")?
+    let target = fields.remember()
+    assert target is .Some(_)
+    assert fields.application().contains("python")
+    let receipt = fields.insert(target, "krásný ")
+    assert receipt.outcome() == "pasted"
+    assert receipt.guidance == "Inserted once into the restored target through its accessibility editing interface."
+    assert std.sys.Fs.read_text("$root/clipboard.bin")? == "krásný "
+    assert text_at(desktop.tell("{\"do\":\"observe\"}")?, "text") == "Ahoj krásný světe"
+    // Without a target the text is only copied.
+    let copied = fields.insert(.None, "jinam")
+    assert copied.outcome() == "copied"
+    assert copied.guidance == "Copied. Paste in the target application. The captured text target could not be restored, so no paste was attempted."
+    assert std.sys.Fs.read_text("$root/clipboard.bin")? == "jinam"
+    assert text_at(desktop.tell("{\"do\":\"observe\"}")?, "text") == "Ahoj krásný světe"
+}
+
+/// A copy of Python under a browser's name, because browsers are known by the name of their program.
+priv fn as_browser(folder: std.r#test.TempDir, name: str) -> str needs { std.sys.Process } {
+    let path = "${folder.path()}/$name"
+    let copy = std.sys.command("cp")
+    copy.args = ["-L", "/usr/bin/python3", path.clone()]
+    assert run(copy, "") == .Some(.Code { code: 0 })
+    path
+}
+
+test "Firefox gets the paste key and is confirmed in its own way of counting" {
+    if !(std.os.target() is .Linux) { std.test.skip("text fields are found over D-Bus"); return }
+    provide { std.sys.Host, std.os.Libc, Mac } {
+        let folder = std.r#test.TempDir.with_prefix("browser")?
+        defer folder.close_quiet()
+        let desktop = StandIn.start_as(as_browser(folder, "firefox"))?
+        defer desktop.stop()
+        let (session, root) = beside_field(mut desktop, "{\"text\":\"ab\",\"start\":1,\"end\":1,\"utf16\":true}")?
+        let fields = Fields.open(session)?
+        defer fields.close()
+        look(fields)
+        let target = fields.remember()
+        let receipt = fields.insert(target, "😀x")
+        assert receipt.guidance == "Inserted once into the restored target application."
+        assert std.sys.Fs.read_text("$root/trace")? == "wl-copy||5\nwtype|-M ctrl v -m ctrl|0\n"
+        assert text_at(desktop.tell("{\"do\":\"observe\"}")?, "text") == "a😀xb"
+    }
+}
+
+test "Chromium's selection is replaced only while nothing about it has changed" {
+    if !(std.os.target() is .Linux) { std.test.skip("text fields are found over D-Bus"); return }
+    provide { std.sys.Host, std.os.Libc, Mac } {
+        let folder = std.r#test.TempDir.with_prefix("browser")?
+        defer folder.close_quiet()
+        let desktop = StandIn.start_as(as_browser(folder, "chromium"))?
+        defer desktop.stop()
+        for touched in [false, true] {
+            let (session, _) = beside_field(mut desktop, "{\"text\":\"one two three\",\"start\":4,\"end\":7}")?
+            let fields = Fields.open(session)?
+            defer fields.close()
+            look(fields)
+            let target = fields.remember()
+            assert target is .Some(_)
+            // The same selection made again is a change too.
+            if touched { let _ = desktop.tell("{\"do\":\"selection\",\"start\":4,\"end\":7}")? }
+            let receipt = fields.insert(target, "2 😀 2")
+            assert receipt.outcome() == (if touched { "copied" } else { "pasted" })
+            assert text_at(desktop.tell("{\"do\":\"observe\"}")?, "text") == (if touched { "one two three" } else { "one 2 😀 2 three" })
+        }
+    }
+}
+
+test "a desktop without accessibility says so and still copies" {
+    if !(std.os.target() is .Linux) { std.test.skip("text fields are found over D-Bus"); return }
+    provide { std.sys.Host, std.os.Libc, Mac } {
+        let desktop = StandIn.start()?
+        defer desktop.stop()
+        let _ = desktop.tell("{\"do\":\"enabled\",\"value\":false}")?
+        let (session, root) = beside_field(mut desktop, "{\"text\":\"\"}")?
+        let fields = Fields.open(session)?
+        defer fields.close()
+        assert fields.why_not() == "Desktop accessibility is disabled"
+        assert fields.remember() is .None
+        assert fields.application() == ""
+        assert fields.to_clipboard("text").outcome() == "copied"
+        assert std.sys.Fs.read_text("$root/clipboard.bin")? == "text"
+    }
+}
+
+test "fields are found once the accessibility service comes back, and leaving the computer is noticed" {
+    if !(std.os.target() is .Linux) { std.test.skip("text fields are found over D-Bus"); return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mac } {
+        let desktop = StandIn.start()?
+        defer desktop.stop()
+        let _ = desktop.tell("{\"do\":\"enabled\",\"value\":false}")?
+        let (session, _) = beside_field(mut desktop, "{\"text\":\"\"}")?
+        let fields = Fields.open(session)?
+        defer fields.close()
+        let breaks = Breaks.new(session)?
+        defer breaks.close()
+        let left = std.sync.Atomic.new(0u64)
+        scope {
+            let eyes = fork { fields.follow() }
+            let watchman = fork { breaks.follow({ => let _ = left.fetch_add(1, .Relaxed) }, { _calm: bool => () }) }
+            let _: Option<std.json.Value> = try desktop.tell("{\"do\":\"enabled\",\"value\":true}")
+            let until = std.sys.Clock.now() + 15_000_000_000
+            while !fields.why_not().is_empty() && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(50)) }
+            let _: Option<std.json.Value> = try desktop.tell("{\"do\":\"leave\"}")
+            while left.load(.Relaxed) < 2 && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(20)) }
+            fields.stop()
+            breaks.stop()
+            std.tasks.Task.join_ok(move eyes)
+            std.tasks.Task.join_ok(move watchman)
+        }
+        assert fields.why_not() == ""
+        assert left.load(.Relaxed) == 2
+    }
+}

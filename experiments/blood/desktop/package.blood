@@ -1,0 +1,20 @@
+/// What Mluva needs from the desktop session: keys that work in every window, the text field that has
+/// the keyboard, putting text into it once, and the list of sound devices. It speaks D-Bus itself.
+Package {
+    name: "desktop"
+    caps: [.Clock, .Env, .Fs, .Process, .Random]
+    test_caps: [.Scheduler, .Stdio]
+    deps: [
+        // Folding and trimming text the way the rest of the app does.
+        Dep { name: "words", caps: [.Fs, .Random], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["mluva_desktop_*"]
+        linux: Link { c_sources: ["mac_absent.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+        macos: Link {
+            c_sources: ["mac.m"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "ApplicationServices", "AudioToolbox", "AVFoundation", "Carbon", "CoreAudio", "ImageIO", "ScreenCaptureKit", "ServiceManagement"]
+        }
+    }
+}

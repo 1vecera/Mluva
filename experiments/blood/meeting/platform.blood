@@ -1,0 +1,18 @@
+/// The one place that knows how this system records sound.
+namespace meeting
+
+/// The program that writes one track to its output as raw 16 kHz, 16-bit mono sound, or `.None` where capture is not
+/// written yet. `target` is a device name, empty for the usual one. `system` records what that output plays.
+priv fn recorder(target: str, system: bool) -> Option<std.sys.Command> {
+    if !(std.os.target() is .Linux) { return .None }
+    let cmd = std.sys.command("pw-record")
+    cmd.args = ["--rate", "16000", "--channels", "1", "--format", "s16"]
+    if !target.is_empty() { cmd.args.push("--target"); cmd.args.push(target.clone()) }
+    if system { cmd.args.push("--properties"); cmd.args.push("{ \"stream.capture.sink\": true }") }
+    cmd.args.push("--raw")
+    cmd.args.push("-")
+    .Some(cmd)
+}
+
+/// Whether this system can record a meeting at all.
+pub fn available() -> bool { std.os.target() is .Linux }

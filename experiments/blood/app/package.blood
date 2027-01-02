@@ -1,0 +1,31 @@
+/// Mluva in Blood: hold a key, speak, and the words land where you type.
+Package {
+    name: "mluva"
+    version: "0.1.0"
+    src: "."
+    entry: "mluva.main"
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "mermaid" }
+        Dep { name: "color" }
+        Dep { name: "ui.doc" }
+        Dep { name: "ui.tokens" }
+        Dep { name: "motion" }
+        Dep { name: "account", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "agents", caps: [.Clock, .Fs, .Net, .Process, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "desktop", caps: [.Clock, .Env, .Fs, .Process, .Random], allow_ffi: true }
+        Dep { name: "annotate", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "local", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "meeting", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "phone", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "words", caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "store", caps: [.Clock, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "speech", caps: [.Clock, .Db, .Env, .Fs, .Net, .Process, .Random, .Stdio, .Tty], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        // The layer-shell request `ui.Window.open_layer` stages; `ui.app.Runner` has no field for it yet.
+        // The second one is ours: `tools/vendor.patch` lets the recorder be dragged.
+        symbols: ["blood_linux_stage_layer", "blood_linux_stage_movable"]
+    }
+}

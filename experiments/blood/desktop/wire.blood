@@ -1,0 +1,343 @@
+/// D-Bus messages as bytes: writing and reading them, without a connection.
+/// The format is the "Message Protocol" chapter of the D-Bus specification.
+namespace desktop
+
+/// A sentence for the person, and the bus's own name for a refused call.
+pub struct Error { pub message: str, pub name: str = "" }
+
+/// One D-Bus value. A list carries the type of its items, so that an empty one can be sent too.
+enum Value {
+    Byte(u8)
+    Flag(bool)
+    /// The 16- and 32-bit numbers.
+    Int(i32)
+    Uint(u32)
+    /// The 64-bit numbers, and the bits of a floating-point one, which Mluva never looks at.
+    Long(u64)
+    Text(str)
+    Path(str)
+    Type(str)
+    List { of: str, items: Vec<Value> }
+    /// A structure, or with `pair` one entry of a dictionary.
+    Group { pair: bool, items: Vec<Value> }
+    /// A value that carries its own type.
+    Any(Vec<Value>)
+}
+
+/// A dictionary from names to values of any type, as most D-Bus interfaces take their options.
+priv fn options(entries: [(str, str)]) -> Value {
+    let items: Vec<Value> = []
+    for (name, text) in entries { items.push(.Group { pair: true, items: [.Text(name.clone()), .Any([.Text(text.clone())])] }) }
+    .List { of: "{sv}", items }
+}
+
+fn Value.as_text(v: Value) -> Option<str> {
+    match v {
+        .Text(s) | .Path(s) => .Some(s.clone())
+        .Any(inside) => if inside.len() == 1 { inside[0].as_text() } else { .None }
+        _ => .None
+    }
+}
+
+/// The entry `name` of a dictionary.
+fn Value.entry(v: Value, name: str) -> Option<Value> {
+    if v is .List { items, .. } {
+        for item in items {
+            if item is .Group { pair: true, items: entry } {
+                if entry[0].as_text() is .Some(key) { if key == name && entry[1] is .Any(inside) { return .Some(inside[0].clone()) } }
+            }
+        }
+    }
+    .None
+}
+
+/// The text under `name` of a dictionary; empty when there is none.
+fn Value.text_entry(v: Value, name: str) -> str {
+    if v.entry(name) is .Some(found) { found.as_text() ?? "" } else { "" }
+}
+
+/// The D-Bus type of a value.
+priv fn type_of(v: Value) -> str {
+    match v {
+        .Byte(_) => "y"
+        .Flag(_) => "b"
+        .Int(_) => "i"
+        .Uint(_) => "u"
+        .Long(_) => "t"
+        .Text(_) => "s"
+        .Path(_) => "o"
+        .Type(_) => "g"
+        .Any(_) => "v"
+        .List { of, .. } => "a$of"
+        .Group { pair, items } => if pair { "{${types_of(items)}}" } else { "(${types_of(items)})" }
+    }
+}
+
+priv fn types_of(values: [Value]) -> str {
+    let all = ""
+    for v in values { all.push(type_of(v)) }
+    all
+}
+
+/// Every value starts at a multiple of this many bytes.
+priv fn alignment(kind: u8) -> u64 {
+    match kind {
+        'y' | 'g' | 'v' => 1
+        'n' | 'q' => 2
+        'x' | 't' | 'd' | '(' | '{' => 8
+        _ => 4
+    }
+}
+
+priv fn pad(mut out: std.bytes.Bytes, to: u64) { while out.len() % to != 0 { out.push_byte(0) } }
+
+priv fn put_text(mut out: std.bytes.Bytes, text: str) {
+    pad(mut out, 4)
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+    out.push_byte(0)
+}
+
+priv fn put_type(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte(text.len().to_u8())
+    out.push_str(text)
+    out.push_byte(0)
+}
+
+priv fn put(mut out: std.bytes.Bytes, v: Value) {
+    match v {
+        .Byte(b) => out.push_byte(b)
+        .Flag(b) => {
+            pad(mut out, 4)
+            out.push_u32_le(if b { 1 } else { 0 })
+        }
+        .Int(n) => {
+            pad(mut out, 4)
+            out.push_u32_le(n.to_u32())
+        }
+        .Uint(n) => {
+            pad(mut out, 4)
+            out.push_u32_le(n)
+        }
+        .Long(n) => {
+            pad(mut out, 8)
+            out.push_u64_le(n)
+        }
+        .Text(s) | .Path(s) => put_text(mut out, s)
+        .Type(s) => put_type(mut out, s)
+        .Any(inside) => {
+            put_type(mut out, types_of(inside))
+            for item in inside { put(mut out, item) }
+        }
+        .Group { items, .. } => {
+            pad(mut out, 8)
+            for item in items { put(mut out, item) }
+        }
+        .List { of, items } => {
+            pad(mut out, 4)
+            let length_at = out.len()
+            out.push_u32_le(0)
+            pad(mut out, alignment(of.byte(0)))
+            let start = out.len()
+            for item in items { put(mut out, item) }
+            let length = (out.len() - start).to_u32()
+            let place = out.slice_mut(length_at, length_at + 4)
+            for i in 0..4u64 { place[i] = (length >> (8 * i).to_u32()).to_u8() }
+        }
+    }
+}
+
+/// Bytes being read. Everything in them comes from another program, so every step checks its limits.
+priv struct Reader { at: u64 = 0 }
+
+priv fn malformed() -> Error { Error { message: "The desktop bus sent a message that cannot be read." } }
+
+priv fn Reader.skip(mut r: Reader, from: [u8], count: u64) -> u64 fails { Error } {
+    let start = r.at
+    if count > from.len || start > from.len - count { fail malformed() }
+    r.at = start + count
+    start
+}
+
+priv fn Reader.align(mut r: Reader, to: u64) { r.at = (r.at + to - 1) / to * to }
+
+/// The whole number of `size` bytes that comes next.
+priv fn Reader.number(mut r: Reader, from: [u8], size: u64) -> u64 fails { Error } {
+    r.align(size)
+    let start = r.skip(from, size)?
+    let n: u64 = 0
+    for i in 0..size { n = n | (from[start + i].to_u64() << (8 * i)) }
+    n
+}
+
+priv fn Reader.text(mut r: Reader, from: [u8], length: u64) -> str fails { Error } {
+    let start = r.skip(from, length)?
+    let _ = r.skip(from, 1)?
+    std.text.from_utf8_slice(from[start..start + length]) catch { _ => fail malformed() }
+}
+
+/// Where the type that starts at `start` ends.
+priv fn type_end(types: str, start: u64) -> u64 fails { Error } {
+    let at = start
+    while at < types.len() && types.byte(at) == 'a' { at += 1 }
+    if at >= types.len() { fail malformed() }
+    if types.byte(at) != '(' && types.byte(at) != '{' { return at + 1 }
+    let depth: u64 = 0
+    while at < types.len() {
+        match types.byte(at) {
+            '(' | '{' => depth += 1
+            ')' | '}' => {
+                depth -= 1
+                if depth == 0 { return at + 1 }
+            }
+            _ => ()
+        }
+        at += 1
+    }
+    fail malformed()
+}
+
+/// Reads one value for each type in `types`.
+priv fn Reader.values(mut r: Reader, from: [u8], types: str, depth: u64) -> Vec<Value> fails { Error } {
+    if depth > 32 { fail malformed() }
+    let all: Vec<Value> = []
+    let at: u64 = 0
+    while at < types.len() {
+        let end = type_end(types, at)?
+        all.push(r.value(from, types[at..end], depth)?)
+        at = end
+    }
+    all
+}
+
+priv fn Reader.value(mut r: Reader, from: [u8], kind: str, depth: u64) -> Value fails { Error } {
+    match kind.byte(0) {
+        'y' => .Byte(r.number(from, 1)?.to_u8())
+        'b' => .Flag(r.number(from, 4)? != 0)
+        'n' | 'q' => .Uint(r.number(from, 2)?.to_u32())
+        'i' => .Int(r.number(from, 4)?.to_u32().to_i32())
+        'u' | 'h' => .Uint(r.number(from, 4)?.to_u32())
+        'x' | 't' | 'd' => .Long(r.number(from, 8)?)
+        's' | 'o' => {
+            let length = r.number(from, 4)?
+            let text = r.text(from, length)?
+            if kind == "o" { .Path(text) } else { .Text(text) }
+        }
+        'g' => {
+            let length = r.number(from, 1)?
+            .Type(r.text(from, length)?)
+        }
+        'v' => {
+            let length = r.number(from, 1)?
+            let inner = r.text(from, length)?
+            let inside = r.values(from, inner, depth + 1)?
+            if inside.len() != 1 { fail malformed() }
+            .Any(inside)
+        }
+        '(' => {
+            r.align(8)
+            .Group { pair: false, items: r.values(from, kind[1..kind.len() - 1], depth + 1)? }
+        }
+        '{' => {
+            r.align(8)
+            let items = r.values(from, kind[1..kind.len() - 1], depth + 1)?
+            if items.len() != 2 { fail malformed() }
+            .Group { pair: true, items }
+        }
+        'a' => {
+            let length = r.number(from, 4)?
+            let of = kind[1..kind.len()].clone()
+            r.align(alignment(of.byte(0)))
+            if length > from.len || r.at > from.len - length { fail malformed() }
+            let end = r.at + length
+            let items: Vec<Value> = []
+            while r.at < end {
+                let before = r.at
+                items.push(r.value(from[0..end], of, depth + 1)?)
+                if r.at == before { fail malformed() }
+            }
+            .List { of, items }
+        }
+        _ => fail malformed()
+    }
+}
+
+@derive(Copy, Eq)
+enum Kind { Call, Answer, Refusal, Signal, Other }
+
+/// One message with the parts of its header that Mluva uses.
+struct Message {
+    kind: Kind
+    /// The number of the call that this answers.
+    answers: u32 = 0
+    path: str = ""
+    interface: str = ""
+    member: str = ""
+    /// The bus's name for why a call was refused.
+    refusal: str = ""
+    sender: str = ""
+    body: Vec<Value> = []
+}
+
+/// A method call as bytes. `start_service` lets the bus start a program that is not running yet.
+priv fn call_bytes(serial: u32, to: str, path: str, interface: str, member: str, body: [Value], start_service: bool) -> std.bytes.Bytes {
+    let inside = std.bytes.Bytes.new()
+    for v in body { put(mut inside, v) }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(['l', 1, if start_service { 0 } else { 2 }, 1])
+    out.push_u32_le(inside.len().to_u32())
+    out.push_u32_le(serial)
+    let headers: Vec<Value> = []
+    for (code, value) in [(1u8, Value.Path(path.clone())), (2, .Text(interface.clone())), (3, .Text(member.clone())), (6, .Text(to.clone())), (8, .Type(types_of(body)))] {
+        headers.push(.Group { pair: false, items: [.Byte(code), .Any([value.clone()])] })
+    }
+    put(mut out, .List { of: "(yv)", items: headers })
+    pad(mut out, 8)
+    out.push_bytes(inside.view_of())
+    out
+}
+
+/// How long the message at the start of `from` is, once its fixed part is there.
+priv fn message_length(from: [u8]) -> Option<u64> fails { Error } {
+    if from.len < 16 { return .None }
+    if from[0] != 'l' { fail malformed() }
+    let r = Reader { at: 4 }
+    let body = r.number(from, 4)?
+    r.at = 12
+    let headers = r.number(from, 4)?
+    // The bus itself allows 128 MiB; nothing Mluva asks for comes near this.
+    if body + headers > 16_777_216 { fail malformed() }
+    .Some(16 + (headers + 7) / 8 * 8 + body)
+}
+
+/// Reads one whole message.
+priv fn message_from(bytes: [u8]) -> Message fails { Error } {
+    let kind: Kind = match bytes[1] { 1 => .Call, 2 => .Answer, 3 => .Refusal, 4 => .Signal, _ => .Other }
+    let message = Message { kind }
+    let r = Reader { at: 12 }
+    let types = ""
+    if r.value(bytes, "a(yv)", 0)? is .List { items, .. } {
+        for item in items {
+            if item is .Group { items: field, .. } {
+                if field[0] is .Byte(code) && field[1] is .Any(inside) {
+                    match inside[0] {
+                        .Uint(n) => if code == 5 { message.answers = n }
+                        .Type(s) => if code == 8 { types = s.clone() }
+                        .Text(s) | .Path(s) => match code {
+                            1 => message.path = s.clone()
+                            2 => message.interface = s.clone()
+                            3 => message.member = s.clone()
+                            4 => message.refusal = s.clone()
+                            7 => message.sender = s.clone()
+                            _ => ()
+                        }
+                        _ => ()
+                    }
+                }
+            }
+        }
+    }
+    r.align(8)
+    message.body = r.values(bytes, types, 0)?
+    message
+}

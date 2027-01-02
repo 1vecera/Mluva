@@ -1,0 +1,277 @@
+/// What each service wants with a finished recording, and what it answers.
+namespace speech
+
+priv const SCRIBE_ENDPOINT: str = "https://api.elevenlabs.io/v1/speech-to-text"
+priv const XAI_ENDPOINT: str = "https://api.x.ai/v1/stt"
+priv const MISTRAL_ENDPOINT: str = "https://api.mistral.ai/v1/audio/transcriptions"
+priv const MICROSOFT_MODEL: str = "MAI-Transcribe-2"
+priv const XAI_MODEL: str = "grok-voice-transcribe-2.0"
+priv const MISTRAL_MODEL: str = "voxtral-small-transcribe-3"
+priv const SERVER_LIMIT: u64 = 2_000_000
+priv const NO_SERVER: str = "Could not connect to the configured provider."
+
+/// One upload and the sentences for what can go wrong with it.
+priv struct Upload {
+    address: str
+    /// The header line that carries the key; empty without one.
+    key: str
+    fields: Vec<(str, str)>
+    file_field: str = "file"
+    limit: u64 = 8_000_000
+    /// Whether a full service is asked again after a short wait.
+    patient: bool = false
+    unreachable: str
+    /// For an answer that cannot be read.
+    invalid: str
+}
+
+priv fn cloud_upload(name: str, address: str, key: str, move fields: Vec<(str, str)>) -> Upload {
+    Upload {
+        address: address.clone(), key: key.clone(), fields
+        unreachable: "$name transcription could not reach the service."
+        invalid: "$name returned an invalid transcription response."
+    }
+}
+
+/// The address to use instead of the service's own. A stand-in for the live service is asked at the same place over HTTP.
+priv fn batch_address(given: str, own: str) -> str {
+    if given.is_empty() { return own.clone() }
+    if given.starts_with("ws") { "http${given[2..given.len()]}" } else { given.clone() }
+}
+
+/// Azure region names are lowercase letters and digits. The value becomes part of a host name, so
+/// anything else is refused rather than escaped.
+priv fn azure_region(place: str) -> str fails { Error } {
+    if place.is_empty() {
+        fail Error { message: "Enter your Azure Speech region in Settings → Providers, or set AZURE_SPEECH_REGION in Mluva's launch environment." }
+    }
+    let valid = place.len() >= 3 && place.len() <= 30
+    for i in 0..place.len() {
+        valid = valid && (std.text.is_ascii_lower(place.byte(i)) || std.text.is_ascii_digit(place.byte(i)))
+    }
+    if !valid { fail Error { message: "The Azure Speech region must be a name such as swedencentral." } }
+    place.clone()
+}
+
+priv fn microsoft_endpoint(place: str) -> str fails { Error } {
+    "https://${azure_region(place)?}.api.cognitive.microsoft.com/speechtotext/transcriptions:transcribe?api-version=2025-10-15"
+}
+
+/// The address of the person's own server, without a slash at the end.
+priv fn server_address(address: str) -> str fails { Error } {
+    let url = std.url.parse(address) catch {
+        std.Malformed { .. } => fail Error { message: "Provider URL must be a plain HTTP(S) base URL" }
+    }
+    if trim(address) != address || !header_text(address) || url.scheme.is_empty() {
+        fail Error { message: "Provider URL must be a plain HTTP(S) base URL" }
+    }
+    if !allowed_address(address) || !(url.query ?? "").is_empty() || !(url.fragment ?? "").is_empty() {
+        fail Error { message: "Use HTTPS (or loopback HTTP) without credentials, query parameters or fragments" }
+    }
+    let end = address.len()
+    while address.byte(end - 1) == '/' { end -= 1 }
+    address[0..end].clone()
+}
+
+/// The line that carries the key of the person's own server; empty without a key.
+priv fn server_key(key: str) -> str { if key.is_empty() { "" } else { "Authorization: Bearer $key" } }
+
+/// The sentence for a cloud service without a key.
+priv fn missing_key(provider: str) -> str {
+    match provider {
+        "microsoft" => "A Microsoft Azure Speech key is required."
+        "xai" => "An xAI API key is required."
+        "mistral" => "A Mistral API key is required."
+        _ => "An ElevenLabs API key is required."
+    }
+}
+
+priv fn upload(s: Setup, key: str) -> Upload fails { Error } {
+    if key.is_empty() && s.provider != "litellm" { fail Error { message: missing_key(s.provider) } }
+    let detect = s.language == "auto"
+    let iso = iso_code(s.language)
+    match s.provider {
+        "microsoft" => {
+            let own = if s.endpoint.is_empty() { microsoft_endpoint(s.azure_region)? } else { "" }
+            let locales = if detect { "" } else { ",\"locales\":[${std.json.encode(iso)}]" }
+            let style = "{\"transcribeStyle\":\"verbatim\",\"timestamps\":\"word\"}"
+            let definition = "{\"enhancedMode\":{\"enabled\":true,\"model\":\"$MICROSOFT_MODEL\",\"modelOptions\":$style}$locales}"
+            Upload {
+                file_field: "audio", patient: true
+                ..cloud_upload("Microsoft", batch_address(s.endpoint, own), "Ocp-Apim-Subscription-Key: $key", [("definition", definition)])
+            }
+        }
+        "xai" => {
+            let fields: Vec<(str, str)> = [("model", XAI_MODEL.clone())]
+            // xAI formats numbers and dates only when it knows the language.
+            if !detect {
+                fields.push(("language", iso))
+                fields.push(("format", "true"))
+            }
+            cloud_upload("xAI", batch_address(s.endpoint, XAI_ENDPOINT), "Authorization: Bearer $key", fields)
+        }
+        "mistral" => {
+            let fields: Vec<(str, str)> = [("model", MISTRAL_MODEL.clone())]
+            if !detect { fields.push(("language", iso)) }
+            Upload {
+                patient: true
+                ..cloud_upload("Mistral", batch_address(s.endpoint, MISTRAL_ENDPOINT), "Authorization: Bearer $key", fields)
+            }
+        }
+        "litellm" => {
+            let base = server_address(s.endpoint)?
+            let chosen = s.remote_model.clone() ?? ""
+            let model = if chosen.is_empty() { s.model.clone() } else { chosen }
+            if model.is_empty() { fail Error { message: "Choose a LiteLLM model in Settings → Providers." } }
+            let fields: Vec<(str, str)> = [("model", model), ("response_format", "json")]
+            if !detect { fields.push(("language", iso)) }
+            Upload {
+                address: "$base/audio/transcriptions", key: server_key(key), fields, limit: SERVER_LIMIT
+                unreachable: NO_SERVER.clone()
+                invalid: "The provider did not return a complete transcript."
+            }
+        }
+        _ => {
+            let fields: Vec<(str, str)> = [
+                ("model_id", s.model.clone()), ("timestamps_granularity", "word"), ("tag_audio_events", "false"), ("diarize", "false"),
+            ]
+            if !detect { fields.push(("language_code", s.language.clone())) }
+            // Word times make a long recording's answer large; the limit only stops a runaway server.
+            Upload {
+                limit: 256_000_000
+                ..cloud_upload("ElevenLabs", batch_address(s.endpoint, SCRIBE_ENDPOINT), "xi-api-key: $key", fields)
+            }
+        }
+    }
+}
+
+/// The sentence for an answer that is not a success. The service's own text is never repeated.
+priv fn refusal(provider: str, status: i32) -> str {
+    match provider {
+        "microsoft" => match status {
+            401 | 403 => "Microsoft rejected the Azure Speech key or region."
+            429 => "Microsoft Azure Speech is rate limited. The free tier allows one request at a time; try again shortly."
+            _ => "Microsoft transcription failed with HTTP $status."
+        }
+        "xai" => match status {
+            401 | 403 => "xAI rejected the API key."
+            429 => "xAI transcription is rate limited. Try again shortly."
+            _ => "xAI transcription failed with HTTP $status."
+        }
+        "mistral" => match status {
+            401 | 403 => "Mistral rejected the API key."
+            429 => "Mistral transcription is rate limited. The entry tier allows only short bursts; try again shortly."
+            _ => "Mistral transcription failed with HTTP $status."
+        }
+        "litellm" => "Provider request failed (HTTP $status). Check model and credentials."
+        _ => "ElevenLabs transcription failed with HTTP $status."
+    }
+}
+
+/// Uploads a recording and reads what the service heard. `stop` ends it from another thread.
+priv fn recognise(s: Setup, key: str, pcm: [u8], stop: std.sync.Atomic<bool>) -> Heard needs { Socket, std.sys.Clock } fails { Error } {
+    let u = upload(s, key)?
+    let sound = wav(pcm)
+    // A name taken from the sound itself cannot also stand inside it.
+    let mark = std.enc.hex_str(std.crypto.sha256(sound)[0..16])
+    let boundary = if s.provider == "litellm" { "mluva-$mark" } else { "MluvaBoundary$mark" }
+    let headers: Vec<str> = ["Content-Type: multipart/form-data; boundary=$boundary", "User-Agent: ${user_agent()}"]
+    if !u.key.is_empty() { headers.push(u.key.clone()) }
+    if s.provider == "litellm" { headers.push("Accept: application/json") }
+    let request = Request { address: u.address.clone(), headers, body: form_body(u.fields, u.file_field, sound, boundary), limit: u.limit }
+    let reply = if u.patient { patient_exchange(request, stop) } else { exchange(request, stop) }
+    match reply {
+        .Stopped => fail Error { message: if s.provider == "litellm" { "Request cancelled." } else { u.unreachable.clone() } }
+        .Unreachable => fail Error { message: u.unreachable.clone() }
+        .Answer { status, body, .. } => {
+            if status < 200 || status > 299 { fail Error { message: refusal(s.provider, status) } }
+            // The person's own server gets one sentence for every answer that cannot be used.
+            let .Some(bytes) = body else { fail Error { message: if s.provider == "litellm" { u.invalid.clone() } else { u.unreachable.clone() } } }
+            let payload = std.json.Value.parse_bytes(bytes) catch { std.json.Bad { .. } => fail Error { message: u.invalid.clone() } }
+            heard(s.provider, s.language, payload) ?? fail Error { message: u.invalid.clone() }
+        }
+    }
+}
+
+/// Reads a service's answer; `.None` when it lacks what it must have. Empty text is a recording without speech.
+priv fn heard(provider: str, language: str, payload: std.json.Value) -> Option<Heard> {
+    if provider == "microsoft" { return microsoft_heard(language, payload) }
+    let .Some(text) = text_field(payload, "text") else { return .None }
+    match provider {
+        "litellm" => .Some(Heard { text, language: language.clone() })
+        "xai" | "mistral" => .Some(Heard { text: trim(text).to_owned(), language: heard_language(language, text_field(payload, "language")) })
+        _ => {
+            let .Some(spoken) = text_field(payload, "language_code") else { return .None }
+            .Some(Heard { text: trim(text).to_owned(), language: spoken, id: text_field(payload, "transcription_id"), words: scribe_words(payload) })
+        }
+    }
+}
+
+/// The chosen language, or with automatic detection what the service named; `und` when it named none.
+priv fn heard_language(chosen: str, named: Option<str>) -> str {
+    if chosen != "auto" { return chosen.clone() }
+    let .Some(locale) = named else { return "und" }
+    code_for_locale(locale) ?? "und"
+}
+
+/// Joins the text of all channels with spaces; the language is the first one a phrase names.
+priv fn microsoft_heard(language: str, payload: std.json.Value) -> Option<Heard> {
+    let .Some(channels) = payload.get_view("combinedPhrases") else { return .None }
+    if !channels.is_array() { return .None }
+    let text = ""
+    for i in 0..channels.len() {
+        let .Some(channel) = channels.at_view(i) else { return .None }
+        let .Some(part) = text_field(channel, "text") else { return .None }
+        append_segment(mut text, part)
+    }
+    let locale: Option<str> = .None
+    if payload.get_view("phrases") is .Some(phrases) && phrases.is_array() {
+        for i in 0..phrases.len() {
+            if locale.is_some() { break }
+            if phrases.at_view(i) is .Some(phrase) { locale = text_field(phrase, "locale") }
+        }
+    }
+    .Some(Heard { text, language: heard_language(language, locale), words: microsoft_words(payload) })
+}
+
+/// The times of Scribe's words, without its spaces and sounds.
+priv fn scribe_words(payload: std.json.Value) -> Vec<TimedWord> {
+    let out: Vec<TimedWord> = []
+    let .Some(all) = payload.get_view("words") else { return out }
+    for i in 0..all.len() {
+        let .Some(w) = all.at_view(i) else { continue }
+        if text_field(w, "type") != .Some("word") { continue }
+        let .Some(text) = text_field(w, "text") else { continue }
+        let .Some(start) = number_field(w, "start") else { continue }
+        if trim(text).is_empty() { continue }
+        let from = milliseconds_of(start * 1000.0)
+        out.push(TimedWord { text: trim(text).to_owned(), from_ms: from, to_ms: std.num.max(from, milliseconds_of((number_field(w, "end") ?? start) * 1000.0)) })
+    }
+    out
+}
+
+/// The times of Microsoft's words. One it cannot place makes all of them useless, because the text would have a gap.
+priv fn microsoft_words(payload: std.json.Value) -> Vec<TimedWord> {
+    let out: Vec<TimedWord> = []
+    let .Some(phrases) = payload.get_view("phrases") else { return out }
+    for i in 0..phrases.len() {
+        let .Some(phrase) = phrases.at_view(i) else { return [] }
+        let .Some(all) = phrase.get_view("words") else { return [] }
+        for k in 0..all.len() {
+            let .Some(w) = all.at_view(k) else { return [] }
+            let .Some(text) = text_field(w, "text") else { return [] }
+            let .Some(start) = number_field(w, "offsetMilliseconds") else { return [] }
+            let .Some(length) = number_field(w, "durationMilliseconds") else { return [] }
+            if trim(text).is_empty() || start < 0.0 || length < 0.0 { return [] }
+            out.push(TimedWord { text: trim(text).to_owned(), from_ms: milliseconds_of(start), to_ms: milliseconds_of(start + length) })
+        }
+    }
+    out
+}
+
+priv fn number_field(v: std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(n) { n.as_f64() } else { .None }
+}
+
+/// Rounded, and never before the recording began or beyond a day of it.
+priv fn milliseconds_of(value: f64) -> u64 { std.f64.clamp(value + 0.5, 0.0, 86_400_000.0).to_u64() }

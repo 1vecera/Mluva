@@ -1,0 +1,84 @@
+/// Markdown styling against the released positions, the blocks drawn from it, and the note file.
+namespace words
+
+priv fn style_named(name: str) -> MarkdownStyle {
+    match name {
+        "syntax" => .Syntax
+        "quote" => .Quote
+        "list" => .List
+        "code" => .Code
+        "strong" => .Strong
+        "em" => .Em
+        _ => .Heading { level: (name.byte(1) - '0').to_u64() }
+    }
+}
+
+priv fn raw_spans(value: std.json.Value) -> Vec<MarkdownSpan> {
+    elements(value).map({ span => MarkdownSpan { start: number(span, "start"), end: number(span, "end"), style: style_named(text(span, "style")) } })
+}
+
+test "markup, styles and the visible text" {
+    provide { std.sys.Host } {
+        let tally = Tally { name: "markdown" }
+        for item in cases("markdown-cases.json")? {
+            let source = text(item, "source")
+            let spans = markdown_spans(source)
+            let visible = visible_markdown(source, spans)
+            check(mut tally, source, std.text.show(spans), std.text.show(raw_spans(member(item, "spans"))))
+            check(mut tally, source, visible.text, text(item, "visible"))
+            check(mut tally, source, std.text.show(visible.styles), std.text.show(raw_spans(member(item, "styles"))))
+            check(mut tally, source, std.text.show(needs_character_wrapping(source)), std.text.show(flag(item, "wrap")))
+            assert markdown_blocks(source).all({ block => block.runs.all({ run => !run.text.is_empty() }) || block.kind is .Code { .. } })
+        }
+        assert tally.failed == 0
+    }
+}
+
+test "a document full of markers stays bounded" {
+    let source = std.text.repeat("* ** _ __ *** ____ ` `` \\* ", 10_000)
+    let spans = markdown_spans(source)
+    let visible = visible_markdown(source, spans)
+    let count = std.text.char_count(visible.text)
+    assert spans.len() <= std.text.char_count(source) && count <= std.text.char_count(source)
+    assert visible.styles.all({ span => span.end <= count })
+    assert !needs_character_wrapping(source)
+    assert needs_character_wrapping(std.text.repeat("x", 250_000))
+}
+
+priv fn plain(text: str) -> InlineRun { InlineRun { text: text.clone() } }
+
+test "a document becomes blocks to draw" {
+    let source = "# Plan **A**\n\nFirst *line*\nsecond `x`\n> quoted\n> more\n  2. see [the site](https://example.com/_a_)\n- \\[not](a link)\n```rust\nlet a = 1;\n```\n~~~ Mermaid\ngraph TD\n~~~\n```mermaid\nopen"
+    let want: Vec<Block> = [
+        Block { kind: .Heading { level: 1 }, runs: [plain("Plan "), InlineRun { text: "A", strong: true }] }
+        Block { kind: .Paragraph, runs: [plain("First "), InlineRun { text: "line", em: true }, plain("\nsecond "), InlineRun { text: "x", code: true }] }
+        Block { kind: .Quote, runs: [plain("quoted\nmore")] }
+        Block { kind: .ListItem { indent: 2, marker: "2." }, runs: [plain("see "), InlineRun { text: "the site", link: "https://example.com/_a_" }] }
+        Block { kind: .ListItem { indent: 0, marker: "-" }, runs: [plain("[not](a link)")] }
+        Block { kind: .Code { language: "rust" }, runs: [InlineRun { text: "let a = 1;\n", code: true }] }
+        Block { kind: .Mermaid, runs: [InlineRun { text: "graph TD\n", code: true }] }
+        Block { kind: .Code { language: "mermaid" }, runs: [InlineRun { text: "open", code: true }] }
+    ]
+    let got = markdown_blocks(source)
+    assert got.len() == want.len()
+    for at in 0..want.len() { assert got[at] == want[at] }
+}
+
+test "the text of an exported note" {
+    let note = Note {
+        identifier: "n1", title: .Some("Two\nlines"), text: "Working", raw_text: "raw",
+        recordings: [NoteRecording { identifier: "r2", raw_text: "more" }], replies: ["Reply"],
+        screenshots: [
+            NoteScreenshot { identifier: "late", created_at: "2026-10-01T12:00:09Z" }
+            NoteScreenshot {
+                identifier: "early", created_at: "2026-10-01T12:00:00Z", captured_after_seconds: .Some(1.5), recording: .Some("n1"),
+                saved_at: .Some("2026-10-01T12:00:02.250Z"), capture_narration: .Some("one\ntwo"), save_narration: .Some(" ")
+            }
+        ]
+        annotations: [NoteAnnotation { identifier: "a1", created_at: "2026-10-01", summary: .Some("Marked\n\n"), keyframes: ["1.png"] }]
+    }
+    let got = note_markdown(note)
+    assert got.starts_with("# Two lines\n\nNote: `n1`\n\n## Dictation\n\nWorking\n\n## Screenshots and narration\n\nTimes use UTC")
+    assert got.contains("no recording offset.\n\n### Screenshot 1\n\n> Screenshot 1 taken at +1.50 s (2026-10-01T12:00:00Z).\n\nRecording: `n1`\n\nSaved in editor: at +3.75 s (2026-10-01T12:00:02.250Z)\n\nEditor closed: Not observed.\n\nSpeech visible at capture:\n\n> one\n> two\n\n![Screenshot 1](../screenshots/early.png)\n\n### Screenshot 2\n\n> Screenshot 2 taken at 2026-10-01T12:00:09Z.\n\nSaved in editor: No editor save observed; the captured image is retained.\n")
+    assert got.ends_with("start.\n\n### Annotation 1\n\nMarked\n\n![Keyframe 1](../annotations/a1/1.png)\n\n## Original recognition\n\nraw\n\n### Recording `r2`\n\nmore\n\n## Saved reply\n\nReply\n")
+}

@@ -1,0 +1,155 @@
+/// Live sessions of all four services against `tests/fake_live.py`, used as the recorder uses them.
+namespace speech
+
+priv const LIVE_KEY: str = "synthetic-private-key"
+
+/// What a dictation came to: its text or the sentence of its failure, and the previews on the way.
+priv struct Outcome { text: str, previews: Vec<str>, seen: std.json.Value }
+
+/// The script's steps for messages the service sends.
+priv fn sends(messages: [str]) -> str {
+    let steps: Vec<str> = []
+    for m in messages { steps.push("{\"send\":${std.json.encode(m)}}") }
+    std.text.join(steps, ",")
+}
+
+/// Takes every event there is, like the recorder.
+priv fn take_all(mut s: Session, mut words: Transcript, mut previews: Vec<str>, wait_ms: u64) needs { Socket } fails { Error } {
+    let wait = wait_ms
+    while s.poll(wait) is .Some(event) {
+        if event is .Failed(message) { fail Error { message: message.clone() } }
+        words.apply(event)
+        previews.push(words.text())
+        wait = 0
+    }
+}
+
+priv fn spoken_live(s: Setup, bytes: u64, mut previews: Vec<str>) -> str needs { Socket } fails { Error } {
+    let session = listen(s)?
+    defer session.close()
+    let words = Transcript.new()
+    session.send(Vec.filled(bytes, 7u8), false)?
+    take_all(mut session, mut words, mut previews, 200)?
+    session.send([], true)?
+    let deadline = std.perf.now_ns() + 5_000_000_000
+    while !session.settled() {
+        if std.perf.now_ns() > deadline { fail Error { message: "late" } }
+        take_all(mut session, mut words, mut previews, 100)?
+    }
+    words.text()
+}
+
+priv fn dictated(provider: str, steps: str, bytes: u64) -> Outcome needs { Socket, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
+    let service = start_program("fake_live.py", "[$steps]", [])?
+    defer Service.stop(move service)
+    let previews: Vec<str> = []
+    let s = Setup { provider: provider.clone(), language: "ces", endpoint: service.address.clone(), key: .Ok(LIVE_KEY.clone()) }
+    let text = spoken_live(s, bytes, mut previews) catch { Error { message } => message }
+    assert !text.contains(LIVE_KEY) && !text.contains("private")
+    Outcome { text, previews, seen: Service.request(mut service)? }
+}
+
+priv fn seen_text(o: Outcome, at: u64) -> str fails { std.NotFound } {
+    text_field(o.seen.get("messages")?.at_view(at) ?? fail std.NotFound {}, "text") ?? ""
+}
+
+priv fn seen_header(o: Outcome, name: str) -> str fails { std.NotFound } { text_field(o.seen.get("headers")?, name) ?? "" }
+
+priv fn usp(path: str, body: str) -> str { "Path: $path\r\nContent-Type: application/json\r\n\r\n$body" }
+
+priv fn phrase(text: str, at: u64) -> str { usp("speech.phrase", "{\"RecognitionStatus\":\"Success\",\"DisplayText\":\"$text\",\"Offset\":$at}") }
+
+priv fn part(text: str, done: bool) -> str { "{\"type\":\"transcript.partial\",\"text\":\"$text\",\"is_final\":$done,\"start\":0.5}" }
+
+priv fn piece(text: str) -> str { "{\"type\":\"transcription.text.delta\",\"text\":\"$text\"}" }
+
+priv fn closed(name: str) -> str { "The $name realtime connection closed before transcription completed." }
+
+priv const READY_XAI: str = r#"{"type":"transcript.created"}"#
+priv const READY_MISTRAL: str = r#"{"type":"session.created"}"#
+priv const READY_SCRIBE: str = r#"{"message_type":"session_started","session_id":"fake"}"#
+priv const END_XAI: str = r#"{"until":"{\"type\":\"audio.done\"}"}"#
+priv const END_MISTRAL: str = r#"{"until":"{\"type\":\"input_audio.end\"}"}"#
+priv const END_MICROSOFT: str = r#"{"until":"audio/x-wav\r\n"}"#
+
+test "Microsoft: words while speaking, then the joined phrases" {
+    provide { std.sys.Host, Socket } {
+        let o = dictated("microsoft", "${sends([usp("speech.hypothesis", r#"{"Text":"dobrý"}"#)])},{\"ping\":true},$END_MICROSOFT,${sends([
+            phrase("Dobrý den.", 5), phrase("Dobrý den.", 5), usp("speech.hypothesis", r#"{"Text":"mumble"}"#)
+            usp("speech.phrase", r#"{"RecognitionStatus":"NoMatch"}"#), phrase("Ahoj.", 9)
+            usp("speech.phrase", r#"{"RecognitionStatus":"EndOfDictation"}"#), usp("turn.end", "{}"),
+        ])},{\"close\":true}", 3_200)?
+        assert o.text == "Dobrý den. Ahoj."
+        assert o.previews[0] == "dobrý" && o.previews.contains("Dobrý den. mumble")
+        assert seen_header(o, "ocp-apim-subscription-key")? == LIVE_KEY
+        assert seen_header(o, "x-connectionid")?.len() == 32
+        assert o.seen.get("pong")?.as_bool() == .Some(true)
+        assert seen_text(o, 0)?.starts_with("Path: speech.config\r\nX-RequestId: ${seen_header(o, "x-connectionid")?}\r\n")
+        // Two setup messages, the WAV header, the sound and the empty end.
+        assert o.seen.get("messages")?.len() == 5
+    }
+}
+
+test "xAI: finished segments arrive twice and count once" {
+    provide { std.sys.Host, Socket } {
+        let o = dictated("xai", "${sends([READY_XAI, part("Hello", false)])},{\"binary\":\"ignored\"},$END_XAI,${sends([part("Hello there.", true), part("Hello there.", true)])},{\"split\":\"{\\\"type\\\":\\\"transcript.done\\\"}\"}", 3_200)?
+        assert o.text == "Hello there."
+        assert o.previews[0] == "Hello"
+        assert seen_header(o, "authorization")? == "Bearer $LIVE_KEY"
+        assert text_field(o.seen, "path") == .Some("/realtime?model=grok-voice-transcribe-2.0&encoding=pcm&sample_rate=16000&interim_results=true&language=cs")
+        let messages = o.seen.get("messages")?
+        let sound = messages.at_view(0) ?? fail std.NotFound {}
+        assert (text_field(sound, "hex") ?? "").len() == 6_400
+    }
+}
+
+test "Mistral: pieces are shown and only the complete text counts" {
+    provide { std.sys.Host, Socket } {
+        let o = dictated("mistral", "${sends([READY_MISTRAL, piece("Dobry"), piece(" den")])},$END_MISTRAL,${sends([r#"{"type":"transcription.done","text":"Dobrý den.","usage":{}}"#])},{\"close\":true}", 3_200)?
+        assert o.text == "Dobrý den."
+        assert o.previews[0] == "Dobry" && o.previews[1] == "Dobry den"
+        assert seen_header(o, "authorization")? == "Bearer $LIVE_KEY"
+        assert seen_text(o, 0)?.contains("session.update") && seen_text(o, 1)?.contains("input_audio.append")
+    }
+}
+
+test "ElevenLabs: a service that closes after its answer does not hold the recorder" {
+    provide { std.sys.Host, Socket } {
+        let o = dictated("elevenlabs", "${sends([READY_SCRIBE, r#"{"message_type":"partial_transcript","text":"dob"}"#])},{\"until\":\"\\\"commit\\\":true}\"},{\"split\":\"{\\\"message_type\\\":\\\"committed_transcript\\\",\\\"text\\\":\\\"Dobrý den.\\\"}\"},{\"close\":true}", 3_200)?
+        assert o.text == "Dobrý den." && o.previews[0] == "dob"
+        assert seen_header(o, "xi-api-key")? == LIVE_KEY
+    }
+}
+
+test "a stream that ends too soon is a failure" {
+    provide { std.sys.Host, Socket } {
+        for ending in ["{\"close\":true}", "{\"cut\":true}"] {
+            assert dictated("microsoft", "$END_MICROSOFT,$ending", 3_200)?.text == closed("Microsoft")
+            assert dictated("xai", "${sends([READY_XAI])},$END_XAI,$ending", 3_200)?.text == closed("xAI")
+            assert dictated("mistral", "${sends([READY_MISTRAL])},$END_MISTRAL,$ending", 3_200)?.text == closed("Mistral")
+        }
+        assert dictated("xai", "${sends([READY_XAI, r#"{"type":"transcript.done"}"#])}", 3_200)?.text == "xAI ended the realtime stream before recording stopped."
+        assert dictated("mistral", "${sends([READY_MISTRAL])},$END_MISTRAL,${sends([r#"{"type":"transcription.done","text":""}"#])}", 32_000)?.text
+            == "Mistral returned no realtime text for the recording."
+    }
+}
+
+test "a stream that never becomes ready is a failure" {
+    provide { std.sys.Host, Socket } {
+        assert dictated("xai", sends([r#"{"type":"error","message":"private"}"#]), 2)?.text == "xAI realtime transcription reported an error."
+        assert dictated("mistral", sends([r#"{"type":"transcription.text.delta","text":"x"}"#]), 2)?.text == "Mistral did not confirm that realtime transcription was ready."
+        assert dictated("mistral", "{\"close\":true}", 2)?.text == "Mistral did not confirm that realtime transcription was ready."
+        assert dictated("xai", sends(["not json"]), 2)?.text == "xAI returned an invalid realtime transcription event."
+    }
+}
+
+test "a refused connection is explained without the service's words" {
+    provide { std.sys.Host, Socket } {
+        for (provider, name) in [("microsoft", "Microsoft"), ("xai", "xAI"), ("mistral", "Mistral")] {
+            assert dictated(provider, "{\"refuse\":401}", 2)?.text == "$name rejected the credentials for realtime transcription."
+            assert dictated(provider, "{\"refuse\":429}", 2)?.text == "$name realtime transcription is rate limited or already in use. Try again shortly."
+            assert dictated(provider, "{\"refuse\":500}", 2)?.text == "$name realtime transcription could not reach the service."
+        }
+        assert dictated("elevenlabs", "{\"refuse\":401}", 2)?.text == "ElevenLabs realtime transcription could not reach the service."
+    }
+}

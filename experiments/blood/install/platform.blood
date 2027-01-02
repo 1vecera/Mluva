@@ -1,0 +1,101 @@
+/// What differs between systems: the desktop's files and the programs that read them. Written for Linux;
+/// a Mac would get an application bundle, which is not written yet.
+namespace install
+
+/// False where installing is not written yet.
+pub fn available() -> bool { std.os.target() is .Linux }
+
+/// Runs a program of the desktop with the person's variables. `.None` when it is not installed or does not end well.
+fn Places.run(p: Places, program: str, args: [str]) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    for folder in std.path.split_paths(variable(p.environ, "PATH")) {
+        let path = "$folder/$program"
+        if !folder.starts_with("/") || !(std.sys.Fs.exists(path) ?? false) { continue }
+        let cmd = std.sys.command(path)
+        cmd.args = args.to_vec()
+        let environ: Vec<str> = []
+        for (key, value) in p.environ { environ.push("$key=$value") }
+        cmd.env = .Some(environ)
+        std.sys.timeout(mut cmd, 20_000_000_000)
+        let out = std.sys.run_bytes(cmd, 4_194_304) catch { std.sys.IoError { .. } => return .None }
+        return if out.status == .Code(0) { .Some(std.text.from_utf8_lossy(out.stdout)) } else { .None }
+    }
+    .None
+}
+
+/// The desktop file. The bar starts the app through its action, which gives the app its own name and unit.
+/// A browser brings a sign-in back with an address of the scheme `mluva`.
+fn Places.entry_text(p: Places) -> str {
+    "[Desktop Entry]\nType=Application\nName=Mluva Blood\nGenericName=Voice Dictation\nComment=Hold a key, speak, and the words land where you type\nExec=\"${p.command()}\" %u\nIcon=$APP_ID\nStartupWMClass=mluva-blood\nTerminal=false\nCategories=Utility;\nMimeType=x-scheme-handler/mluva;\nKeywords=Dictation;Transcription;Voice;Speech;\nActions=background;\n\n[Desktop Action background]\nName=Start in the Background\nExec=\"${p.command()}\" background\n"
+}
+
+/// The unit that starts the app with the desktop and ends it with the desktop. `quit` returns before the app has
+/// saved everything, so the signal that follows is a harmless one and systemd waits for the app to end.
+fn Places.unit_text(p: Places) -> str {
+    "[Unit]\nDescription=Mluva Blood\nPartOf=graphical-session.target\nAfter=graphical-session.target\n\n[Service]\nExecStart=\"${p.command()}\" background\nExecStop=\"${p.command()}\" quit\nKillSignal=SIGCONT\nTimeoutStopSec=10\nRestart=on-failure\nRestartSec=2\nSlice=app-graphical.slice\n\n[Install]\nWantedBy=graphical-session.target\n"
+}
+
+/// Tells the desktop that its files have changed. It finds out by itself later, so a failure does not matter.
+fn Places.refresh(p: Places, units: bool) needs { std.sys.Fs, std.sys.Process } {
+    let _ = p.run("update-desktop-database", ["${p.data}/applications"])
+    if units { let _ = p.run("systemctl", ["--user", "daemon-reload"]) }
+}
+
+/// The version folder of a running app, or `.None`. The installer itself does not count.
+fn Places.running(p: Places) -> Option<str> needs { std.sys.Fs } {
+    let root = std.sys.Fs.resolve(p.app()) catch { std.sys.IoError { .. } => return .None }
+    for entry in std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => return .None } {
+        let first = entry.name.byte(0)
+        if first < '0' || first > '9' { continue }
+        let program = std.sys.Fs.read_link("/proc/${entry.name}/exe") catch { std.sys.IoError { .. } => continue }
+        if program.starts_with("$root/") && (program.ends_with("/$PROGRAM") || program.ends_with("/$PROGRAM (deleted)")) {
+            return .Some(std.path.parent(program) catch { NotFound { .. } => program.clone() })
+        }
+    }
+    .None
+}
+
+/// The values of one kind of line that `readelf -d` prints: `(NEEDED) … [value]`.
+priv fn values(listing: str, name: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in listing.lines() {
+        if !line.contains("($name)") { continue }
+        let from = line.find("[") catch { NotFound { .. } => continue }
+        let to = line.find("]") catch { NotFound { .. } => continue }
+        found.push(line[from + 1..to].clone())
+    }
+    found
+}
+
+/// Copies the libraries that the program finds through its run path into its folder, and makes that folder the
+/// run path. The new path is shorter than any toolchain's, so it fits into the old one's place.
+priv fn carry_libraries(folder: str) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    let program = "$folder/$PROGRAM"
+    let cmd = std.sys.command("readelf")
+    cmd.args = ["-dW", program.clone()]
+    let out = std.sys.run_bytes(cmd, 1_048_576) catch { std.sys.IoError { .. } => fail trouble("Packing needs `readelf` from binutils.") }
+    let listing = std.text.from_utf8_lossy(out.stdout)
+    let paths = values(listing, "RUNPATH")
+    if paths.is_empty() { return }
+    for name in values(listing, "NEEDED") {
+        for from in std.path.split_paths(paths[0]) {
+            if from.starts_with("/usr/") || from.starts_with("$$") || !(std.sys.Fs.exists("$from/$name") ?? false) { continue }
+            write("$folder/$name", read("$from/$name")?, 0o755)?
+            break
+        }
+    }
+    let bytes = read(program)?
+    let old = std.bytes.of_str(paths[0])
+    let new = std.bytes.of_str("$$ORIGIN")
+    let at = place_of(bytes, old) catch { _ => fail trouble("The program's run path was not found.") }
+    if new.len() > old.len() { fail trouble("The program's run path is too short to change.") }
+    for i in 0..old.len() { bytes[at + i] = if i < new.len() { new[i] } else { 0 } }
+    write(program, bytes, 0o755)?
+}
+
+/// Where a whole string of the program's string table starts.
+priv fn place_of(bytes: [u8], text: [u8]) -> u64 fails { NotFound } {
+    for at in 1..bytes.len() - text.len() {
+        if bytes[at] == text[0] && bytes[at - 1] == 0 && bytes[at + text.len()] == 0 && bytes[at..at + text.len()] == text { return at }
+    }
+    fail NotFound {}
+}

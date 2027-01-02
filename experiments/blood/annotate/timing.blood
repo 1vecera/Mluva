@@ -1,0 +1,121 @@
+/// Puts the final words on the recording's clock and divides them between the pictures.
+namespace annotate
+
+/// A pause this long starts a new thought, as clause punctuation does.
+priv const CLAUSE_GAP_MS: u64 = 1500
+/// Live words appear about this long after they were spoken.
+priv const PREVIEW_LAG_MS: u64 = 700
+
+/// Times for the final words. The service's own times win; otherwise the growth of the live text places
+/// each word by its share of the text; otherwise the words are spread evenly. The text never changes.
+pub fn transcript(text: str, words: [Word], preview: [Growth], duration_ms: u64) -> Transcript {
+    if !words.is_empty() { return Transcript { text: text.clone(), timing: .Provider, words: words.to_vec() } }
+    let duration = std.num.max(duration_ms, 1)
+    let samples: Vec<Growth> = []
+    for g in preview { if g.t <= duration && g.words > 0 { samples.push(g) } }
+    samples.sort_by_key({ g => g.t })
+    // Live text that never grew past a word says nothing about time.
+    let grown = !samples.is_empty() && samples[samples.len() - 1].words >= 2
+    let tokens = text.split_whitespace()
+    let n = tokens.len().to_f64()
+    let timed: Vec<Word> = []
+    for i in 0..tokens.len() {
+        let from = i.to_f64() / n
+        let to = (i + 1).to_f64() / n
+        let t0 = std.num.min(if grown { shown_at(samples, from) } else { (from * duration.to_f64()).to_u64() }, duration)
+        let t1 = std.num.min(if grown { shown_at(samples, to) } else { (to * duration.to_f64()).to_u64() }, duration)
+        timed.push(Word { t0, t1: std.num.max(t0, t1), text: tokens[i].clone() })
+    }
+    Transcript { text: text.clone(), timing: if grown && !tokens.is_empty() { .Preview } else { .Even }, words: timed }
+}
+
+/// When the live text reached a share of its final length, less the time it lags behind speech.
+priv fn shown_at(samples: [Growth], share: f64) -> u64 {
+    let target = share * samples[samples.len - 1].words.to_f64()
+    let t = 0.0
+    let words = 0.0
+    for g in samples {
+        let now = g.words.to_f64()
+        if now >= target {
+            let part = std.f64.clamp((target - words) / std.f64.max(now - words, 0.000001), 0.0, 1.0)
+            t += part * (g.t.to_f64() - t)
+            break
+        }
+        t = g.t.to_f64()
+        words = now
+    }
+    less(t.to_u64(), PREVIEW_LAG_MS)
+}
+
+priv fn ends_with_any(text: str, ends: [str]) -> bool {
+    for end in ends { if text.ends_with(end) { return true } }
+    false
+}
+
+/// Whether a word closes a clause that so far has this many words.
+priv fn ends_clause(word: str, clause_words: u64) -> bool {
+    let text = word.clone()
+    while ends_with_any(text, ["\"", "'", "”", "’", ")", "]"]) { text = text[0..text.floor_char_boundary(text.len() - 1)].clone() }
+    ends_with_any(text, [".", "!", "?", ";", ":"]) || (clause_words >= 3 && text.ends_with(","))
+}
+
+/// The words in a text that are more than punctuation, at least 1.
+priv fn word_count(text: str) -> u64 {
+    let count: u64 = 0
+    for word in text.split_whitespace() {
+        for c in word.chars() { if std.text.is_alphanumeric(c) { count += 1; break } }
+    }
+    std.num.max(count, 1)
+}
+
+@derive(Copy) priv struct Clause { t0: u64, t1: u64 }
+
+/// The words grouped into clauses.
+priv fn clauses_of(words: [Word]) -> Vec<Clause> {
+    let clauses: Vec<Clause> = []
+    let length: u64 = 0
+    for i in 0..words.len {
+        let word = words[i]
+        let fresh = i == 0 || ends_clause(words[i - 1].text, length) || less(word.t0, words[i - 1].t1) >= CLAUSE_GAP_MS
+        if fresh { clauses.push(Clause { t0: word.t0, t1: word.t1 }); length = 0 }
+        let last = clauses.len() - 1
+        clauses[last].t1 = std.num.max(clauses[last].t1, word.t1)
+        length += word_count(word.text)
+    }
+    clauses
+}
+
+/// What was said around each moment, in order. Each text runs from the start of the clause in progress
+/// until the next one's start, so that nothing is repeated or dropped; speech before the first moment
+/// belongs to it.
+priv fn said_at(times: [u64], transcript: Transcript) -> Vec<str> {
+    if times.is_empty() { return [] }
+    let words: Vec<Word> = []
+    for word in transcript.words { if !word.text.trim().is_empty() { words.push(Word { t0: word.t0, t1: word.t1, text: word.text.trim() }) } }
+    words.sort_by_key({ w => w.t0 })
+    let clauses = clauses_of(words)
+    let starts: Vec<u64> = []
+    for t in times {
+        let start = t
+        for clause in clauses { if clause.t0 <= t && t <= clause.t1 { start = clause.t0; break } }
+        // Two moments in one clause: the later one takes the words from its own time.
+        if !starts.is_empty() { let before = starts[starts.len() - 1]; if start <= before { start = std.num.max(t, before + 1) } }
+        starts.push(start)
+    }
+    let said: Vec<str> = Vec.filled(times.len, "")
+    for word in words {
+        let index: u64 = 0
+        for i in 0..starts.len() { if starts[i] <= word.t0 + 50 { index = i } }
+        let attached = starts_with_any(word.text, [",", ".", "!", "?", ";", ":", "’", "'", ")", "]", "”"])
+        if attached && said[index].is_empty() && index > 0 { index -= 1 }
+        if !said[index].is_empty() && !attached && !ends_with_any(said[index], ["(", "[", "“"]) { said[index].push(" ") }
+        said[index].push(word.text)
+    }
+    if words.is_empty() { said[0] = transcript.text.trim() }
+    said
+}
+
+priv fn starts_with_any(text: str, starts: [str]) -> bool {
+    for start in starts { if text.starts_with(start) { return true } }
+    false
+}

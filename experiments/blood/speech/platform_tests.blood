@@ -1,0 +1,47 @@
+/// Saving a key, with a stand-in keyring.
+namespace speech
+
+priv fn stand_in(script: str) -> Option<std.sys.Command> {
+    let command = std.sys.command("sh")
+    command.args = ["-c", script.clone()]
+    .Some(command)
+}
+
+priv fn saved(script: str, key: str) -> str needs { std.sys.Process } {
+    match try store_key(stand_in(script), "xai", key) {
+        .Ok(_) => "saved"
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "a key reaches the keyring unchanged and only as input" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("keyring")?
+        defer folder.close_quiet()
+        let file = "${folder.path()}/key"
+        assert saved("cat > '$file'", "synthetic-Ž-key") == "saved"
+        let command = keyring_store("mistral") ?? std.sys.command("")
+        if std.os.target() is .MacOs {
+            assert std.sys.Fs.read_text(file)? == "add-generic-password -U -s cz.mluva.Blood.xai -a api-key -l \"Mluva Blood xai API key\" -X 73796e7468657469632dc5bd2d6b6579\n"
+            let long = ""
+            for _ in 0..2100 { long.push("x") }
+            assert keyring_input("xai", long) is .None
+            assert command.args == ["-i"]
+            return
+        }
+        assert std.sys.Fs.read_text(file)? == "synthetic-Ž-key"
+        assert command.args == ["store", "--label=Mluva Blood Mistral API key", "application", "mluva-blood", "provider", "mistral"]
+        assert keyring_store("litellm") is .None
+    }
+}
+
+test "a refused or impossible key is a plain sentence" {
+    provide { std.sys.Host } {
+        let unavailable = "Desktop keyring unavailable. Set XAI_API_KEY in your launch environment instead."
+        assert saved("exit 1", "key") == unavailable
+        assert (match try store_key(.Some(std.sys.command("mluva-no-such-program")), "xai", "key") { .Err(e) => e.message.clone(), .Ok(_) => "" }) == unavailable
+        let long = ""
+        for _ in 0..4097 { long.push("a") }
+        for key in ["", "two words", "line\n", long] { assert saved("exit 0", key) == "Enter a valid API key." }
+    }
+}

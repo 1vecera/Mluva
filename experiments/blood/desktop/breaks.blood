@@ -1,0 +1,79 @@
+/// Tells when the person leaves the computer: the screen locks, or it is about to sleep. The same thread hears
+/// whether the desktop's animations are turned off.
+namespace desktop
+
+pub struct Breaks {
+    priv session: Session
+    priv ring: std.os.Fd
+    priv wake: std.os.Fd
+}
+
+priv const SYSTEM_BUS: str = "unix:path=/run/dbus/system_bus_socket"
+/// The desktop portal may have to be started first.
+priv const ASK_NS: u64 = 5_000_000_000
+priv const SCREEN_SAVERS: [str; 2] = ["org.freedesktop.ScreenSaver", "org.gnome.ScreenSaver"]
+priv const SETTINGS: str = "org.freedesktop.portal.Settings"
+priv const LOOKS: str = "org.gnome.desktop.interface"
+priv const ANIMATIONS: str = "enable-animations"
+priv const SLEEP: str = "org.freedesktop.login1.Manager"
+
+pub fn Breaks.new(session: Session) -> Breaks needs { std.os.Libc } fails { std.os.Errno } {
+    let (ring, wake) = std.os.unix_pair()?
+    Breaks { session: session.clone(), ring, wake }
+}
+
+/// Whether the answer or the news about the animations says that they are off; nothing when it is about something else.
+priv fn stillness(v: Value) -> Option<bool> {
+    match v {
+        .Any(inside) => stillness(inside[0])
+        .Flag(moving) => .Some(!moving)
+        _ => .None
+    }
+}
+
+/// Calls `left` at every break and `calm` when the animations are turned off or on, until `stop`. It belongs on a thread of its own; without the two buses it only waits.
+pub fn Breaks.follow(b: Breaks, left: () -> (), calm: (bool) -> ()) needs { std.os.Libc, std.sys.Clock } {
+    let own = Bus.open(b.session.bus_address()) catch { Error { .. } => Bus.absent() }
+    defer own.close()
+    for name in SCREEN_SAVERS {
+        let _ = try own.subscribe("type='signal',sender='$name',interface='$name',member='ActiveChanged',path='/${name.replace(".", "/")}'")
+    }
+    let _ = try own.subscribe("type='signal',sender='$PORTAL',interface='$SETTINGS',member='SettingChanged',arg0='$LOOKS',arg1='$ANIMATIONS'")
+    if (try own.call_within(PORTAL, "/org/freedesktop/portal/desktop", SETTINGS, "Read", [.Text(LOOKS.clone()), .Text(ANIMATIONS.clone())], CallHow { ns: ASK_NS, wake: b.wake.borrow().raw_fd() })) is .Ok(answer) {
+        if answer.len() == 1 && stillness(answer[0]) is .Some(true) { calm(true) }
+    }
+    let given = b.session.variable("DBUS_SYSTEM_BUS_ADDRESS")
+    let system = Bus.open(if given.is_empty() { SYSTEM_BUS } else { given }) catch { Error { .. } => Bus.absent() }
+    defer system.close()
+    let _ = try system.subscribe("type='signal',sender='org.freedesktop.login1',interface='$SLEEP',member='PrepareForSleep',path='/org/freedesktop/login1'")
+    loop {
+        let batch = std.os.poll_batch_fd(b.wake.borrow(), std.os.POLLIN)
+        // A negative descriptor is not looked at.
+        batch.items[1] = std.os.PollFd { fd: own.raw(), events: std.os.POLLIN, revents: 0 }
+        batch.items[2] = std.os.PollFd { fd: system.raw(), events: std.os.POLLIN, revents: 0 }
+        let _ = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(3), -1)
+        if batch.items[0].revents != 0 { return }
+        hear(mut own, left, calm)
+        hear(mut system, left, calm)
+    }
+}
+
+/// Reads what has arrived. A service that went away is not looked at again.
+priv fn hear(mut bus: Bus, left: () -> (), calm: (bool) -> ()) needs { std.os.Libc, std.sys.Clock } {
+    while bus.raw() >= 0 {
+        match bus.signal(0, NO_WAKE) {
+            .Message(m) => if (m.member is "ActiveChanged" | "PrepareForSleep") && m.body.len() == 1 && m.body[0] is .Flag(true) { left() } else if m.member == "SettingChanged" && m.body.len() == 3 && stillness(m.body[2]) is .Some(off) { calm(off) }
+            .Late => return
+            _ => bus.disconnect()
+        }
+    }
+}
+
+/// Ends `follow`.
+pub fn Breaks.stop(b: Breaks) needs { std.os.Libc } { let _ = try std.os.write_all(b.ring, [1]) }
+
+pub fn Breaks.close(move b: Breaks) needs { std.os.Libc } {
+    let Breaks { ring, wake, .. } = move b
+    std.os.close_quiet(move ring)
+    std.os.close_quiet(move wake)
+}

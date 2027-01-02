@@ -1,0 +1,78 @@
+/// Terminals against the Rust fixture `released-terminal-target.json`, with a stand-in for Hyprland.
+namespace desktop
+
+/// A session in which the stand-in answers for Hyprland, and the process numbers it started.
+priv fn beside_hyprland(mut desktop: StandIn, programs: std.json.Value, responses: std.json.Value) -> (Session, str, std.json.Value) fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
+    let made = desktop.tell("{\"do\":\"hyprland\",\"programs\":${programs.encode()},\"responses\":${responses.encode()}}")?
+    let root = text_at(made, "root")
+    let session = session_with([("PATH", "$root/bin"), ("XDG_RUNTIME_DIR", "$root/r"), ("HYPRLAND_INSTANCE_SIGNATURE", "fixture"), ("XDG_SESSION_TYPE", "wayland")])?
+    (session, root, member(made, "pids"))
+}
+
+test "the released answers of Hyprland give the same terminal, or none" {
+    if !(std.os.target() is .Linux) { std.test.skip("Hyprland is a Linux desktop"); return }
+    provide { std.sys.Host, std.os.Libc, Mac } {
+        let desktop = StandIn.start()?
+        defer desktop.stop()
+        let cases = member(fixture("mluva-core/tests/fixtures/released-terminal-target.json")?, "cases")
+        let compared: u64 = 0
+        let stricter: u64 = 0
+        for at in 0..cases.len() {
+            let case = cases.at(at)?
+            let name = text_at(case, "name")
+            let kind = name[0..name.find("-") ?? name.len()]
+            if !(kind is "process" | "address" | "pid" | "mapped" | "json" | "invalid" | "nonfinite" | "fragmented") { continue }
+            let spec = member(case, "spec")
+            let (session, root, pids) = beside_hyprland(mut desktop, member(spec, "terminal_processes"), member(spec, "terminal_responses"))?
+            let expected = member(member(member(case, "expected"), "results").at(0)?, "value")
+            let found = session.terminal()
+            compared += 1
+            if found is .Some(window) {
+                assert window.address == text_at(expected, "address")
+                assert window.application == text_at(expected, "application_identifier").replace("$$ROOT", root)
+                assert window.pid.to_u64() == (pids.at(0)?.as_u64() ?? 0)
+            } else if !expected.is_null() { stricter += 1 }
+        }
+        assert compared == 94
+        // Python also took underscores, spaces and foreign digits in an address, any value for `mapped`,
+        // and NaN. Hyprland writes none of these.
+        assert stricter == 17
+    }
+}
+
+priv fn answer(address: str, pid: str, mapped: str) -> str { "{\"json\":{\"address\":\"$address\",\"pid\":\"$pid\",\"mapped\":$mapped}}" }
+
+test "a terminal gets the paste key only while it is the same window of the same process" {
+    if !(std.os.target() is .Linux) { std.test.skip("Hyprland is a Linux desktop"); return }
+    provide { std.sys.Host, std.os.Libc, Mac } {
+        let desktop = StandIn.start()?
+        defer desktop.stop()
+        let first = answer("0x1234", "$$PID0", "true")
+        let after = [(first.clone(), true), (answer("0x9999", "$$PID0", "true"), false), (answer("0x1234", "$$PID1", "true"), false), (answer("0x1234", "$$PID0", "false"), false)]
+        for (later, pasted) in after {
+            // Once to remember, once before the clipboard and once more right before the key.
+            for unchanged in 1..3u64 {
+                let responses = if unchanged == 1 { "[$first,$later]" } else { "[$first,$first,$later]" }
+                let (session, root, _) = beside_hyprland(mut desktop, std.json.Value.parse("[\"foot\",\"kitty\"]")?, std.json.Value.parse(responses)?)?
+                let fields = Fields.open(session)?
+                defer fields.close()
+                assert fields.why_not() == ""
+                let target = fields.remember()
+                assert target is .Some(_)
+                if target is .Some(t) {
+                    assert t.application() == "$root/bin/foot"
+                    assert fields.can_insert(t)
+                }
+                let receipt = fields.insert(target, "Příliš 😀\nkonec")
+                assert std.sys.Fs.read_text("$root/clipboard.bin")? == "Příliš 😀\nkonec"
+                let trace = std.sys.Fs.read_text("$root/trace")?
+                assert trace.contains("wtype|-M ctrl -M shift v -m shift -m ctrl|") == pasted
+                assert receipt.outcome() == (if pasted { "paste-unconfirmed" } else { "copied" })
+                let sentence = if pasted { "Paste was sent once, but this target could not confirm insertion. The complete text remains on the clipboard; inspect the target before any manual retry." }
+                    else if unchanged == 1 { "Copied. Paste in the target application. The captured text target could not be restored, so no paste was attempted." }
+                    else { "The captured target could not be revalidated immediately before keyboard delivery, so no paste was attempted. The complete text remains on the clipboard." }
+                assert receipt.guidance == sentence
+            }
+        }
+    }
+}

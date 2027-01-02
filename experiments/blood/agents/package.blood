@@ -1,0 +1,13 @@
+/// Finds the coding-agent sessions running on this computer and sends a dictated text to one of them
+/// exactly once. No window, no sound and no network: local files, local sockets and a few programs.
+Package {
+    name: "agents"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Stdio]
+    test_caps: [.Env, .Scheduler]
+    // The C library's own socket calls; no C code of ours.
+    ffi: Ffi {}
+    deps: [
+        // Read-only, for the titles OpenCode and Antigravity keep in their databases.
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

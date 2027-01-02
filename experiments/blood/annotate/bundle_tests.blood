@@ -1,0 +1,154 @@
+/// A bundle from an invented screen, as in the Rust `tests/bundle.rs`, and the folders bundles live in.
+/// With `ANNOTATE_OUT` set to a folder, the example bundle is left there to look at.
+namespace annotate
+
+/// A rounded grey box.
+priv fn box_in(mut p: Painter, x: f64, y: f64, w: f64, h: f64, level: f64) {
+    let path = svg.path_buf_new(16)
+    svg.build_rect_path(mut path, x, y, w, h, 12.0, 12.0)
+    fill(mut p, path, Colour { r: level, g: level, b: level, a: 1.0 })
+}
+
+/// An invented desktop: a page with a card, buttons and lines of text, and a terminal beside it.
+priv fn desktop_picture(dark: bool) -> image.Image {
+    let p = paint_on(blank(2880, 1800))
+    box_in(mut p, 0.0, 45.0, 1800.0, 1755.0, if dark { 0.25 } else { 0.95 })
+    box_in(mut p, 1820.0, 45.0, 1060.0, 1755.0, 0.18)
+    box_in(mut p, 200.0, 300.0, 1100.0, 700.0, if dark { 0.35 } else { 1.0 })
+    for i in 0..8 { box_in(mut p, 260.0, 380.0 + 60.0 * i.to_f64(), 500.0 + 60.0 * (i % 4).to_f64(), 18.0, 0.55) }
+    box_in(mut p, 1240.0, 880.0, 260.0, 80.0, 0.45)
+    painted(move p)
+}
+
+priv fn bold() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let here = std.sys.Fs.resolve(".")?
+    std.sys.Fs.read("${here[0..here.find("/experiments/blood")?]}/rust/mluva-gtk/resources/fonts/JetBrainsMono-Bold.ttf")?
+}
+
+/// Takes the wanted pictures from an invented screen instead of `grim`.
+priv fn answer(mut d: Drawing, dark: bool) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    while d.next_shot() is .Some(shot) {
+        std.sys.Fs.write(shot.path, image.jpeg_encode_420(desktop_picture(dark), 90)?)?
+        let page = WindowBox { area: Area { x0: 0.0, y0: 30.0, x1: 1200.0, y1: 1200.0 }, active: true }
+        let terminal = WindowBox { area: Area { x0: 1213.0, y0: 30.0, x1: 1920.0, y1: 1200.0 }, active: false }
+        d.taken(shot, frame_from(shot, [page, terminal]), shot.t)
+    }
+}
+
+priv fn draw(mut d: Drawing, points: [(f64, f64)], t: u64) {
+    d.key_down(.None)
+    for i in 0..points.len { d.moved("eDP-1", points[i].0, points[i].1, t + 10 * i) }
+    d.key_up(t + 10 * points.len)
+}
+
+/// A recording with a circle, an arrow, an underline and a pin.
+priv fn example(frames: str) -> Capture needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let d = Drawing.new([Screen { name: "eDP-1", x: 0.0, y: 0.0, width: 1920.0, height: 1200.0, scale: 1.5 }], frames)
+    draw(mut d, loop_around(913.0, 613.0, 120.0, 55.0), 2000)
+    answer(mut d, false)?
+    draw(mut d, [(500.0, 900.0), (400.0, 760.0), (330.0, 660.0), (335.0, 740.0), (330.0, 660.0), (400.0, 690.0)], 6000)
+    answer(mut d, false)?
+    draw(mut d, [(170.0, 325.0), (350.0, 327.0), (520.0, 326.0)], 10_000)
+    d.pressed(.Some(Point { x: 1500.0, y: 300.0 }), 14_000)
+    answer(mut d, true)?
+    d.finish(17_000)
+}
+
+priv const SAID: str = "This button sits outside the card. The arrow shows where it goes. Underline this row. Then pin the terminal."
+
+test "a bundle holds private pictures, a sheet, a summary and data" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temporary = std.r#test.TempDir.with_prefix("ann")?
+        defer std.r#test.TempDir.close(move temporary)?
+        let root = std.sys.Env.var("ANNOTATE_OUT") ?? temporary.path()
+        let annotations = "$root/annotations"
+        let id = reserve_bundle(annotations, [])?
+        let folder = bundle_folder(annotations, id)?
+        let c = example(temporary.path())?
+        let font = bold()?
+        let start = std.sys.Clock.now()
+        let written = write_bundle(folder, c, transcript(SAID, [], [], c.duration_ms), font)?
+        std.sys.Stdio.eprintln("bundle of ${written.keyframes} pictures: ${(std.sys.Clock.now() - start) / 1_000_000} ms, $folder")
+        let lines = written.summary.lines()
+        assert(written.keyframes == 4 && lines.len() == 5 && lines[0] == "[Screen annotation · 0:17 · 4 keyframes · contact sheet $folder/sheet.png]")
+        assert(lines[1] == "- #1 (0:02) [circled] “This button sits outside the card.” $folder/01.png")
+        assert(lines[2].contains("[drew an arrow]") && lines[3].contains("[underlined]"))
+        assert(lines[4].starts_with("- #4 (0:14) [pin 1] “") && lines[4].ends_with(" $folder/04.png"))
+        let names = std.sys.Fs.list(folder)?.map({ e => e.name.clone() })
+        names.sort()
+        assert(names == ["01.png", "02.png", "03.png", "04.png", "annotation.json", "sheet.png", "summary.md"])
+        for name in names { assert(std.sys.Fs.lstat("$folder/$name")?.mode & 0o777 == 0o600) }
+        assert(std.sys.Fs.lstat(folder)?.mode & 0o777 == 0o700 && std.sys.Fs.lstat(annotations)?.mode & 0o777 == 0o700)
+        let first = load("$folder/01.png")?
+        assert(first.w <= 1600 && first.h <= 1644 && load("$folder/sheet.png")?.w <= 1600)
+        let data = std.json.Value.parse(std.sys.Fs.read_text("$folder/annotation.json")?)?
+        assert(data.get("keyframes")?.at(0)?.get("file")? == std.json.Value.Str { value: "01.png" } && data.get("marks")?.len() == 4)
+        assert(data.get("keyframes")?.at(3)?.get("reason")?.as_str() == .Some("pin") && data.get("timing")?.as_str() == .Some("even"))
+        assert(bundle_is_complete(annotations, id) && bundle_summary(annotations, id)? == .Some(written.summary.clone()))
+        assert(bundle_pictures(annotations, id)? == ["01.png", "02.png", "03.png", "04.png"])
+        if root == temporary.path() {
+            std.sys.Fs.remove("$folder/02.png")?
+            assert(!bundle_is_complete(annotations, id))
+            delete_bundle(annotations, id)?
+            delete_bundle(annotations, id)?
+            assert(!std.sys.Fs.exists(folder)?)
+            // A bundle deleted while it is written stays deleted.
+            assert((try write_bundle(folder, c, transcript(SAID, [], [], 1), font)).is_err() && !std.sys.Fs.exists(folder)?)
+        }
+    }
+}
+
+test "names are eight hex digits or an old UUID, and links are refused" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("ann")?
+        defer std.r#test.TempDir.close(move root)?
+        let annotations = "${root.path()}/annotations"
+        let id = reserve_bundle(annotations, [])?
+        assert(id.len() == 8 && valid_id(id) && valid_id("123e4567-e89b-42d3-a456-426614174000"))
+        for bad in ["", "..", "0000000A", "../../ab", "0000000", "123e4567e89b42d3a456426614174000"] { assert((try bundle_folder(annotations, bad)).is_err()) }
+        std.sys.Fs.symlink(root.path(), "$annotations/0000000a")?
+        assert((try bundle_folder(annotations, "0000000a")).is_err() && !bundle_is_complete(annotations, id))
+    }
+}
+
+test "raw pictures live only in memory and only their own folders are removed" {
+    provide { std.sys.Host } {
+        // The test's own folder is not where recordings keep theirs, so only the rules are checked.
+        assert(!in_memory("/proc") && !in_memory("/nowhere"))
+        let root = std.r#test.TempDir.with_prefix("ann")?
+        defer std.r#test.TempDir.close(move root)?
+        for name in ["${FRAMES}a", "${FRAMES}b", "mluva-annotation-installed"] { std.sys.Fs.create_dir_mode("${root.path()}/$name", 0o700)? }
+        remove_stale_frames(root.path(), "${root.path()}/${FRAMES}b")
+        assert(std.sys.Fs.list(root.path())?.len() == 2)
+    }
+}
+
+test "the summary has one header and one line for each picture" {
+    let k = Keyframe { index: 1, t: 4000, frame: 0, event: "circled", marks: [0], pins_only: false, said: "This  button\nis wrong." }
+    let text = summary_of("/a", 65_000, [k, Keyframe { index: 2, t: 61_000, frame: 0, event: "circled", marks: [0], pins_only: false }])
+    assert(text == "[Screen annotation · 1:05 · 2 keyframes · contact sheet /a/sheet.png]\n- #1 (0:04) [circled] “This button is wrong.” /a/01.png\n- #2 (1:01) [circled] /a/02.png\n")
+    assert(delivered_text("Look. \n", text).starts_with("Look.\n\n[Screen annotation") && delivered_text("Look.", "") == "Look.")
+}
+
+test "long clauses are cut between words" {
+    let long = ""
+    for _ in 0..80 { long.push("word ") }
+    let short = shortened(long)
+    assert(short.ends_with("word…") && short.len() <= MAX_SAID + 3 && !short.contains("  "))
+}
+
+test "a picture kept in memory ends in the bundle and in no other file" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("mac-bundle")?
+        defer root.close_quiet()
+        let d = Drawing.apart([Screen { name: "Studio", x: 0.0, y: 0.0, width: 1600.0, height: 1000.0, scale: 1.0 }])
+        d.pressed(.Some(Point { x: 300.0, y: 300.0 }), 50)
+        let .Some(shot) = d.next_shot() else { assert false; return }
+        d.taken(shot, held_frame(shot, image.jpeg_encode_420(blank(160, 100), 90)?, []), 80)
+        assert held_frame(shot, [1, 2, 3], []).is_none()
+        let c = Drawing.finish(move d, 1000)
+        assert c.frames.len() == 1 && c.frames[0].path.is_empty() && c.frames[0].width == 160
+        let made = write_bundle(root.path(), c, transcript("look here", [], [], 1000), bold()?)?
+        assert made.keyframes == 1 && std.sys.Fs.list(root.path())?.len() == 4
+    }
+}

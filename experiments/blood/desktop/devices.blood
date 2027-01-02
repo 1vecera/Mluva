@@ -1,0 +1,108 @@
+/// The microphones and sound outputs the person can choose from, as PipeWire or CoreAudio describes them. No device is opened.
+namespace desktop
+
+/// `target` is what a recorder takes, empty for the system's own choice; `name` is for the person.
+@derive(Eq, Show)
+pub struct Device { pub target: str, pub name: str }
+
+/// Each list starts with the system's own choice.
+pub struct Devices { pub microphones: Vec<Device>, pub outputs: Vec<Device> }
+
+priv const LARGEST_DUMP: u64 = 20_000_000
+priv const DUMP_NS: u64 = 5_000_000_000
+
+pub fn Session.devices(s: Session) -> Devices needs { std.os.Libc, std.sys.Process } fails { Error } {
+    let .Some(command) = s.devices_command() else { fail Error { message: "pw-dump is required to list PipeWire audio devices." } }
+    std.sys.timeout(mut command, DUMP_NS)
+    let unlisted = if linux() { "PipeWire audio devices could not be listed." } else { "Sound devices could not be listed." }
+    let output = std.sys.run_bytes(command, LARGEST_DUMP + 1) catch { _ => fail Error { message: unlisted } }
+    if output.stdout.len() > LARGEST_DUMP { fail Error { message: "PipeWire returned an unexpectedly large device graph." } }
+    if output.timed_out || output.status != .Code(0) { fail Error { message: unlisted } }
+    let (microphones, outputs) = if linux() { devices_in(output.stdout)? } else { mac_devices(std.text.from_utf8_lossy(output.stdout)) }
+    Devices { microphones: with_automatic(move microphones), outputs: with_automatic(move outputs) }
+}
+
+priv fn with_automatic(move devices: Vec<Device>) -> Vec<Device> {
+    let all: Vec<Device> = [Device { target: "", name: "Default (automatic)" }]
+    all.append_move(move devices)
+    all
+}
+
+/// The name of `target` in a list, also when that device is not connected now.
+pub fn device_name(devices: [Device], target: str) -> str {
+    for d in devices { if d.target == target { return d.name.clone() } }
+    "Unavailable target: $target"
+}
+
+/// The microphones and the outputs in what `pw-dump` printed.
+priv fn devices_in(dump: [u8]) -> (Vec<Device>, Vec<Device>) fails { Error } {
+    let graph = std.json.Value.parse_bytes(dump) catch { _ => fail Error { message: "PipeWire returned invalid device metadata." } }
+    if !graph.is_array() { fail Error { message: "PipeWire device metadata must be a JSON array." } }
+    let microphones: Vec<Device> = []
+    let outputs: Vec<Device> = []
+    for at in 0..graph.len() {
+        let .Some(node) = graph.at_view(at) else { continue }
+        if !text_at(node, "type").ends_with(":Node") { continue }
+        let .Some(info) = node.get_view("info") else { continue }
+        let .Some(props) = info.get_view("props") else { continue }
+        let disabled = if props.get_view("node.disabled") is .Some(v) { v.as_bool() ?? false } else { false }
+        let target = text_at(props, "node.name")
+        if disabled || !is_target(target) { continue }
+        let device = Device { name: label(props, target), target: target.clone() }
+        let monitor = text_at(props, "device.class") == "monitor" || words.fold(target).ends_with(".monitor")
+        match text_at(props, "media.class") {
+            "Audio/Source" => if !monitor { add(mut microphones, device) }
+            "Audio/Sink" => add(mut outputs, device)
+            _ => ()
+        }
+    }
+    (labelled(microphones), labelled(outputs))
+}
+
+priv fn text_at(v: std.json.Value, name: str) -> str {
+    if v.get_view(name) is .Some(found) { found.as_str() ?? "" } else { "" }
+}
+
+/// A name that a recorder can be given safely.
+priv fn is_target(name: str) -> bool {
+    let count: u64 = 0
+    for c in name.chars() {
+        let code: u32 = c
+        if code < 32 { return false }
+        count += 1
+    }
+    count > 0 && count <= 512 && words.trim(name) == name
+}
+
+/// The device's description, else its short name, else its target.
+priv fn label(props: std.json.Value, target: str) -> str {
+    for name in ["node.description", "node.nick"] {
+        let .Some(v) = props.get_view(name) else { continue }
+        // An empty value is passed over; any other one decides, also when it is not text.
+        if v.is_null() || v.as_bool() == .Some(false) || v.as_f64() == .Some(0.0) || v.as_str() == .Some("") { continue }
+        if (v.is_array() || v.is_object()) && v.len() == 0 { continue }
+        let text = words.trim(v.as_str() ?? "")
+        return if text.is_empty() { target.clone() } else { text }
+    }
+    target.clone()
+}
+
+priv fn add(mut devices: Vec<Device>, device: Device) {
+    for d in devices { if d.target == device.target { return } }
+    devices.push(device.clone())
+}
+
+/// In the order of their names; two with the same name show their targets too.
+priv fn labelled(devices: Vec<Device>) -> Vec<Device> {
+    let named: Vec<Device> = []
+    for d in devices {
+        let same: u64 = 0
+        for other in devices { if words.fold(other.name) == words.fold(d.name) { same += 1 } }
+        named.push(Device { name: if same > 1 { "${d.name} (${d.target})" } else { d.name.clone() }, target: d.target.clone() })
+    }
+    named.sort_by({ (a: Device, b: Device) -> Ordering =>
+        let by_name = words.fold(a.name).cmp(words.fold(b.name))
+        if by_name == .Equal { a.target.cmp(b.target) } else { by_name }
+    })
+    named
+}

@@ -1,0 +1,74 @@
+/// One way in for every speech service: what to use, live words, and a finished recording.
+namespace speech
+
+/// Which service recognises the speech, and with what.
+pub struct Setup {
+    /// `elevenlabs`, `microsoft`, `xai`, `mistral`, `litellm` or `local`.
+    pub provider: str = "elevenlabs"
+    /// The model for a finished recording; the live model follows from it.
+    pub model: str = "scribe_v3"
+    pub language: str = "auto"
+    /// Empty for the service's own address; tests and compatible servers give another. A finished
+    /// recording goes to a `ws://` address over HTTP.
+    pub endpoint: str = ""
+    /// The Azure region of the Microsoft service.
+    pub azure_region: str = ""
+    pub remote_model: Option<str> = .None
+    pub key: Result<str, Error> = .Ok("")
+    /// Words the service should expect. No service gets them yet, as in the present app.
+    pub vocabulary: Vec<str> = []
+}
+
+/// What a service made of a finished recording.
+pub struct Heard {
+    pub text: str = ""
+    pub language: str = ""
+    pub id: Option<str> = .None
+    /// When each word was said, for the services that tell; empty for the others.
+    pub words: Vec<TimedWord> = []
+}
+
+/// One word with its place in the recording, in milliseconds.
+@derive(Eq, Show)
+pub struct TimedWord { pub text: str, pub from_ms: u64, pub to_ms: u64 }
+
+priv fn Setup.open_key(s: Setup) -> str fails { Error } {
+    match s.key {
+        .Ok(k) => k.clone()
+        .Err(e) => fail e.clone()
+    }
+}
+
+/// Whether the service can give words while the person still speaks.
+pub fn Setup.live(s: Setup) -> bool { s.provider is "elevenlabs" | "microsoft" | "xai" | "mistral" }
+
+/// Fails when the key that the service needs is missing.
+pub fn Setup.check(s: Setup) fails { Error } {
+    if s.open_key()?.is_empty() && s.provider != "litellm" { fail Error { message: missing_key(s.provider) } }
+}
+
+/// Opens a live session. Ask `live` first.
+pub fn listen(s: Setup) -> Session needs { Socket } fails { Error } {
+    let never = std.sync.Atomic.new(false)
+    listen_until(s, never)?
+}
+
+/// `listen`, given up early with a failure once another thread sets `stop`.
+pub fn listen_until(s: Setup, stop: std.sync.Atomic<bool>) -> Session needs { Socket } fails { Error } {
+    let id = fresh_id()
+    connect(service_name(s.provider), door(s, s.open_key()?, id)?, stop)?
+}
+
+/// Recognises a finished recording: 16 kHz, 16-bit mono samples. It may take as long as the service needs.
+pub fn transcribe(s: Setup, pcm: [u8]) -> Heard needs { Socket, std.sys.Clock } fails { Error } {
+    let never = std.sync.Atomic.new(false)
+    transcribe_until(s, pcm, never)?
+}
+
+/// `transcribe`, ended early with a failure once another thread sets `stop`.
+pub fn transcribe_until(s: Setup, pcm: [u8], stop: std.sync.Atomic<bool>) -> Heard needs { Socket, std.sys.Clock } fails { Error } {
+    if s.provider == "local" {
+        fail Error { message: "This speech service cannot recognise a finished recording yet." }
+    }
+    recognise(s, s.open_key()?, pcm, stop)?
+}

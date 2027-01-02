@@ -1,0 +1,76 @@
+/// From a finished recording to a kept meeting, and the sentence for the person in every case.
+namespace meeting
+
+/// How a recognition ended.
+pub struct Outcome {
+    /// What to show.
+    pub status: str
+    pub succeeded: bool = false
+    /// Words that could not be kept. Show them, or they are lost.
+    pub unsaved: str = ""
+}
+
+/// The moment a meeting starts, in the archive's form.
+pub fn now() -> str needs { std.sys.Clock } {
+    let utc = std.time.utc(std.sys.Clock.wall())
+    let micros = std.time.format_civil(utc, "%N")[0..6].clone()
+    "${std.time.format_civil(utc, "%FT%T")}${if micros == "000000" { "" } else { ".$micros" }}Z"
+}
+
+/// The words for what is still there after a failure.
+priv fn failure(why: str, transcript: str, path: str) -> Outcome {
+    let review = if transcript.is_empty() { "" } else { "The completed transcript is available in the Capture editor for manual review. " }
+    let left = if path.is_empty() { "No Meeting audio was retained." } else { "The private recording remains available at $path." }
+    Outcome { status: "Meeting could not complete: $why $review$left", unsaved: transcript.clone() }
+}
+
+priv fn retry_failure(why: str, transcript: str) -> Outcome {
+    let review = if transcript.is_empty() { "" } else { " The completed transcript is available in the Capture editor for manual review." }
+    Outcome { status: "Meeting retry failed: $why The private recording remains available.$review", unsaved: transcript.clone() }
+}
+
+priv fn keep(archive: std.sync.Mutex<Archive>, r: Record) -> bool needs { std.sys.Fs } {
+    archive.with { mut a =>
+        let kept: Result<Record, store.Error> = try { a.save(r)? }
+        kept is .Ok(_)
+    }
+}
+
+/// Has a recording recognised and keeps it. A failed recognition keeps the sound for another try; Incognito keeps nothing.
+pub fn complete(archive: std.sync.Mutex<Archive>, r: Recording, scribe: Scribe, stop: std.sync.Atomic<bool>) -> Outcome needs { speech.Socket, std.sys.Fs, std.sys.Random } {
+    let incognito = r.path.is_empty()
+    let row = Record {
+        id: r.id.clone(), timestamp: r.started.clone(), duration: r.seconds(), language: scribe.language.clone(), sources: r.sources.clone()
+        recording: if incognito { .None } else { .Some("${r.id}.wav") }, warnings: r.warnings.clone()
+    }
+    let .Some(h) = scribe.hear(r.pcm, stop) else {
+        if incognito { return failure("Meeting transcription failed and Incognito audio was erased.", "", "") }
+        row.failed = true
+        if keep(archive, row) { return failure("Meeting transcription failed. Its private recording is retained for explicit retry.", "", r.path) }
+        return failure("Meeting transcription failed; its audio remains private but the archive index could not be saved.", "", r.path)
+    }
+    let done = with_words(row, h)
+    if !incognito && !keep(archive, done) { return failure("Meeting transcript completed, but the private archive index could not be saved.", done.transcript, r.path) }
+    let said = if incognito { "Meeting transcribed in memory. Incognito audio and metadata were erased." } else { "Meeting transcribed and saved to the private Meeting archive." }
+    for w in r.warnings { said.push(" $w") }
+    // Without an archive the words are only here.
+    Outcome { status: said, succeeded: true, unsaved: if incognito { done.transcript.clone() } else { "" } }
+}
+
+priv fn with_words(r: Record, h: Heard) -> Record {
+    Record { transcript: h.text.clone(), turns: h.turns.clone(), insights: insights(h.text), language: h.language.clone(), transcription: h.id.clone(), failed: false, ..r.clone() }
+}
+
+/// Recognises the kept sound of a meeting again.
+pub fn retry(archive: std.sync.Mutex<Archive>, id: str, scribe: Scribe, stop: std.sync.Atomic<bool>) -> Outcome needs { speech.Socket, std.sys.Fs, std.sys.Random } {
+    let found: Option<(Record, Option<str>)> = archive.with { mut a => match (try a.find(id)) { .Ok(r) => .Some((r.clone(), a.recording(r))), .Err(_) => .None } }
+    let .Some((row, path)) = found else { return retry_failure("History entry no longer exists", "") }
+    let .Some(file) = path else { return retry_failure("This meeting has no managed recording available for retry.", "") }
+    let again = "Meeting transcription failed again. Its private recording remains available."
+    let .Ok(bytes) = (try std.sys.Fs.read(file)) else { return retry_failure(again, "") }
+    let .Some(pcm) = samples(bytes) else { return retry_failure(again, "") }
+    let .Some(h) = Scribe { language: row.language.clone(), ..scribe.clone() }.hear(pcm, stop) else { return retry_failure(again, "") }
+    let done = with_words(row, h)
+    if !keep(archive, done) { return retry_failure("Meeting retry completed, but the private archive index could not be saved.", done.transcript) }
+    Outcome { status: "Meeting transcription recovered. Review or copy it explicitly from Meeting.", succeeded: true }
+}

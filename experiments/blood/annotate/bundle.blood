@@ -1,0 +1,202 @@
+/// The folder an agent reads: `NN.png` pictures, `sheet.png`, `summary.md` and `annotation.json`, all
+/// readable by this account only. Its path never changes, because the summary was delivered with it.
+namespace annotate
+
+priv const SHEET: str = "sheet.png"
+/// What was said is shortened past this many characters.
+priv const MAX_SAID: u64 = 220
+priv const MAX_SUMMARY_BYTES: u64 = 65_536
+/// Fresh names tried before giving up; each has 32 random bits.
+priv const NAME_ATTEMPTS: u64 = 8
+
+/// A finished bundle. `keyframes` belongs in its history row.
+pub struct Bundle { summary: str, keyframes: u64 }
+
+/// Takes a new name for a bundle in the `annotations` folder and creates its folder, private to this
+/// account. A name in `used` (those with a history row) or on disk is never taken again.
+pub fn reserve_bundle(annotations: str, used: [str]) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let refused = Error { message: "Could not reserve a new screen annotation directory." }
+    let there = try std.sys.Fs.lstat(annotations)
+    if there is .Err(_) {
+        if (try std.path.parent(annotations)) is .Ok(parent) { let _done = (try std.sys.Fs.make_dir_all(parent)).is_ok() }
+        if (try std.sys.Fs.create_dir_mode(annotations, 0o700)).is_err() { fail refused }
+    }
+    for _ in 0..NAME_ATTEMPTS {
+        let .Ok(bytes) = (try std.sys.Random.bytes(4)) else { fail refused }
+        let id = std.enc.hex_str(bytes)
+        let taken = false
+        for name in used { if name == id { taken = true } }
+        if taken { continue }
+        // Creating the folder is the reservation: it fails when the name exists.
+        match (try std.sys.Fs.create_dir_mode(bundle_folder(annotations, id)?, 0o700)) {
+            .Ok(_) => return id
+            .Err(e) => if e.kind != .Exists { fail refused }
+        }
+    }
+    fail refused
+}
+
+/// Whether `id` can name a bundle: eight hex digits, or a UUID from an earlier release.
+priv fn valid_id(id: str) -> bool {
+    if id.len() != 8 && id.len() != 36 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let dash = id.len() == 36 && (i == 8 || i == 13 || i == 18 || i == 23)
+        if dash != (b == '-') || (!dash && (!std.text.is_ascii_hexdigit(b) || std.text.is_ascii_upper(b))) { return false }
+    }
+    true
+}
+
+/// The folder of a bundle; links and other names are refused.
+pub fn bundle_folder(annotations: str, id: str) -> str needs { std.sys.Fs } fails { Error } {
+    if !valid_id(id) || is_link(annotations) { fail Error { message: "Invalid annotation identifier." } }
+    let folder = "$annotations/$id"
+    if is_link(folder) { fail Error { message: "Annotation is outside its managed directory." } }
+    folder
+}
+
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } { if (try std.sys.Fs.lstat(path)) is .Ok(stat) { .Some(stat.kind) } else { .None } }
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } { kind_of(path) == .Some(.Symlink) }
+
+/// A bundle's summary, or `.None` when it was not written.
+pub fn bundle_summary(annotations: str, id: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let file = "${bundle_folder(annotations, id)?}/summary.md"
+    let .Ok(data) = (try std.sys.Fs.read_regular_bounded_nofollow(file, MAX_SUMMARY_BYTES)) else { return .None }
+    (try data.to_str()).ok()
+}
+
+/// Whether a bundle was written to its end: the summary, written last, is there and so is every picture
+/// its data lists. An unfinished one is removed, not recovered.
+pub fn bundle_is_complete(annotations: str, id: str) -> bool needs { std.sys.Fs } {
+    let .Ok(folder) = (try bundle_folder(annotations, id)) else { return false }
+    if kind_of("$folder/summary.md") != .Some(.File) { return false }
+    let read: Option<str> = try std.sys.Fs.read_text("$folder/annotation.json")
+    let .Some(text) = read else { return false }
+    let .Ok(data) = (try std.json.Value.parse(text)) else { return false }
+    let .Some(keyframes) = data.get_view("keyframes") else { return false }
+    if !keyframes.is_array() || keyframes.len() == 0 { return false }
+    for i in 0..keyframes.len() {
+        let .Some(keyframe) = keyframes.at_view(i) else { return false }
+        let .Some(file) = keyframe.get_view("file") else { return false }
+        let name = file.as_str() ?? ""
+        if !is_picture(name) || kind_of("$folder/$name") != .Some(.File) { return false }
+    }
+    true
+}
+
+/// Whether a name is a keyframe's: `NN.png`, or `frames/frame-NN.png` from an earlier release.
+priv fn is_picture(name: str) -> bool {
+    let start: u64 = if name.starts_with("frames/frame-") { 13 } else { 0 }
+    if !name.ends_with(".png") || name.len() <= start + 4 { return false }
+    for i in start..name.len() - 4 { if !std.text.is_ascii_digit(name.byte(i)) { return false } }
+    true
+}
+
+/// A bundle's pictures in order, as paths inside it, for “Copy as path”.
+pub fn bundle_pictures(annotations: str, id: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let folder = bundle_folder(annotations, id)?
+    let names: Vec<str> = []
+    for prefix in ["", "frames/"] {
+        let .Ok(entries) = (try std.sys.Fs.list("$folder/$prefix")) else { continue }
+        for entry in entries { if entry.kind == .File && is_picture("$prefix${entry.name}") { names.push("$prefix${entry.name}") } }
+    }
+    names.sort()
+    names
+}
+
+/// Deletes a bundle with everything in it; one that is already gone is no failure. Its conversation's
+/// deletion, pruning and merging decide when.
+pub fn delete_bundle(annotations: str, id: str) needs { std.sys.Fs } fails { Error } {
+    let folder = bundle_folder(annotations, id)?
+    if kind_of(folder).is_none() { return }
+    if (try std.sys.Fs.remove_tree(folder)).is_err() { fail Error { message: "The screen annotation could not be deleted." } }
+}
+
+/// The dictation followed by the summary, as it is delivered. History and editor keep only the dictation.
+pub fn delivered_text(text: str, summary: str) -> str { if summary.is_empty() { text.clone() } else { "${text.trim_end()}\n\n$summary" } }
+
+/// What was said in at most `MAX_SAID` characters, cut between words.
+priv fn shortened(text: str) -> str {
+    let whole = std.text.join(text.split_whitespace(), " ")
+    let cut = ""
+    let count: u64 = 0
+    for c in whole.chars() {
+        if count == MAX_SAID {
+            let end = (try cut.rfind(" ")).ok() ?? cut.len()
+            return "${cut[0..end]}…"
+        }
+        cut.push_char(c)
+        count += 1
+    }
+    whole
+}
+
+/// The file of a picture: its number in two digits.
+priv fn picture_file(index: u64) -> str { if index < 10 { "0$index.png" } else { "$index.png" } }
+
+/// One line about the recording and one for each picture, with full paths an agent can open.
+priv fn summary_of(folder: str, duration_ms: u64, keyframes: [Keyframe]) -> str {
+    let plural = if keyframes.len == 1 { "" } else { "s" }
+    let text = "[Screen annotation · ${clock(duration_ms)} · ${keyframes.len} keyframe$plural · contact sheet $folder/$SHEET]\n"
+    for k in keyframes {
+        let said = shortened(k.said)
+        let quote = if said.is_empty() { "" } else { " “$said”" }
+        text.push("- #${k.index} (${clock(k.t)}) [${k.event}]$quote $folder/${picture_file(k.index)}\n")
+    }
+    text
+}
+
+/// Writes the bundle into the folder `reserve_bundle` made: pictures first, the summary last. `font` is
+/// the bold text face for badges. Takes a second or so; keep it off the main thread.
+pub fn write_bundle(folder: str, capture: Capture, transcript: Transcript, font: [u8]) -> Bundle needs { std.sys.Fs } fails { Error } {
+    if capture.strokes.is_empty() { fail Error { message: "This recording has no marks to annotate." } }
+    let uncaptured = Error { message: "The screen was not captured, so no keyframes could be drawn." }
+    let marks = marks_of(capture.strokes)
+    let keyframes = keyframes_of(capture, marks, transcript)
+    if keyframes.is_empty() { fail uncaptured }
+    let pictures: Vec<image.Image> = []
+    let crops: Vec<Area> = []
+    for k in keyframes {
+        let frame = capture.frames[k.frame]
+        let .Some(screen) = capture.screens.get_view(screen_index(capture.screens, frame.screen)) else { fail uncaptured }
+        let area = crop(k, marks, frame, screen)
+        let source = if frame.held.is_empty() { load(frame.path)? } else { decoded(frame.held.view_of())? }
+        let drawn: Option<image.Image> = try keyframe_image(source, k, area, marks, capture.strokes, screen, font)
+        let .Some(picture) = move drawn else { fail Error { message: "Could not draw a keyframe." } }
+        write_picture("$folder/${picture_file(k.index)}", picture)?
+        crops.push(area)
+        pictures.push(move picture)
+    }
+    let .Ok(sheet) = (try contact_sheet(pictures)) else { fail Error { message: "Could not draw a keyframe." } }
+    write_picture("$folder/$SHEET", sheet)?
+    let .Ok(data) = (try std.json.format_pretty(data_of(capture, transcript, marks, keyframes, crops).encode())) else { fail unsaved() }
+    let summary = summary_of(folder, capture.duration_ms, keyframes)
+    write_private("$folder/annotation.json", std.bytes.of_str("$data\n"))?
+    write_private("$folder/summary.md", std.bytes.of_str(summary))?
+    Bundle { summary, keyframes: keyframes.len() }
+}
+
+priv fn screen_index(screens: [Screen], name: str) -> u64 {
+    for i in 0..screens.len { if screens[i].name == name { return i } }
+    screens.len
+}
+
+priv fn unsaved() -> Error { Error { message: "The screen annotation could not be saved." } }
+
+priv fn write_picture(path: str, picture: image.Image) needs { std.sys.Fs } fails { Error } {
+    let .Ok(png) = (try image.png_encode(picture)) else { fail Error { message: "Could not draw a keyframe." } }
+    write_private(path, png)?
+}
+
+/// Writes a file only this account can read, whole or not at all, into a folder that exists: a bundle
+/// deleted while it is written stays deleted.
+priv fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let partial = "$path.part"
+    let .Ok(fd) = (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(partial), .CreateNew, 0o600)) else { fail unsaved() }
+    let written = (try std.sys.Fs.write_all(fd, bytes)).is_ok() && (try std.sys.Fs.sync(fd, .Ordered)).is_ok()
+    let closed = (try std.sys.Fs.close(move fd)).is_ok()
+    if !written || !closed || (try std.sys.Fs.rename(partial, path)).is_err() {
+        let _done = (try std.sys.Fs.remove(partial)).is_ok()
+        fail unsaved()
+    }
+}

@@ -1,0 +1,26 @@
+#!/bin/sh
+# The pinned compiler at low priority, and never on battery. All builds together stay within
+# 4 cores and 8 GB, because the limit sits on the slice they share.
+here=$(dirname "$(readlink -f "$0")")
+# A Mac has no such slice: there it is one build at a time with 2 jobs.
+if [ "$(uname -s)" = Darwin ]; then
+  case "$(pmset -g batt)" in *"'Battery Power'"*) echo "on battery: not building" >&2; exit 75 ;; esac
+  if [ "${1:-}" = test ]; then
+    # The usual scratch folder is too deep for the sockets that tests make. And whatever a test starts by mistake, it
+    # reaches neither the browser, the keychain, the clipboard nor the microphone's permission.
+    export TMPDIR=/private/tmp
+    apart=$here/../build/apart; mkdir -p "$apart"
+    for word in open osascript pbcopy pbpaste security tccutil; do ln -sf /usr/bin/false "$apart/$word"; done
+    export PATH="$apart:$PATH"
+  fi
+  export BLOOD_JOBS="${BLOOD_JOBS:-2}"
+  exec nice -n 15 "${BLOOD_HOME:-$HOME/.local/share/blood/0.0.28}/blood" "$@"
+fi
+for ac in /sys/class/power_supply/A*/online; do
+  [ -r "$ac" ] && [ "$(cat "$ac")" = 0 ] && { echo "on battery: not building" >&2; exit 75; }
+done
+export BLOOD_CC="$here/wgpu-clang" BLOOD_JOBS="${BLOOD_JOBS:-4}"
+systemctl --user set-property --runtime mluvablood.slice CPUQuota=400% MemoryMax=8G MemorySwapMax=0
+# Two at a time over all copies of this folder; the others wait.
+exec flock "${XDG_RUNTIME_DIR:-/tmp}/mluva-blood-build.$(($$ % 2))" systemd-run --user --scope --quiet --collect --slice=mluvablood.slice \
+  nice -n 15 "${BLOOD_HOME:-$HOME/.local/share/blood/0.0.28}/blood" "$@"

@@ -1,0 +1,222 @@
+/// The ElevenLabs Scribe realtime protocol: its URL, its messages and the text they add up to.
+/// Nothing here touches the network.
+namespace speech
+
+pub const REALTIME_ENDPOINT: str = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
+pub const REALTIME_MODEL: str = "scribe_v3_live"
+
+/// Audio is committed at least this often: 25 seconds of 16 kHz, 16-bit mono PCM.
+pub const COMMIT_INTERVAL_BYTES: u64 = 800_000
+
+priv const INVALID_EVENT: str = "ElevenLabs returned an invalid realtime transcription event."
+
+/// A failure in words a user can read. It never contains the key or the service's own message.
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+@derive(Eq, Show)
+pub enum Event {
+    Partial { text: str }
+    Committed { text: str }
+    /// The service changed a finished segment: all finished text so far, corrected.
+    Corrected { text: str }
+    Failed { message: str }
+    Closed
+}
+
+/// The realtime model that pairs with a batch model.
+pub fn realtime_model(batch_model: str) -> str {
+    if batch_model == "scribe_v2" { "scribe_v2_realtime" } else { REALTIME_MODEL.clone() }
+}
+
+@derive(Eq)
+priv struct Pair { key: str, value: str }
+
+priv fn set_pair(mut pairs: Vec<Pair>, key: str, value: str) {
+    for pair in mut pairs {
+        if pair.key == key {
+            pair.value = value.clone()
+            return
+        }
+    }
+    pairs.push(Pair { key: key.clone(), value: value.clone() })
+}
+
+priv fn form_decoded(text: str) -> str {
+    let decoded = ""
+    std.enc.push_percent_decode_form_lossy(mut decoded, text)
+    decoded
+}
+
+/// Adds the session's settings to `endpoint`, replacing those already in its query. The language
+/// `auto` asks the service to detect it.
+pub fn realtime_url(endpoint: str, language: str, model: str) -> str {
+    let hash = endpoint.find("#") ?? endpoint.len()
+    let question = endpoint[0..hash].find("?") ?? hash
+    let pairs: Vec<Pair> = []
+    if question < hash {
+        let query = endpoint[question + 1..hash].clone()
+        for part in query.split("&") {
+            if part.is_empty() { continue }
+            let equals = part.find("=") ?? part.len()
+            let value = if equals < part.len() { form_decoded(part[equals + 1..part.len()]) } else { "" }
+            set_pair(mut pairs, form_decoded(part[0..equals]), value)
+        }
+    }
+    set_pair(mut pairs, "model_id", model)
+    set_pair(mut pairs, "audio_format", "pcm_16000")
+    set_pair(mut pairs, "commit_strategy", "manual")
+    if language == "auto" {
+        pairs.retain({ pair => pair.key != "language_code" })
+        set_pair(mut pairs, "include_language_detection", "true")
+    } else {
+        pairs.retain({ pair => pair.key != "include_language_detection" })
+        set_pair(mut pairs, "language_code", language)
+    }
+    let url = endpoint[0..question].clone()
+    let separator = "?"
+    for pair in pairs {
+        url.push(separator)
+        std.url.encode_form(mut url, pair.key)
+        url.push("=")
+        std.url.encode_form(mut url, pair.value)
+        separator = "&"
+    }
+    url.push(endpoint[hash..endpoint.len()])
+    url
+}
+
+/// One message of audio for the service. `commit` asks it to finish the segment.
+priv fn audio_message(pcm: [u8], commit: bool) -> str {
+    let audio = std.enc.base64_str(pcm, .Standard)
+    let end = if commit { ",\"commit\":true}" } else { "}" }
+    "{\"message_type\":\"input_audio_chunk\",\"audio_base_64\":\"$audio\"$end"
+}
+
+priv fn parse_message(message: [u8]) -> std.json.Value fails { Error } {
+    let value = std.json.Value.parse_bytes(message) catch {
+        std.json.Bad { .. } => fail Error { message: INVALID_EVENT.clone() }
+    }
+    if !value.is_object() { fail Error { message: INVALID_EVENT.clone() } }
+    value
+}
+
+priv fn text_field(message: std.json.Value, key: str) -> Option<str> {
+    if message.get_view(key) is .Some(value) { value.as_str() } else { .None }
+}
+
+/// The user's words for an error the service reports; its own text is never repeated.
+priv fn service_error(message: std.json.Value) -> Option<str> {
+    let .Some(kind) = text_field(message, "message_type") else { return .None }
+    match kind {
+        "auth_error" | "scribe_auth_error" => .Some("ElevenLabs rejected realtime transcription authentication.")
+        "rate_limited" | "quota_exceeded" => .Some("ElevenLabs realtime transcription is rate limited.")
+        _ => if kind.ends_with("_error") || text_field(message, "error").is_some() {
+            .Some("ElevenLabs realtime transcription failed.")
+        } else {
+            .None
+        }
+    }
+}
+
+/// Reads the first message of a session and returns the session's id.
+priv fn session_id(message: [u8]) -> str fails { Error } {
+    let event = parse_message(message)?
+    if text_field(event, "message_type") != .Some("session_started") {
+        fail Error { message: service_error(event) ?? not_ready("ElevenLabs") }
+    }
+    let id = text_field(event, "session_id") ?? ""
+    if id.is_empty() {
+        fail Error { message: "ElevenLabs returned an invalid realtime session response." }
+    }
+    id
+}
+
+/// Reads one message of a started session. Messages the client has no use for give `.None`.
+priv fn decode(message: [u8]) -> Option<Event> {
+    let event = parse_message(message) catch {
+        Error { message: reason } => return .Some(.Failed(reason))
+    }
+    let .Some(kind) = text_field(event, "message_type") else { return .Some(.Failed(INVALID_EVENT.clone())) }
+    if service_error(event) is .Some(reason) { return .Some(.Failed(reason.clone())) }
+    let partial = kind == "partial_transcript" || kind == "final_transcript"
+    if !partial && kind != "committed_transcript" { return .None }
+    let .Some(text) = text_field(event, "text") else { return .Some(.Failed(INVALID_EVENT.clone())) }
+    let words = trim(text).to_owned()
+    if partial { .Some(.Partial(words)) } else { .Some(.Committed(words)) }
+}
+
+/// `text` without the whitespace around it, counting the four information separators as Mluva does.
+pub fn trim(text: str) -> view str {
+    let start = text.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        let code: u32 = next.c
+        if !std.text.is_whitespace(next.c) && !(code >= 0x1c && code <= 0x1f) {
+            start = std.num.min(start, at)
+            end = at + next.len
+        }
+        at += next.len
+    }
+    text[std.num.min(start, end)..end]
+}
+
+priv fn append_segment(mut text: str, segment: str) {
+    let words = trim(segment)
+    if words.is_empty() { return }
+    if !text.is_empty() { text.push(" ") }
+    text.push(words)
+}
+
+/// The text of a session so far: committed segments stay, the volatile end changes.
+@derive(Eq, Show)
+pub struct Transcript {
+    pub committed: str = ""
+    pub volatile: str = ""
+}
+
+pub fn Transcript.new() -> Transcript { Transcript {} }
+
+pub fn Transcript.apply(mut t: Transcript, event: Event) {
+    match event {
+        .Partial(text) => { t.volatile = trim(text).to_owned() }
+        .Committed(text) => {
+            t.volatile = ""
+            append_segment(mut t.committed, text)
+        }
+        .Corrected(text) => {
+            t.volatile = ""
+            t.committed = trim(text).to_owned()
+        }
+        .Failed(_) | .Closed => {}
+    }
+}
+
+/// Committed and volatile text joined by single spaces, for display.
+pub fn Transcript.text(t: Transcript) -> str {
+    let text = t.committed.clone()
+    append_segment(mut text, t.volatile)
+    text
+}
+
+/// What was sent since the last commit, and how many commits the service has answered.
+@derive(Copy, Eq, Show)
+pub struct Commits { unsent: u64 = 0, sent: u64 = 0, answered: u64 = 0, finishing: bool = false }
+
+/// Whether a final commit is needed: always once per session, later only for audio not yet committed.
+pub fn Commits.needs_final(c: Commits, pcm_len: u64) -> bool { pcm_len > 0 || c.unsent > 0 || c.sent == 0 }
+
+/// Counts sent audio and says whether the interval is reached and a commit must follow.
+pub fn Commits.add_audio(mut c: Commits, bytes: u64) -> bool {
+    c.unsent += bytes
+    c.unsent >= COMMIT_INTERVAL_BYTES
+}
+
+pub fn Commits.commit(mut c: Commits) {
+    c.unsent = 0
+    c.sent += 1
+}
+
+pub fn Commits.settled(c: Commits) -> bool { c.finishing && c.answered >= c.sent }
