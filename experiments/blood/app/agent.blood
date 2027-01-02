@@ -6,12 +6,14 @@ priv const SECOND: u64 = 1_000_000_000
 /// How long a finished message waits before it goes out.
 pub const CANCEL_NS: u64 = 2 * SECOND
 priv const LONGEST_NS: u64 = 300 * SECOND
-priv const LOOK_NS: u64 = 2 * SECOND
+priv const LOOK_NS: u64 = 19 * SECOND / 10
+/// How often the countdown looks at the clock.
+priv const TICK_NS: u64 = SECOND / 10
 priv const MAX_MESSAGE: u64 = 32_768
 
 /// Why a message stayed a draft.
 @derive(Copy, Eq)
-pub enum Reason { Kept, Edited, Unavailable, Cancelled, Interrupted, Empty, TooLong, Rejected }
+pub enum Reason { Kept, Edited, RecipientChanged, Unavailable, Cancelled, Interrupted, Empty, TooLong, Rejected, Busy }
 
 @derive(Copy, Eq)
 pub enum Phase { Nothing, Recording, Finalizing, Grace { deadline: u64 }, Draft(Reason), Submitting, Delivered, Held, Unconfirmed }
@@ -27,6 +29,7 @@ pub struct Attempt {
     /// The words that lead the agent to what was drawn on the screen.
     pub extra: str = ""
     started: u64 = 0
+    released: u64 = 0
     finished: u64 = 0
     submitted: u64 = 0
     disarmed: Option<Reason> = .None
@@ -43,7 +46,7 @@ pub struct Settings {
 }
 
 /// Work for the couriers, who may wait on other programs.
-pub enum Job { Look { socket: str }, Send { id: str, target: agents.Target, text: str, history: str }, Speak { text: str, voice: str }, SaveKey { provider: str, key: str }, Devices }
+pub enum Job { Look { socket: str }, Send { id: str, target: agents.Target, text: str, history: str }, Speak { text: str, voice: str }, SaveKey { provider: str, key: str }, Devices, Notify { earlier: u32, title: str, body: str } }
 
 pub enum Word {
     Found(agents.Found)
@@ -53,11 +56,17 @@ pub enum Word {
     Mute(str)
     Said(str)
     Devices(desktop.Devices)
+    /// The number of the notice that is on the desktop now.
+    Notified(u32)
 }
 
 pub enum Msg {
     Wheel(mluva.wheel.Msg)
-    Open
+    /// Opens or closes the list of sessions, and narrows it.
+    List
+    Find(str)
+    /// The session at that place of the list, or none.
+    Pick(Option<u64>)
     Record
     Keep
     Cancel
@@ -88,6 +97,8 @@ pub enum Ask {
     Save
     /// Another session was chosen; Incognito keeps that to itself.
     Remember
+    /// Ends a spoken status.
+    Hush
     CopyText(str)
 }
 
@@ -102,6 +113,24 @@ pub struct State {
     pub busy: bool = false
     /// The recorder has started since the attempt began, so its end is the end of the words.
     pub heard_start: bool = false
+    /// The running recording was started here but only keeps its words.
+    keeping: bool = false
+    kept_runs: bool = false
+    /// Incognito: nothing is spoken.
+    pub secret: bool = false
+    /// The panel can be seen, so what it says about the session is kept fresh.
+    pub watched: bool = false
+    /// The time of day in nanoseconds, which goes on while the computer sleeps.
+    pub wall: u64 = 0
+    last_wall: u64 = 0
+    /// Why the last spoken status did not come out.
+    mute_why: str = ""
+    listing: bool = false
+    find: str = ""
+    notice: u32 = 0
+    /// The open wheel in the timing log, and since when it is open.
+    wheel_id: str = ""
+    wheel_since: u64 = 0
     looked: u64 = 0
     looking: bool = false
     now: u64 = 0
@@ -118,16 +147,37 @@ pub fn State.target(s: State) -> Option<agents.Target> { if s.wheel.selected is 
 
 priv fn ledger_route(t: agents.Target) -> store.Route { match t.delivery() { .Queue => .QueuedAgent, .Prefill => .PrefilledAgent, _ => .GuardedAgent } }
 
+/// What to tell the person outside the window when a message did not go out and they did not stop it themselves.
+/// It never carries the text.
+priv fn undelivered(phase: Phase) -> str {
+    match phase {
+        .Unconfirmed => "Delivery is unconfirmed. Check that session before you send it again from Mluva."
+        .Held => "The session holds your message until you approve it there."
+        .Draft(why) => match why {
+            .RecipientChanged | .Unavailable | .Rejected => "The session is gone or cannot take a message. Your text is kept in Mluva."
+            .Busy => "The session was busy. Your text is kept in Mluva."
+            .Interrupted => "Sending was interrupted. Your text is kept in Mluva."
+            .TooLong => "The message is too long. Your text is kept in Mluva."
+            .Empty => "No words were recognized."
+            .Kept | .Edited | .Cancelled => ""
+        }
+        _ => ""
+    }
+}
+
 /// Writes a step of the attempt down, once, and tells the history what became of the text.
 priv fn State.step(mut s: State, event: store.RouteEvent, outcome: str) {
     let a = s.attempt
-    let from = if a.submitted > 0 { a.submitted } else if a.finished > 0 { a.finished } else { a.started }
+    let from = if event is .CountdownStarted { a.released } else if a.submitted > 0 { a.submitted } else if a.finished > 0 { a.finished } else { a.started }
     s.asks.push(.Step { session: a.id.clone(), event, route: ledger_route(a.target), seconds: (s.now - std.num.min(from, s.now)).to_f64() / 1_000_000_000.0 })
     if !outcome.is_empty() && !a.history.is_empty() { s.asks.push(.Outcome { id: a.history.clone(), outcome: outcome.clone() }) }
 }
 
 priv fn State.enter(mut s: State, phase: Phase) {
     s.attempt.phase = phase
+    let body = undelivered(phase)
+    // The window is behind the agent's, so its own line alone goes unseen.
+    if !body.is_empty() { s.asks.push(.Job(.Notify { earlier: s.notice, title: "Not sent to ${s.attempt.target.display_name()}", body })) }
     match phase {
         .Grace { .. } => s.step(.CountdownStarted, "")
         .Held => s.step(.SendHeld, "held")
@@ -139,7 +189,9 @@ priv fn State.enter(mut s: State, phase: Phase) {
         .Draft(why) => match why {
             .Kept => s.step(.DraftKept, "draft-kept")
             .Edited => s.step(.DraftEdited, "draft-kept")
+            .RecipientChanged => s.step(.DraftRecipientChanged, "recipient-unavailable")
             .Unavailable => s.step(.DraftUnavailable, "recipient-unavailable")
+            .Busy => s.step(.DraftBusy, "busy")
             .Rejected => s.step(.SendRejected, "recipient-unavailable")
             .Cancelled => s.step(.DraftCancelled, "cancelled")
             .Interrupted => s.step(.DraftInterrupted, "draft-kept")
@@ -162,14 +214,20 @@ priv fn State.begin(mut s: State) -> Option<str> {
     .None
 }
 
+/// Starts a recording that only keeps its words.
+priv fn State.keep_words(mut s: State) {
+    s.wheel.open = false
+    s.keeping = true
+    s.asks.push(.Listen { agent: false })
+}
+
 /// Records for the chosen session. One that nothing can be sent to gets a recording that only keeps its words.
 pub fn State.record(mut s: State) -> Option<str> {
     if !s.enabled() { return .Some("Enable agent dictation in Settings → Capture first.") }
     if s.attempt.phase is .Recording { s.asks.push(.Stop); return .None }
     if s.busy { return .Some("Finish the current recording or delivery first.") }
     if s.target() is .Some(t) { if t.draft_only() {
-        s.wheel.open = false
-        s.asks.push(.Listen { agent: false })
+        s.keep_words()
         return .None
     } }
     if s.begin() is .Some(why) { return .Some(why) }
@@ -180,20 +238,25 @@ pub fn State.record(mut s: State) -> Option<str> {
 /// The agent key: it sends a waiting message at once, stops a running recording, records from the open wheel, or opens it.
 pub fn State.press(mut s: State) -> Option<str> {
     if s.send_now() { return .None }
-    if s.attempt.phase is .Recording { s.asks.push(.Stop); return .None }
+    if s.attempt.phase is .Recording || s.keeping && s.busy { s.asks.push(.Stop); return .None }
     if s.wheel.open { return s.record() }
     if !s.enabled() { return .Some("Enable agent dictation in Settings → Capture first.") }
     if s.busy { return .None }
-    s.reply = ""
+    s.asks.push(.Hush)
     s.look()
     s.wheel.agent_key = s.settings.agent_key.clone()
+    let before = s.target()
     s.wheel.show(s.now)
+    if before is .None && s.wheel.selected is .Some(_) { s.asks.push(.Remember) }
     .None
 }
 
+/// The person wants another recipient: a message that waits for the old one stays a draft, whatever is found.
+pub fn State.switching(mut s: State) { let _ = s.disarm(.RecipientChanged); s.asks.push(.Hush) }
+
 /// Takes another recipient, or none, from outside the wheel. A message that waits for the old one stays a draft.
 pub fn State.choose(mut s: State, move t: Option<agents.Target>) {
-    let _ = s.disarm(.Interrupted)
+    s.switching()
     if t is .Some(now) {
         s.settings.enabled = true
         // A Herdr session is on one server.
@@ -206,7 +269,7 @@ pub fn State.choose(mut s: State, move t: Option<agents.Target>) {
 }
 
 /// The recorder stopped; its words are on their way.
-pub fn State.released(mut s: State) { if s.attempt.phase is .Recording { s.enter(.Finalizing) } }
+pub fn State.released(mut s: State) { if s.attempt.phase is .Recording { s.attempt.released = s.now; s.enter(.Finalizing) } }
 
 priv fn too_long(t: agents.Target, text: str) -> bool { text.len() > MAX_MESSAGE || text.char_count() > (t.route().max_characters() ?? MAX_MESSAGE) }
 
@@ -243,7 +306,7 @@ pub fn State.make_way(mut s: State) {
     let waiting = s.attempt.phase is .Grace { .. }
     let saved = !s.attempt.history.is_empty()
     let _ = s.disarm(.Interrupted)
-    if waiting { s.reply = if saved { "Sending stopped for a new dictation. The message is in History." } else { "Sending stopped for a new dictation. The message was not kept." } }
+    if waiting { s.reply = if saved { "A new recording stopped the pending send. Nothing was sent; the text is in History." } else { "A new recording stopped the pending send. Nothing was sent." } }
     s.attempt = Attempt {}
 }
 
@@ -302,6 +365,7 @@ pub fn State.hear(mut s: State, move w: Word) {
                 .Taken => { s.enter(.Delivered); s.take() }
                 .Held => s.enter(.Held)
                 .Unconfirmed => s.enter(.Unconfirmed)
+                .Busy => s.enter(.Draft(.Busy))
                 .Rejected => s.enter(.Draft(.Rejected))
             }
             s.reply = if outcome is .Accepted | .Taken { s.accepted() } else { message }
@@ -310,7 +374,8 @@ pub fn State.hear(mut s: State, move w: Word) {
             if s.attempt.id == id { s.take(); return }
             if !history.is_empty() { s.asks.push(.Outcome { id: history, outcome: "delivered" }) }
         }
-        .Mute(why) => s.reply = why
+        .Mute(why) => s.mute_why = why
+        .Notified(number) => s.notice = number
         // For the window, which takes them before they come here.
         .Said(_) | .Devices(_) => ()
     }
@@ -334,24 +399,48 @@ priv fn State.report(mut s: State, before: Option<agents.Target>) {
 }
 
 priv fn State.speak(mut s: State) {
-    if s.busy || !s.settings.spoken || s.settings.voice.is_empty() || s.reply.is_empty() { return }
+    if s.busy || s.secret || !s.settings.spoken || s.settings.voice.is_empty() || s.reply.is_empty() || s.attempt.pending() || s.attempt.phase is .Submitting { return }
+    s.mute_why = ""
     s.asks.push(.Job(.Speak { text: s.reply.clone(), voice: s.settings.voice.clone() }))
+}
+
+/// Whether the time of day moved on without this program, which has run for `awake` nanoseconds since. The computer slept
+/// or its clock was set.
+priv fn slept(before: u64, now: u64, awake: u64) -> bool {
+    let (was, is_now) = (before / 1_000_000, now / 1_000_000)
+    before > 0 && (is_now < was || is_now - was > awake / 1_000_000 + 1_000)
 }
 
 /// Once per turn of the window: the countdown, the five-minute limit and the next look around.
 pub fn State.tick(mut s: State, now: u64) {
-    let late = now - std.num.min(s.now, now)
+    let gap = now - std.num.min(s.now, now)
+    let away = slept(s.last_wall, s.wall, gap)
+    s.last_wall = s.wall
     s.now = now
     s.wheel.tick(now)
-    if s.settings.enabled && now - std.num.min(s.looked, now) > LOOK_NS && (s.wheel.open || !(s.attempt.phase is .Nothing) || now - s.looked > 10 * LOOK_NS) { s.look() }
+    s.note_wheel()
+    if s.busy { s.kept_runs = s.keeping } else if s.kept_runs { s.keeping = false; s.kept_runs = false }
+    let often = s.wheel.open || s.watched || !(s.attempt.phase is .Nothing)
+    if s.settings.enabled && now - std.num.min(s.looked, now) > (if often { LOOK_NS } else { 10 * LOOK_NS }) { s.look() }
     match s.attempt.phase {
-        .Recording => if now - s.attempt.started > LONGEST_NS { let _ = s.disarm(.Interrupted); s.asks.push(.Stop) }
+        .Recording => if now - s.attempt.started > LONGEST_NS { let _ = s.disarm(.Interrupted); s.asks.push(.Hush); s.asks.push(.Stop) }
         .Grace { deadline } => {
-            // After a sleep or a long stall nobody saw the countdown, so nothing is sent.
-            if late > SECOND || now > deadline + SECOND { s.enter(.Draft(.Interrupted)) } else if now >= deadline { s.submit() }
+            // A busy window gives back the time in which nobody could cancel. After a sleep nobody saw the countdown.
+            let until = std.num.min(deadline + gap - std.num.min(gap, TICK_NS), now + CANCEL_NS)
+            s.attempt.phase = .Grace { deadline: until }
+            if away { let _ = s.disarm(.Interrupted) } else if now >= until { s.submit() }
         }
         _ => ()
     }
+}
+
+/// Writes down when the wheel opened and for how long.
+priv fn State.note_wheel(mut s: State) {
+    if s.wheel.open == !s.wheel_id.is_empty() { return }
+    if s.wheel.open { s.wheel_id = moment(s.now); s.wheel_since = s.now }
+    let event: store.RouteEvent = if s.wheel.open { .WheelOpened } else { .WheelClosed }
+    s.asks.push(.Step { session: s.wheel_id.clone(), event, route: .Wheel, seconds: (s.now - s.wheel_since).to_f64() / 1_000_000_000.0 })
+    if !s.wheel.open { s.wheel_id = "" }
 }
 
 /// Whether anything here needs the clock soon.
@@ -371,6 +460,7 @@ priv fn State.accepted(s: State) -> str {
 /// The one line of the panel.
 pub fn State.status(s: State) -> str {
     let a = s.attempt
+    if !a.pending() && !s.mute_why.is_empty() { return s.mute_why.clone() }
     if a.phase is .Nothing {
         if !s.settings.enabled { return "Enable agent dictation in Settings → Capture." }
         if s.target() is .Some(t) { if t.draft_only() { return "${t.display_name()} · ${t.hint() ?? ""}." } }
@@ -386,6 +476,7 @@ pub fn State.status(s: State) -> str {
             let left = "${tenths / 10}.${tenths % 10} s"
             match a.target.delivery() { .Queue => "Queueing for $name in $left", .Prefill => "Placing in $name's composer in $left", _ => "Sending to $name in $left" }
         }
+        .Submitting if a.target.route() is .CodexQueue => "Handing your message to $name through Codex… a thread open in another app or terminal can take about 10 seconds to pick it up."
         .Submitting => "Submitting to $name… Cancel can no longer recall this message."
         .Delivered => agents.sent_sentence(a.target, if a.taken { .Taken } else { .Accepted })
         .Held => agents.sent_sentence(a.target, .Held)
@@ -395,7 +486,8 @@ pub fn State.status(s: State) -> str {
             .Empty => "No words recognized. Nothing was sent."
             .TooLong => "Message is too long. Split it into smaller messages; nothing was sent."
             .Cancelled => "Cancelled. Nothing was sent."
-            .Unavailable | .Rejected => "Recipient changed or unavailable. Nothing was submitted; your text stays here."
+            .Busy => agents.sent_sentence(a.target, .Busy)
+            .RecipientChanged | .Unavailable | .Rejected => "Recipient changed or unavailable. Nothing was submitted; your text stays here."
             .Interrupted => "Automatic sending stopped after an interruption. Your text stays here."
         }
     }
@@ -404,6 +496,7 @@ pub fn State.status(s: State) -> str {
 /// Sends the edited draft: the same way again, with its countdown, to the session that is chosen now.
 pub fn State.send_draft(mut s: State, text: str) -> Option<str> {
     if !(s.attempt.phase is .Draft(_)) { return .None }
+    if !s.enabled() { return .Some("Enable agent dictation in Settings → Capture first.") }
     let history = s.attempt.history.clone()
     let extra = s.attempt.extra.clone()
     if s.begin() is .Some(why) { return .Some(why) }
@@ -420,6 +513,7 @@ priv fn flag(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(
 pub fn load(path: str) -> (Settings, Option<agents.Target>, str) needs { std.sys.Fs } {
     if !((try std.sys.Fs.exists(path)).ok() ?? false) { return (Settings {}, .None, "") }
     let bad = "Agent routing settings could not be read; the original file was preserved."
+    if (try std.sys.Fs.lstat(path)) is .Ok(file) { if file.len > 16_384 { return (Settings {}, .None, "Agent routing settings are too large; the original file was preserved.") } }
     let text: Option<str> = try std.sys.Fs.read_text(path)
     let .Some(body) = text else { return (Settings {}, .None, bad) }
     let .Ok(v) = (try std.json.Value.parse(body)) else { return (Settings {}, .None, bad) }
@@ -430,12 +524,15 @@ pub fn load(path: str) -> (Settings, Option<agents.Target>, str) needs { std.sys
     }, chosen, "")
 }
 
+priv fn function_key(name: str) -> bool { for n in 1..25u64 { if name == "F$n" { return true } }; false }
+
 /// Why these settings cannot be used, if they cannot.
 pub fn Settings.trouble(s: Settings, recording_key: str) -> Option<str> {
+    if !function_key(s.agent_key) || !function_key(s.draft_key) { return .Some("Choose a function key from F1 through F24.") }
     if s.agent_key == recording_key || s.draft_key == recording_key { return .Some("Choose a key other than the dictation shortcut.") }
     if s.agent_key == s.draft_key { return .Some("Agent dictation and Keep draft need different shortcuts.") }
     if !s.socket.is_empty() && (!s.socket.starts_with("/") || s.socket.len() > 103) { return .Some("Choose an absolute local Herdr socket path.") }
-    for c in s.voice.chars() { if !(std.text.is_alphanumeric(c) || c == '-' || c == '_') { return .Some("Choose a valid ElevenLabs voice.") } }
+    for c in s.voice.chars() { if !(c < '\u{80}' && std.text.is_alphanumeric(c) || c == '-' || c == '_') { return .Some("Choose a valid ElevenLabs voice.") } }
     if s.voice.len() > 128 { .Some("Choose a valid ElevenLabs voice.") } else { .None }
 }
 
@@ -452,51 +549,106 @@ pub fn State.save(s: State, path: str) needs { std.sys.Fs } fails { store.Error 
     store.write_private(path, std.bytes.of_str(o.finish().encode()), false)?
 }
 
+/// One row of the list: name, product, folder, place, state and what recording does.
+priv fn row_label(t: agents.Target) -> str {
+    let state = t.status.id()
+    "${t.display_name()} · ${t.kind.label()} · ${t.project_name()} · ${t.place()} (${state[0..1].upper()}${state[1..]}) · ${t.delivery().verb()}"
+}
+
+/// The sessions that the list shows: their places among all, for the words typed into it.
+priv fn State.listed(s: State) -> Vec<u64> {
+    let wanted = s.find.trim().lower()
+    let out: Vec<u64> = []
+    for i in 0..s.wheel.entries.len() { if wanted.is_empty() || row_label(s.wheel.entries[i]).lower().contains(wanted) { out.push(i) } }
+    out
+}
+
+/// Whether a draft can be sent again to the session that is chosen now.
+priv fn State.can_resend(s: State) -> bool {
+    s.attempt.phase is .Draft(_) && !s.attempt.text.trim().is_empty() && s.enabled() && s.target() is .Some(t) && t.can_receive()
+}
+
 /// The panel over the dock: the session, one line of what happens, and what can be done about it.
 pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
     if !s.settings.enabled { return }
     let phase = s.attempt.phase
     let recording = phase is .Recording
     let pending = s.attempt.pending()
+    let chosen = s.target()
     v.col("agent", ui.Box { gap: 6.0, pad: ui.Insets.xy(16.0, 6.0) }) { mut v =>
+        if s.listing && !recording { list(mut v, l, s) }
         v.row("who", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-            let name = if s.target() is .Some(t) { "${t.display_name()} · ${t.kind.label()} · ${t.place()}${if mluva.wheel.caption(t).is_empty() { "" } else { " · ${mluva.wheel.caption(t)}" }}" } else { "Choose a session" }
-            mluva.look.icon_text_button(mut v, l, "session", mluva.icon.PEOPLE, name, .Plain, .Open)
-            mluva.look.icon_button(mut v, l, "refresh", mluva.icon.REFRESH, "Refresh local agent sessions", false, .Refresh)
+            let name = if chosen is .Some(t) { row_label(t) } else { "Choose a session" }
+            let about = if chosen is .Some(t) { "${t.display_name()} · ${t.whereabouts()} · ${t.delivery().verb()}" } else { "Choose a session" }
+            if recording { mluva.look.clipped(mut v, l, "session", name, .Small) } else {
+                mluva.look.icon_text_button(mut v, l, "session", mluva.icon.PEOPLE, name, .Plain, .List)
+                v.describe_label(about)
+                mluva.look.icon_button(mut v, l, "refresh", mluva.icon.REFRESH, "Refresh local agent sessions", false, .Refresh)
+            }
             v.space()
-            mluva.look.button(mut v, l, "record", if recording { "Stop and send" } else { "Dictate to agent" }, .Primary, .Record)
+            let able = chosen is .Some(t) && (t.can_receive() || t.draft_only()) && !(phase is .Finalizing | .Submitting)
+            mluva.look.button_if(mut v, l, "record", if recording { "Stop and send" } else { "Dictate to agent" }, .Primary, recording || able, .Record)
         }
         v.row("now", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            v.col("line", ui.Box { w: .Fill }) { mut v => mluva.look.text(mut v, l, "status", s.status(), if phase is .Unconfirmed | .Held { .Warning } else { .Small }) }
+            v.col("line", ui.Box { w: .Fill }) { mut v => mluva.look.text(mut v, l, "status", s.status(), if phase is .Unconfirmed | .Held { .Warning } else { .Small }); v.describe_live_polite() }
             if pending {
                 mluva.look.button(mut v, l, "keep", "Keep draft", .Plain, .Keep)
                 mluva.look.button(mut v, l, "cancel", "Cancel", .Plain, .Cancel)
             }
-            if phase is .Draft(_) { mluva.look.button(mut v, l, "send", "Send draft", .Primary, .SendDraft) }
-            if phase is .Draft(_) | .Unconfirmed | .Held { mluva.look.button(mut v, l, "copy", "Copy draft", .Plain, .CopyDraft) }
+            let draft = phase is .Draft(_) && !s.attempt.text.is_empty()
+            if draft || phase is .Unconfirmed | .Held {
+                mluva.look.button_if(mut v, l, "send", "Send draft", .Primary, s.can_resend(), .SendDraft)
+                mluva.look.button(mut v, l, "copy", "Copy draft", .Plain, .CopyDraft)
+            }
         }
-        if s.target() is .Some(_) || !s.reply.is_empty() { v.row("reply", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-            mluva.look.button(mut v, l, "read", "Read status", .Plain, .Read)
-            v.col("line", ui.Box { w: .Fill }) { mut v => mluva.look.text(mut v, l, "reply", s.reply, .Small) }
+        if chosen is .Some(_) || !s.reply.is_empty() { v.row("reply", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            mluva.look.button_if(mut v, l, "read", "Read status", .Plain, chosen is .Some(_), .Read)
+            v.col("line", ui.Box { w: .Fill }) { mut v => mluva.look.text(mut v, l, "reply", s.reply, .Small); v.describe_live_polite() }
             if !s.settings.voice.is_empty() {
-                mluva.look.icon_button(mut v, l, "replay", mluva.icon.PLAY, "Replay the visible status sentence", false, .Replay)
+                if s.settings.spoken && !s.reply.is_empty() { mluva.look.icon_button(mut v, l, "replay", mluva.icon.PLAY, "Replay the visible status sentence", false, .Replay) }
                 mluva.look.icon_button(mut v, l, "mute", if s.settings.spoken { mluva.icon.SOUND } else { mluva.icon.SILENT }, "Mute spoken status", !s.settings.spoken, .Mute)
             }
         } }
     }
 }
 
+/// Every session, to be found by typing and chosen with a click.
+priv fn list(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+    mluva.look.field(mut v, l, "find", "Search sessions", s.find, .Fill, { move t => .Find(move t) })
+    v.scroll("sessions", ui.Box { h: .Fixed(std.num.min(s.listed().len() + 1, 7).to_f32() * 32.0) }) { mut v =>
+        v.col("rows", ui.Box { gap: 2.0 }) { mut v =>
+            row(mut v, l, 0, "Choose a session", s.target() is .None, .Pick(.None))
+            for i in s.listed() {
+                let t = s.wheel.entries[i]
+                row(mut v, l, i + 1, row_label(t), s.target() is .Some(now) && now.same_instance(t), .Pick(.Some(i)))
+            }
+        }
+    }
+}
+
+priv fn row(mut v: ui.View<Msg>, l: mluva.look.Look, at: u64, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(if on { l.c.action.with_alpha(0.08) } else { ui.Color.clear() }), hover_bg: .Some(l.wash(0.055)), radius: mluva.look.RADIUS, pad: ui.Insets.xy(8.0, 4.0), ..ui.Style.plain() })
+    v.row_ix(at, ui.Box { style: st, h: .Fixed(30.0), align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        v.describe_radio(on)
+        mluva.look.clipped(mut v, l, "name", label, if on { .Action } else { .Body })
+    }
+}
+
 /// The part of Settings → Capture that belongs to it.
 pub fn settings(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, recording_key: str) {
     mluva.look.heading(mut v, l, "title", "Agent routing", .Strong)
-    mluva.look.text(mut v, l, "about", "Press Dictate to agent to start, then press again to stop and send. A two-second countdown lets you cancel.", .Small)
+    mluva.look.text(mut v, l, "about", "Changes save automatically. Press Dictate to agent to start, then press again to stop and send. A two-second countdown lets you cancel.", .Small)
     mluva.look.switch_row(mut v, l, "enabled", "Enable agent dictation", "", s.settings.enabled, .Enable(!s.settings.enabled))
     key_row(mut v, l, "agent-key", "Agent dictation key", "Press once to start and again to stop and send", s.settings.agent_key, { by => .AgentKey(by) })
     key_row(mut v, l, "draft-key", "Keep agent draft", "Stop agent dictation without sending", s.settings.draft_key, { by => .DraftKey(by) })
     mluva.look.setting(mut v, l, "socket", "Herdr socket", "Blank for automatic discovery") { mut v => mluva.look.field(mut v, l, "path", "Automatic", s.settings.socket, .Fixed(300.0), { move t => .Socket(move t) }) }
     mluva.look.switch_row(mut v, l, "spoken", "Speak a brief agent status update", "Spoken status uses the saved ElevenLabs key and may incur charges. Only the visible status sentence is sent for speech.", s.settings.spoken, .Mute)
     mluva.look.setting(mut v, l, "voice", "ElevenLabs voice ID", "Optional, for the spoken status") { mut v => mluva.look.field(mut v, l, "id", "Voice ID", s.settings.voice, .Fixed(300.0), { move t => .Voice(move t) }) }
-    if s.settings.trouble(recording_key) is .Some(why) { mluva.look.text(mut v, l, "trouble", why, .Danger) }
+    if s.settings.trouble(recording_key) is .Some(why) { mluva.look.text(mut v, l, "trouble", why, .Danger) } else if s.settings.enabled {
+        mluva.look.text(mut v, l, "keys", "${s.settings.agent_key} chooses a session; press again to record · ${s.settings.draft_key} keeps a draft", .Small)
+    }
 }
 
 /// A function key with a step down and up.
@@ -516,32 +668,67 @@ priv fn next_key(now: str, by: i64) -> str {
     "F${(n - 1 + by + 24) % 24 + 1}"
 }
 
+/// Another session was chosen here: a message for the old one stays a draft.
+priv fn State.chose(mut s: State, before: Option<agents.Target>) {
+    let same = if before is .Some(old) { s.wheel.selected is .Some(now) && old.same_instance(now) } else { s.wheel.selected is .None }
+    if same { return }
+    s.switching()
+    s.reply = ""
+    s.asks.push(.Remember)
+}
+
+/// Settings changed under a pending message, so it stays a draft.
+priv fn State.interrupt(mut s: State) {
+    let recording = s.attempt.phase is .Recording
+    if s.disarm(.Interrupted) && recording { s.asks.push(.Stop) }
+}
+
 /// `draft` is the text of the open conversation.
 pub fn update(mut s: State, move m: Msg, draft: str) {
     match move m {
         .Wheel(w) => {
             if w is .Record { let _ = s.say(s.record()); return }
-            if w is .Transcript { s.wheel.open = false; if !s.busy { s.asks.push(.Listen { agent: false }) }; return }
+            if w is .Transcript { if s.busy { s.wheel.open = false } else { s.keep_words() }; return }
             let chose = w is .Choose(_)
+            let before = s.target()
             mluva.wheel.update(mut s.wheel, move w)
-            if chose { s.asks.push(.Remember) }
+            if chose { s.chose(before) }
         }
-        .Open => if !s.busy { s.look(); s.wheel.agent_key = s.settings.agent_key.clone(); s.wheel.show(s.now) }
+        .List => { s.listing = !s.listing; s.find = ""; if s.listing { s.look() } }
+        .Find(t) => s.find = move t
+        .Pick(place) => {
+            let before = s.target()
+            s.wheel.selected = if place is .Some(i) { s.wheel.entries.get_cloned(i) } else { .None }
+            s.listing = false
+            s.chose(before)
+        }
         .Record => { let _ = s.say(s.record()) }
         .Keep => { let _ = s.disarm(.Kept); if s.busy { s.asks.push(.Stop) } }
         .Cancel => { let _ = s.disarm(.Cancelled); if s.busy { s.asks.push(.Drop) } }
         .SendDraft => { let _ = s.say(s.send_draft(draft)) }
-        .CopyDraft => s.asks.push(.CopyText(draft.clone()))
+        .CopyDraft => s.asks.push(.CopyText(annotate.delivered_text(draft, s.attempt.extra)))
         .Refresh => s.look()
         .Read => if s.target() is .Some(t) { s.reply = t.status_sentence(); s.speak() }
         .Replay => s.speak()
-        .Mute => { s.settings.spoken = !s.settings.spoken; s.asks.push(.Save) }
+        .Mute => {
+            if s.settings.voice.is_empty() && !s.settings.spoken { s.reply = "Choose an ElevenLabs voice ID before enabling speech."; return }
+            s.settings.spoken = !s.settings.spoken
+            if !s.settings.spoken { s.asks.push(.Hush) }
+            s.asks.push(.Save)
+        }
         .Enable(on) => {
+            s.interrupt()
             s.settings.enabled = on
+            s.wheel.open = false
             if on { s.look() }
             s.asks.push(.Save)
         }
-        .Socket(t) => { s.settings.socket = t.trim(); s.asks.push(.Save) }
+        .Socket(t) => {
+            s.interrupt()
+            s.settings.socket = t.trim()
+            s.look()
+            s.asks.push(.Save)
+        }
         .AgentKey(by) => { s.settings.agent_key = next_key(s.settings.agent_key, by); s.asks.push(.Save) }
         .DraftKey(by) => { s.settings.draft_key = next_key(s.settings.draft_key, by); s.asks.push(.Save) }
         .Voice(t) => { s.settings.voice = t.trim(); s.asks.push(.Save) }
@@ -562,7 +749,7 @@ pub fn State.say(mut s: State, why: Option<str>) -> bool {
 }
 
 /// Runs the couriers' work until the jobs end. Two of them work side by side, because a send may wait for a person's half-written line.
-pub fn courier(jobs: std.sync.Channel<Job>, words: std.sync.Channel<Word>, places: agents.Places, session: desktop.Session, keys: std.sync.Mutex<speech.Keys>, stop: std.sync.Atomic<bool>, hush: std.sync.Atomic<bool>, bell: std.os.Fd)
+pub fn courier(jobs: std.sync.Channel<Job>, words: std.sync.Channel<Word>, places: agents.Places, codex: agents.Codex, session: desktop.Session, keys: std.sync.Mutex<speech.Keys>, stop: std.sync.Atomic<bool>, hush: std.sync.Atomic<bool>, bell: std.os.Fd)
 needs { speech.Socket, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let finder = agents.Finder.new(places, "")
     let socket = ""
@@ -570,10 +757,10 @@ needs { speech.Socket, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, s
         match move job {
             .Look { socket: chosen } => {
                 if chosen != socket { finder = agents.Finder.new(places, chosen); socket = chosen }
-                let _ = words.send(.Found(finder.discover(stop)))
+                let _ = words.send(.Found(finder.discover(codex, stop)))
             }
             .Send { id, target, text, history } => {
-                let sent = finder.send(target, text, stop)
+                let sent = finder.send(codex, target, text, stop)
                 let agents.Sent { outcome, message, history: word, watch } = move sent
                 let _ = words.send(.Sent { id: id.clone(), outcome, message, history: history.clone(), word })
                 let _ = try std.os.write_all(bell, [1])
@@ -593,6 +780,7 @@ needs { speech.Socket, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, s
             .SaveKey { provider, key } => {
                 let _ = words.send(.Said(match try speech.save_key(provider, key) { .Ok(_) => "Key saved. You can continue.", .Err(e) => e.message.clone() }))
             }
+            .Notify { earlier, title, body } => { let _ = words.send(.Notified(session.notify(earlier, title, body))) }
             .Devices => match try session.devices() {
                 .Ok(list) => { let _ = words.send(.Devices(list)) }
                 .Err(e) => { let _ = words.send(.Said(e.message.clone())) }
@@ -607,4 +795,5 @@ needs { speech.Socket, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, s
         }
         let _ = try std.os.write_all(bell, [1])
     }
+    codex.settle()
 }

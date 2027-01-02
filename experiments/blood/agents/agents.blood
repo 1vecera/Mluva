@@ -9,6 +9,7 @@ pub struct Finder {
     priv chosen: str,
     priv titles: Titles = Titles {},
     priv registry: Registry = Registry {},
+    priv threads: Map<str, Thread> = Map.new<str, Thread>(),
     /// Whether the Claude desktop app opens links, and when that is asked again.
     priv desktop: bool = false,
     priv desktop_until: u64 = 0,
@@ -18,7 +19,7 @@ pub fn Finder.new(places: Places, herdr_socket: str) -> Finder { Finder { places
 
 /// What one look around found.
 pub struct Found {
-    /// Herdr's sessions in Herdr's order, then Claude Code's by age, Antigravity's, and a new Claude chat.
+    /// Herdr's sessions in Herdr's order, then Claude Code's by age, Codex's, Antigravity's, and a new Claude chat.
     targets: Vec<Target>,
     /// Some Herdr server answered, and some of them can send.
     herdr: bool, guarded: bool,
@@ -29,7 +30,7 @@ pub struct Found {
 
 /// Every session on this computer now. It only reads and asks for lists. A Herdr server that does not
 /// answer costs at most 2 seconds a question, and setting `stop` ends the wait.
-pub fn Finder.discover(mut f: Finder, stop: std.sync.Atomic<bool>) -> Found
+pub fn Finder.discover(mut f: Finder, codex: Codex, stop: std.sync.Atomic<bool>) -> Found
 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     f.titles.refresh(f.places)
     let found = Found { targets: [], herdr: false, guarded: false, machine: "", errors: [] }
@@ -48,6 +49,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process 
         }
     }
     merge_claude(mut found.targets, f.registry.sessions(f.places.claude, std.sys.Process.pid().to_u64()))
+    merge_codex(mut found.targets, codex_threads(mut f.threads, f.places, codex, f.titles))
     merge_antigravity(mut found.targets, antigravity_sessions(f.places.antigravity))
     if f.has_desktop() { found.targets.push(new_chat()) }
     found
@@ -88,7 +90,7 @@ pub struct Sent {
     outcome: Outcome,
     /// The whole sentence for the person.
     message: str,
-    /// History's word: `sent`, `queued`, `prefilled`, `delivered`, `held`, `unconfirmed` or `draft-kept`.
+    /// History's word: `sent`, `queued`, `prefilled`, `delivered`, `held`, `unconfirmed`, `busy` or `draft-kept`.
     history: str,
     /// For a queued message: ask `Watch.taken` now and then whether the agent took it.
     watch: Option<Watch>,
@@ -97,7 +99,7 @@ pub struct Sent {
 /// Sends `text` to exactly this session, at most once. The session is checked again right before the
 /// text goes out, and a message that may have arrived is reported as unconfirmed, never sent again.
 /// Herdr first waits for the person's own half-written input, so this can take up to two minutes.
-pub fn Finder.send(f: Finder, target: Target, text: str, stop: std.sync.Atomic<bool>) -> Sent
+pub fn Finder.send(f: Finder, codex: Codex, target: Target, text: str, stop: std.sync.Atomic<bool>) -> Sent
 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let route = target.route()
     if text.trim().is_empty() { return kept("No words recognized. Nothing was sent.") }
@@ -109,12 +111,13 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process 
     let (outcome, watch) = match route {
         .Herdr => (send_herdr(target, target.herdr.clone() ?? Pane {}, text, stop), Option.None<Watch>),
         .ClaudeInbox => send_inbox(f.places, target, target.inbox.clone() ?? Inbox {}, text, stop, 2_500),
+        .CodexQueue => (send_codex(codex, f.places, target, text, stop, Patience {}), Option.None<Watch>),
         .AntigravityQueue => send_antigravity(f.places.antigravity, target, text),
         .ClaudeNewChat => (send_new_chat(link_openers(), text), Option.None<Watch>),
         .DraftOnly => (Outcome.Rejected, Option.None<Watch>),
     }
     let history = match outcome {
-        .Accepted => target.delivery().outcome(), .Taken => "delivered", .Held => "held", .Unconfirmed => "unconfirmed", .Rejected => "draft-kept",
+        .Accepted => target.delivery().outcome(), .Taken => "delivered", .Held => "held", .Unconfirmed => "unconfirmed", .Busy => "busy", .Rejected => "draft-kept",
     }
     Sent { outcome, message: sent_sentence(target, outcome), history, watch: move watch }
 }
@@ -130,6 +133,7 @@ pub fn sent_sentence(target: Target, outcome: Outcome) -> str {
         .Taken => "Delivered to $name · it took the message into a turn",
         .Held => "$name holds your message until you approve it there. It is never sent again; your draft is here.",
         .Unconfirmed => "Delivery unconfirmed. Check ${target.place_to_check()} before sending again; your draft is here.",
+        .Busy => "$name was busy or not open, so nothing was sent. Your draft is here; send it when the session is idle.",
         .Rejected => CHANGED.clone(),
         .Accepted => match target.delivery() {
             .Queue => "Queued for $name · it takes the message when it is ready",

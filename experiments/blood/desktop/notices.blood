@@ -1,0 +1,23 @@
+/// A message in the corner of the desktop, for what the person would miss while another window is in front.
+namespace desktop
+
+priv const NOTICES: str = "org.freedesktop.Notifications"
+
+/// Shows a notice in the place of an earlier one, 0 for none, and returns its number; 0 when nothing could show it.
+pub fn Session.notify(s: Session, earlier: u32, title: str, body: str) -> u32 needs { std.os.Libc, std.sys.Clock, std.sys.Process } {
+    if std.os.target() is .MacOs {
+        let cmd = std.sys.command("osascript")
+        cmd.args = ["-e", "on run words", "-e", "display notification (item 2 of words) with title (item 1 of words)", "-e", "end run", title.clone(), body.clone()]
+        cmd.timeout_ns = 5_000_000_000
+        let _done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        return 0
+    }
+    let bus = Bus.open(s.bus_address()) catch { Error { .. } => return 0 }
+    defer bus.close()
+    let told = try bus.call(NOTICES, "/org/freedesktop/Notifications", NOTICES, "Notify", [
+        .Text("Mluva Blood"), .Uint(earlier), .Text("mluva-blood"), .Text(title.clone()), .Text(body.clone()),
+        .List { of: "s", items: [] }, options([("desktop-entry", "mluva-blood")]), .Int(-1),
+    ])
+    if told is .Ok(answer) { if answer.len() > 0 { if answer[0] is .Uint(n) { return n } } }
+    0
+}

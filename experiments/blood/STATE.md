@@ -23,7 +23,7 @@ From a terminal: `build/mluva-blood toggle`, `cancel`, `history`, `settings`, `w
 | `desktop/` | D-Bus client, global keys, exact text fields, devices, theme, screen lock and sleep | 2,100 |
 | `annotate/` | Ink, pins, screen pictures and the sheet for agents | 1,900 |
 | `store/` | Settings, history, retention, diagnostics | 1,800 |
-| `agents/` | Herdr sessions, sending once, spoken status | 1,700 |
+| `agents/` | Herdr, Claude, Codex, Antigravity and OpenCode sessions, sending once | 2,300 |
 | `local/` | Whisper, Parakeet and Qwen on this computer | 900 |
 | `meeting/` | Both sides of a conversation, archive and export | 850 |
 | `install/`, `widget/` | Installer and the bar button | 750 |
@@ -35,7 +35,7 @@ That is 24,500 lines of Blood with 6,400 lines of tests, against 62,500 lines of
 ## Check it
 
 - `tools/blood test PACKAGE` for each folder above; the app's own package is called `mluva`. 266 tests.
-- `tests/private.sh OUT SCRIPT` runs the app on an invisible Sway with its own buses. The scripts are `scene.sh` (dictation), `window.sh` (clicks, keys and pictures), `local.sh`, `ink.sh`, `meeting.sh`, `agent.sh`, `agents.sh` (the same from the command line), `wheel.sh` (its keys), `account.sh`, `phone.sh`, `quiet.sh` (Incognito leaves nothing), `trouble.sh` (what must not lose words when something breaks) and `server.sh` (a speech server of your own).
+- `tests/private.sh OUT SCRIPT` runs the app on an invisible Sway with its own buses. The scripts are `scene.sh` (dictation), `window.sh` (clicks, keys and pictures), `local.sh`, `ink.sh`, `meeting.sh`, `agent.sh`, `agents.sh` (the same from the command line), `codex.sh` (a Codex thread, another machine and a session that dies), `wheel.sh` (its keys), `account.sh`, `phone.sh`, `quiet.sh` (Incognito leaves nothing), `trouble.sh` (what must not lose words when something breaks) and `server.sh` (a speech server of your own).
 - On a laptop the window stands after 0.25 seconds, takes 150 MB (45 MB of its own) and under 1 % of a core at rest. The program is 13 MB.
 
 Tried only on the invisible desktop, with stand-ins for the microphone and the services: the keys, the drawing keys and meetings. The real ElevenLabs service and the real Qwen model on the graphics card were both used.
