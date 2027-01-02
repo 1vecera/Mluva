@@ -8,11 +8,11 @@ test "a recording that was cut off is complete again" {
         let path = "$root/cut.wav"
         let cut = header(0)
         cut.push_bytes([1, 2, 3, 4, 5])
-        std.sys.Fs.write(path, cut.view_of())?
+        std.sys.Fs.write(path, cut)?
         assert mend(path)
         let whole = std.sys.Fs.read(path)?
         assert whole[0..44] == header(4).view_of() && whole.len() == 49
-        std.sys.Fs.write(path, header(0).view_of())?
+        std.sys.Fs.write(path, header(0))?
         assert !mend(path)
         assert !mend("$root/nothing.wav")
     }
