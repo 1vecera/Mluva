@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["websockets>=13"]
 # ///
-"""A stand-in for the speech service that says a long text as fast as a person, and corrects a word now and then."""
+"""A stand-in for the speech service that says a long text as fast as a person, and corrects a word now and then. TALK_TEXT is another text to say."""
 
 import asyncio
 import json
@@ -11,7 +11,7 @@ import time
 
 from websockets.asyncio.server import serve
 
-TEXT = (
+TEXT = (os.environ.get("TALK_TEXT") or
     "This is a long dictation that runs over many lines so that the recorder has to follow it. The rows glide upwards a little "
     "before the next one is needed, and a word that was misheard is put right where it stands. Příliš žluťoučký kůň úpěl ďábelské "
     "ódy, and then we go on in English for a while, because the view must never jump, however fast somebody talks. When the "

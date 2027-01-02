@@ -65,7 +65,7 @@ A Mac has no exact text field, drawing, meetings, local models, spoken replies o
 
 - Hear a microphone, play sound, press a key in another program or listen for a global key. The system tools above do that.
 - TLS that its makers call safe, so the network goes through libcurl.
-- More than one fallback font, so rare scripts and colour emoji can show as empty boxes.
+- Laying out lines that mix directions: Arabic and Hebrew phrases read right, but the caret and the selection in them run from the left, and in the recorder and in titles a row that starts with Arabic or Hebrew mirrors its Latin words and numbers, while in other rows several such words stand in left-to-right order.
 - Speak to a screen reader on Linux.
 - Run inside the Omarchy bar or GNOME Shell. The bar button is QML; the GNOME status is left out.
 
