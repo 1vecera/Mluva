@@ -268,7 +268,7 @@ priv fn menu(mut v: ui.View<Msg>, s: State) {
     v.col("menu", ui.Box { h: .Fill, align: .End, pad: ui.Insets { left: 16.0, top: 38.0, right: 8.0, bottom: 16.0 } }) { mut v =>
         v.on_click(.Menu(false))
         let paper = v.style(ui.Style { bg: .Some(l.c.surface), border: .Some(l.wash(0.16)), border_w: 1.0, radius: 4.0, shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.2, overlay: true, ..ui.Style.plain() })
-        v.col("paper", ui.Box { style: paper, w: .Fixed(220.0), gap: 2.0, pad: ui.Insets.all(6.0) }) { mut v =>
+        v.col("paper", ui.Box { style: paper, w: .Fixed(250.0), gap: 2.0, pad: ui.Insets.all(6.0) }) { mut v =>
             menu_line(mut v, l, "Commands", .Commands(true))
             menu_line(mut v, l, "Latest conversation", .Latest)
             menu_line(mut v, l, "Manage history", .Past)

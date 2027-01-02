@@ -282,7 +282,10 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { store.
     let r = fields.insert(target, e.delivered_text)
     let took = ((std.sys.Clock.now() - from) / 1_000_000).to_i64()
     let _ = d.history.mark_delivered(id, e.delivered_text, r.outcome(), (e.audio_retention_policy ?? "failures") == "always", .Some(took))?
-    r.guidance.clone()
+    let missed = " The captured text target could not be restored, so no paste was attempted."
+    if !r.guidance.contains(missed) { return r.guidance.clone() }
+    d.forget_target(id)
+    r.guidance.replace(missed, " The retained target was stale, so no paste was attempted.")
 }
 
 priv fn words_error(e: words.Error) -> store.Error { store.Error.Invalid { message: e.message.clone() } }
