@@ -117,7 +117,8 @@ priv fn remove_file(path: str) needs { std.sys.Fs } fails { Error } {
 /// The current moment in the form every stored row uses.
 priv fn timestamp() -> str needs { std.sys.Clock } { stamp(std.sys.Clock.wall()) }
 
-priv fn stamp(moment: std.time.Timestamp) -> str {
+/// A moment in that form.
+pub fn stamp(moment: std.time.Timestamp) -> str {
     let utc = std.time.utc(moment)
     let text = std.time.format_civil(utc, "%FT%T")
     let micros = microseconds(utc)

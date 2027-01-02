@@ -51,7 +51,7 @@ pub struct Entry {
 @std.Json(deny_unknown_fields)
 pub struct NewEntry {
     /// When it was said, if that was not just now.
-    pub said_at: Option<std.time.Timestamp> = .None,
+    pub said_at: Option<str> = .None,
     pub raw_text: str = "",
     pub delivered_text: str = "",
     pub mode: str = "dictation",
@@ -150,7 +150,7 @@ pub fn History.add(mut h: History, input: NewEntry) -> Entry needs { std.sys.Fs,
     let identifier = new_identifier()?
     let sources = std.text.join(input.enhancement_context_sources, ",")
     let _ = run(mut h.db, "INSERT INTO transcription_history (identifier, created_at, raw_text, delivered_text, mode, language_code, transcription_id, delivery_outcome, retained_audio_path, audio_retention_policy, application_identifier, recognition_route, recognition_fallback_reason, enhancement_provider_id, enhancement_model_identifier, enhancement_context_sources, enhancement_outcome, recognition_ms, enhancement_ms, delivery_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
-        text(identifier), text(if input.said_at is .Some(t) { stamp(t) } else { timestamp() }), text(input.raw_text), text(input.delivered_text), text(input.mode),
+        text(identifier), text(input.said_at ?? timestamp()), text(input.raw_text), text(input.delivered_text), text(input.mode),
         text(input.language_code), maybe(input.transcription_id), text(input.delivery_outcome),
         maybe(input.retained_audio_path), maybe(input.audio_retention_policy), maybe(input.application_identifier),
         maybe(input.recognition_route), maybe(input.recognition_fallback_reason), maybe(input.enhancement_provider_id),

@@ -346,7 +346,7 @@ priv fn Desk.adopt(mut d: Desk, config: store.Config, now: str) -> u64 needs { s
         if said is .None || f.name >= now || owned.contains(path) { continue }
         if !config.audio_retention_policy.should_retain(false) || !mluva.wav.mend(path) { std.os.unlink_quiet(path); continue }
         let _ = d.history.add(store.NewEntry {
-            said_at: said, language_code: config.language_code.clone(), delivery_outcome: "recognition-failed"
+            said_at: if said is .Some(t) { .Some(store.stamp(t)) } else { .None }, language_code: config.language_code.clone(), delivery_outcome: "recognition-failed"
             retained_audio_path: .Some(path), audio_retention_policy: .Some(policy(config))
         })?
         found += 1
