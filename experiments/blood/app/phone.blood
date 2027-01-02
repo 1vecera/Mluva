@@ -53,13 +53,13 @@ pub struct Hub {
     pub incognito: bool = false
     pub status: phone.Status = phone.Status { port: 0, recording: false, processing: false, seconds: 0.0, level: 0.0 }
     pub trouble: str = ""
-    /// The page's latest recordings from the history.
-    pub kept: Vec<phone.Reply> = []
     /// Recordings that wait for the recogniser, and the answers to them.
     pub waiting: Vec<phone.Recording> = []
     pub answers: Vec<(str, phone.Answer)> = []
     /// The recording key was pressed while the phone records.
     pub stop: bool = false
+    /// The recording was cancelled on this computer.
+    pub cancel: bool = false
     closing: bool = false
 }
 
@@ -68,12 +68,22 @@ pub fn Hub.told(h: Hub) -> str {
     if !h.trouble.is_empty() { h.trouble.clone() } else if h.status.port > 0 { "The page answers on this computer’s port ${h.status.port}." } else { "The page is off." }
 }
 
-priv layer Seat(hub: std.sync.Shared<std.sync.Mutex<Hub>>): phone.Computer needs { std.os.Libc, std.sys.Clock, std.sys.Process } {
+/// The page's recordings in the history, read anew each time: an edit or a deletion there counts at once.
+priv fn kept(history: str, name: str, limit: i64) -> Vec<phone.Reply> needs { std.sys.Fs } fails { phone.Error } {
+    let found = store.latest_words(history, mluva.engine.FROM_PHONE, name, limit) catch { _ => fail phone.Error { message: "Mluva history is unavailable." } }
+    found.map({ e =>
+        let id = e.application_identifier ?? ""
+        phone.Reply { identifier: id[mluva.engine.FROM_PHONE.len()..id.len()].clone(), phase: "completed", text: e.delivered_text.clone(), copied: e.delivery_outcome == "copied" }
+    })
+}
+
+priv layer Seat(hub: std.sync.Shared<std.sync.Mutex<Hub>>, history: str): phone.Computer needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     fn obstacle() -> str { std.sync.Shared.with_mutex(hub, { h => h.obstacle.clone() }) }
     fn incognito() -> bool { std.sync.Shared.with_mutex(hub, { h => h.incognito }) }
-    fn recent() -> Vec<phone.Reply> fails { phone.Error } { std.sync.Shared.with_mutex(hub, { h => h.kept.clone() }) }
+    fn recent() -> Vec<phone.Reply> fails { phone.Error } { kept(history, "", 30)? }
     fn find(identifier: str) -> Option<phone.Reply> fails { phone.Error } {
-        std.sync.Shared.with_mutex(hub, { h => h.kept.find({ r => r.identifier == identifier }) })
+        let found = kept(history, identifier, 1)?
+        (try found.remove(0)).ok()
     }
     fn copy(text: str) -> bool { mluva.platform.copy(text) }
     fn recognise(move recording: phone.Recording) -> phone.Answer {
@@ -92,7 +102,7 @@ priv layer Seat(hub: std.sync.Shared<std.sync.Mutex<Hub>>): phone.Computer needs
 }
 
 /// Serves the page whenever the settings ask for it, until `wants` closes.
-pub fn run(hub: std.sync.Shared<std.sync.Mutex<Hub>>, a: mluva.engine.Shared, wants: std.sync.Channel<Settings>, page: str, runtime: str)
+pub fn run(hub: std.sync.Shared<std.sync.Mutex<Hub>>, a: mluva.engine.Shared, wants: std.sync.Channel<Settings>, page: str, runtime: str, history: str)
 needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, phone.Signature } {
     let want = Settings {}
     let open = true
@@ -109,7 +119,7 @@ needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.s
             let server = fork {
                 let mine = line.share()
                 defer mine.release()
-                let done: Result<(), phone.Error> = provide { Seat(hub), phone.Keys.Curl } { try phone.serve(settings, mine) }
+                let done: Result<(), phone.Error> = provide { Seat(hub, history), phone.Keys.Curl } { try phone.serve(settings, mine) }
                 if done is .Err(e) { std.sync.Shared.with_mutex(hub, { mut h => h.trouble = e.message.clone() }) }
             }
             // The recording that is being made on the phone, and how much of it the recogniser has.
@@ -119,35 +129,33 @@ needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.s
                 let next = wants.recv_timeout(200_000_000)
                 if line.more(live, sent) is .Some((id, piece)) {
                     if id != live {
-                        if !live.is_empty() { let _ = a.phone_sound.send([]) }
+                        if !live.is_empty() { let _ = a.phone_sound.send((live.clone(), [])) }
                         a.shown.with { mut s => s.preview = "" }
                         live = id.clone()
                         sent = 0
                         a.order(.PhoneBegins(live.clone()))
                     }
                     sent += piece.len()
-                    if !piece.is_empty() { let _ = a.phone_sound.send(piece.clone()) }
+                    if !piece.is_empty() { let _ = a.phone_sound.send((live.clone(), piece.clone())) }
                     line.tell(a.shown.with { mut s => s.preview.clone() })
                 } else if !live.is_empty() {
-                    let _ = a.phone_sound.send([])
+                    let _ = a.phone_sound.send((live.clone(), []))
                     live = ""
                     sent = 0
                 }
                 let status = line.status()
-                let stop = std.sync.Shared.with_mutex(hub, { mut h =>
+                let (stop, cancel) = std.sync.Shared.with_mutex(hub, { mut h =>
                     h.status = status
-                    let s = h.stop
-                    h.stop = false
-                    s
+                    (std.mem.replace(mut h.stop, false), std.mem.replace(mut h.cancel, false))
                 })
-                if stop { line.stop_recording() }
+                if cancel { line.cancel_recording() } else if stop { line.stop_recording() }
                 match next {
                     .Ok(w) => { want = w.clone(); break }
                     .Err(.Closed) => { open = false; break }
                     .Err(_) => ()
                 }
             }
-            if !live.is_empty() { let _ = a.phone_sound.send([]) }
+            if !live.is_empty() { let _ = a.phone_sound.send((live.clone(), [])) }
             std.sync.Shared.with_mutex(hub, { mut h => h.closing = !open })
             line.close()
             std.tasks.Task.join_ok(move server)

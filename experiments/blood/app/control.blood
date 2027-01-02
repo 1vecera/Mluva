@@ -154,8 +154,6 @@ pub fn serve(listener: std.os.Fd, a: mluva.engine.Shared, bell: std.os.Fd) needs
             let _ = try std.os.write_all(fd, std.bytes.of_str(a.wished.recv_timeout(ANSWER_NS).ok() ?? ""))
         } else if word.trim() == "status" {
             let line = a.shown.with { mut s => status(s, std.sys.Clock.now()) }
-            // The phone's microphone counts as well.
-            if a.talking.load(.Relaxed) == mluva.engine.PHONE { line = "{\"phase\":\"recording\",\"elapsed\":0}\n" }
             let _ = try std.os.write_all(fd, std.bytes.of_str(line))
         } else {
             more = obey(a, word.trim(), bell)

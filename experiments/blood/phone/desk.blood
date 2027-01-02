@@ -25,6 +25,8 @@ pub struct Recording {
     pub sound: Vec<u8>
     /// Nothing about it may be written to a disk.
     pub incognito: bool
+    /// The phone recorded it alone and sent it whole afterwards.
+    pub inbox: bool = false
 }
 
 /// A request that is turned down, with the sentence the page shows.

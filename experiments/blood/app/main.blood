@@ -19,7 +19,7 @@ fn editor_place() -> ui.Id { ui.key("main").child("window").child("frame").child
 
 priv enum Msg { Bell, Second, Ink { screen: u64, x: f32, y: f32 }, Theme, Hide, Window(mluva.window.Msg), Wheel(mluva.wheel.Msg) }
 
-priv struct App { window: mluva.window.State, overlay: mluva.overlay.State, theme: str, visible: bool, place: str, places: u64 = 0, layers: Vec<Win> = [], pending: bool = false, phoning: bool = false, ink: Ink = Ink {} }
+priv struct App { window: mluva.window.State, overlay: mluva.overlay.State, theme: str, visible: bool, place: str, places: u64 = 0, layers: Vec<Win> = [], pending: bool = false, ink: Ink = Ink {} }
 
 /// What the overlays of the screens show now.
 priv struct Ink { screens: Vec<annotate.Screen> = [], shapes: Vec<annotate.Shapes> = [], held: bool = false, moving: bool = false }
@@ -117,30 +117,32 @@ priv fn App.follow_ink(mut a: App, paper: std.sync.Mutex<mluva.ink.Paper>, now: 
     }
 }
 
-/// Passes recordings from the phone's page on, and lets the recorder show one that is being made.
+/// Why words could not be recognised now, so that nobody speaks into the phone for nothing.
+priv fn App.unready(a: App, shared: mluva.engine.Shared) -> str {
+    let c = a.window.settings.config
+    if !c.welcome_completed { return "Mluva is not ready. Open Mluva on the PC and finish its setup or pending work." }
+    if c.transcription_provider == "local" { return "" }
+    let checked = shared.keys.with { mut k => try mluva.setup.speech_setup(c, k).check() }
+    if checked is .Err(e) { e.message.clone() } else { "" }
+}
+
+/// Passes recordings from the phone's page on, and what the keys want of it back.
 priv fn App.follow_phone(mut a: App, hub: std.sync.Shared<std.sync.Mutex<mluva.phone.Hub>>, shared: mluva.engine.Shared) needs { std.sys.Clock } {
     let meeting = a.window.meeting.busy()
     let config = a.window.settings.config
-    let ended = shared.talking.load(.Relaxed) == mluva.engine.PHONE_ENDS
+    let wish = shared.talking.load(.Relaxed)
+    let ended = wish == mluva.engine.PHONE_ENDS || wish == mluva.engine.PHONE_DROPS
     let idle = a.window.live.phase is .Idle | .Failed
     let (status, waiting, told) = std.sync.Shared.with_mutex(hub, { mut h =>
-        h.obstacle = if meeting { "Finish the meeting on the computer first." } else if !idle { "Finish the dictation on the computer first." } else { "" }
+        h.obstacle = if meeting { "Finish the meeting on the computer first." } else if !idle { "Finish the current PC recording first." } else if a.window.settings.phone.enabled { a.unready(shared) } else { "" }
         h.incognito = config.incognito_mode
-        if ended { h.stop = true }
+        if wish == mluva.engine.PHONE_ENDS { h.stop = true }
+        if wish == mluva.engine.PHONE_DROPS { h.cancel = true }
         (h.status, std.mem.replace(mut h.waiting, []), h.told())
     })
-    for r in waiting { shared.order(.Phone { id: r.identifier.clone(), pcm: r.sound.clone(), incognito: r.incognito }) }
+    for r in waiting { shared.order(.Phone { id: r.identifier.clone(), pcm: r.sound.clone(), incognito: r.incognito, inbox: r.inbox }) }
     a.window.settings.phone_told = told
     shared.talking.store(if meeting { mluva.engine.MEETING } else if status.recording && !ended { mluva.engine.PHONE } else { 0 }, .Relaxed)
-    if status.recording && idle {
-        a.overlay.phase = .Recording
-        a.overlay.level = status.level.to_f32()
-        a.overlay.started_ns = std.sys.Clock.now() - (status.seconds * 1_000_000_000.0).to_u64()
-        a.phoning = true
-    } else if a.phoning {
-        a.overlay.phase = a.window.live.phase
-        a.phoning = false
-    }
 }
 
 priv fn App.command(mut a: App, place: mluva.control.Place) needs { std.sys.Clock } {
@@ -231,7 +233,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         paper: std.sync.Mutex.new(mluva.ink.blank())
         camera: std.sync.Channel.unbounded<mluva.ink.Job>()
         returned: std.sync.Channel.unbounded<str>()
-        phone_sound: std.sync.Channel.unbounded<Vec<u8>>()
+        phone_sound: std.sync.Channel.unbounded<(str, Vec<u8>)>()
         wishes: std.sync.Channel.unbounded<str>()
         wished: std.sync.Channel.unbounded<str>()
         sketches: std.sync.Channel.unbounded<mluva.ink.Sketch>()
@@ -279,7 +281,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
     app.window.meeting.start()
     let talks = mluva.meeting.Shared.open(paths.data)
     let accounts = account.Shared.new()
-    let account_home = account.Home.of(paths, config.incognito_mode)
+    let account_home = account.Home.of(paths, config.incognito_mode, program)
     app.window.settings.account = mluva.account.State.start(config.incognito_mode)
     if !trouble.is_empty() { app.window.say(trouble) }
     scope {
@@ -289,7 +291,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         let watchman = fork { mluva.control.watch_breaks(breaks, shared, bell_out) }
         let porter = fork { mluva.models.run(shared.home, models, stock, shared, bell_out) }
         let phone_hub = hub.share()
-        let operator = fork { mluva.phone.run(phone_hub, shared, dials, page, sound) }
+        let operator = fork { mluva.phone.run(phone_hub, shared, dials, page, sound, paths.history_file()) }
         let hands = fork { mluva.keys.run(session, wanted, program, shared, news, bell_out) }
         let camera = fork { mluva.ink.run(easel, shared.paper, shared.camera, shared.sketches, news, bell_out) }
         let taper = fork { mluva.meeting.recorder(talks, shared.config, shared.keys, bell_out) }
@@ -370,12 +372,9 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                         let _ = try bell_in.read(mut drop)
                         shared.shown.with { mut now =>
                             a.overlay.hear(now.preview, std.sys.Clock.now())
-                            // The phone's recording has its own time and loudness.
-                            if !(a.phoning && now.phase is .Idle) {
-                                a.overlay.phase = now.phase
-                                a.overlay.level = now.level
-                                a.overlay.started_ns = now.started_ns
-                            }
+                            a.overlay.phase = now.phase
+                            a.overlay.level = now.level
+                            a.overlay.started_ns = now.started_ns
                             a.window.live = now.clone()
                             quit = now.quit
                         }
@@ -386,7 +385,6 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                         while news.try_recv() is .Ok(n) {
                             match n {
                                 .Phoned { id, answer } => std.sync.Shared.with_mutex(hub, { mut h => h.answers.push((id.clone(), answer.clone())) })
-                                .PhoneRows(rows) => std.sync.Shared.with_mutex(hub, { mut h => h.kept = rows.clone() })
                                 _ => ()
                             }
                             a.window.hear(n)

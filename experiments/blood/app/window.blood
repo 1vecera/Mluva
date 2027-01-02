@@ -120,7 +120,7 @@ pub fn State.hear(mut s: State, move n: mluva.desk.News) {
         .OwnWords(w) => s.settings.words = move w
         .Said(what) => s.say(what)
         .Trouble(what) => s.warn(what)
-        .Phoned { .. } | .PhoneRows(_) => ()
+        .Phoned { .. } => ()
         .CopyThis { text, said } => s.asks.push(.Copy { text, said })
     }
 }
