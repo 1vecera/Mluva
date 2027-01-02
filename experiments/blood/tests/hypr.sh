@@ -8,7 +8,7 @@ hl.config({ general = { gaps_out = 0, border_size = 0 }, animations = { enabled 
 C
 hidden=; for d in /dev/dri/card*; do hidden="$hidden --ro-bind /dev/null $d"; done
 env LIBSEAT_BACKEND=none DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent HYPRLAND_NO_SD_NOTIFY=1 HYPRLAND_NO_SD_VARS=1 \
-  HYPRLAND_NO_SD_TARGET=1 HYPRLAND_NO_CRASHREPORTER=1 bwrap --dev-bind / / --tmpfs /dev/input $hidden Hyprland --config "$OUT/hyprland.lua" >"$OUT/hyprland.log" 2>&1 & there=$!
+  HYPRLAND_NO_SD_TARGET=1 HYPRLAND_NO_CRASHREPORTER=1 bwrap --die-with-parent --dev-bind / / --tmpfs /dev/input $hidden Hyprland --config "$OUT/hyprland.lua" >"$OUT/hyprland.log" 2>&1 & there=$!
 for _ in $(seq 50); do
   sleep 0.2
   for d in "$XDG_RUNTIME_DIR"/hypr/*/; do [ -S "$d/.socket.sock" ] && [ -s "$d/hyprland.lock" ] && lock=$d/hyprland.lock; done
@@ -19,4 +19,5 @@ done
 export OUTER="$WAYLAND_DISPLAY"
 HYPRLAND_INSTANCE_SIGNATURE=$(basename "$(dirname "$lock")"); WAYLAND_DISPLAY=$(sed -n 2p "$lock"); export HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY
 unset SWAYSOCK DISPLAY
-sleep 1; "$@"; kill "$there"
+trap 'kill "$there"' EXIT
+sleep 1; "$@"
