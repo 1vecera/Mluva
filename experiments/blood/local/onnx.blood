@@ -175,12 +175,7 @@ priv fn install_onnx(address: str, data: str, device: str, environ: Vec<str>, st
     let _ = try std.sys.Fs.remove_tree(stage)
     private_folder(stage)?
     errdefer { let _ = try std.sys.Fs.remove_tree(stage) }
-    for wheel in onnx_wheels(device)? {
-        let packed = "$stage/native-runtime.whl"
-        fetch("$address${wheel.address}", packed, File { name: "", size: wheel.size, sha256: wheel.sha256.clone() }, .Runtime, stop, { _ => {} })?
-        for m in wheel.members { take(packed, stage, m, stop)? }
-        std.sys.Fs.remove(packed) catch { _ => fail failure(IO_FAILURE) }
-    }
+    fetch_wheels(address, onnx_wheels(device)?, stage, stop)?
     if stop.load(.Acquire) { fail failure(DOWNLOAD_CANCELLED) }
     let moved: Result<(), std.sys.IoError> = try {
         std.sys.write_text("$stage/.native-ready", onnx_stamp(device))?
@@ -188,6 +183,16 @@ priv fn install_onnx(address: str, data: str, device: str, environ: Vec<str>, st
         std.sys.Fs.rename(stage, folder)?
     }
     if moved is .Err(_) { fail failure(IO_FAILURE) }
+}
+
+/// Downloads each wheel, takes its files into `stage` and throws the wheel away.
+priv fn fetch_wheels(address: str, wheels: [Wheel], stage: str, stop: std.sync.Atomic<bool>) needs { Fetch, std.sys.Fs, std.sys.Process } fails { speech.Error } {
+    for wheel in wheels {
+        let packed = "$stage/native-runtime.whl"
+        fetch("$address${wheel.address}", packed, File { name: "", size: wheel.size, sha256: wheel.sha256.clone() }, .Runtime, stop, { _ => {} })?
+        for m in wheel.members { take(packed, stage, m, stop)? }
+        std.sys.Fs.remove(packed) catch { _ => fail failure(IO_FAILURE) }
+    }
 }
 
 /// Unpacks one named file with the system's `bsdtar` or `unzip` and checks it.

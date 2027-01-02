@@ -19,7 +19,7 @@ priv fn saved(asks: [mluva.window.Ask]) -> Option<store.Config> {
 }
 
 test "a service that lacks something stays a draft and other settings are still saved" {
-    let s = page(store.Config {})
+    let s = page(store.Config { transcription_remote_model: .None, ..store.Config {} })
     let first = done(mut s, .Set(.Provider("litellm")))
     assert first is .Some(c) && c.transcription_provider == "elevenlabs"
     assert s.status == "Choose a speech model or enter its deployment ID."
@@ -81,7 +81,7 @@ test "a key goes to the keyring once, and only its answer says it is kept" {
 }
 
 test "the welcome says what is missing before it goes on" {
-    let s = State.start(store.Config {})
+    let s = State.start(store.Config { transcription_remote_model: .None, ..store.Config {} })
     let _ = done(mut s, .Next)
     assert s.step == 0 && s.welcome_said == "Paste your ElevenLabs key above, or choose another provider."
     let _ = done(mut s, .Set(.Provider("microsoft")))
