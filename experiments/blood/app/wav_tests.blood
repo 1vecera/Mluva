@@ -1,0 +1,26 @@
+namespace mluva.wav
+
+test "a recording that was cut off is complete again" {
+    provide { std.sys.Host, std.os.Libc } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let root = folder.path().clone()
+        let path = "$root/cut.wav"
+        let cut = header(0)
+        cut.push_bytes([1, 2, 3, 4, 5])
+        std.sys.Fs.write(path, cut.view_of())?
+        assert mend(path)
+        let whole = std.sys.Fs.read(path)?
+        assert whole[0..44] == header(4).view_of() && whole.len() == 49
+        std.sys.Fs.write(path, header(0).view_of())?
+        assert !mend(path)
+        assert !mend("$root/nothing.wav")
+    }
+}
+
+test "a recording's name tells its time and sorts by it" {
+    let t = std.time.Timestamp { ns: 1_798_904_675_035_697_444 }
+    assert time_of(name_at(t)) is .Some(back) && back == t
+    assert name_at(t) < name_at(std.time.Timestamp { ns: t.ns + 1_000_000_000 })
+    assert time_of("notes.wav") is .None && time_of("2027-01-02T.wav") is .None
+}

@@ -17,7 +17,7 @@ priv enum Win {
 /// Where the text editor is in the main window.
 fn editor_place() -> ui.Id { ui.key("main").child("window").child("frame").child("body").child("page").child("content").child("workspace").child("workspace").child("editor").child("text") }
 
-priv enum Msg { Bell, Second, Ink { screen: u64, x: f32, y: f32 }, Theme, Hide, Window(mluva.window.Msg), Wheel(mluva.wheel.Msg) }
+priv enum Msg { Bell, End, Second, Ink { screen: u64, x: f32, y: f32 }, Theme, Hide, Window(mluva.window.Msg), Wheel(mluva.wheel.Msg) }
 
 priv struct App { window: mluva.window.State, overlay: mluva.overlay.State, theme: str, visible: bool, place: str, places: u64 = 0, layers: Vec<Win> = [], pending: bool = false, phoning: bool = false, ink: Ink = Ink {} }
 
@@ -177,7 +177,7 @@ priv fn App.place_overlay(mut a: App) {
     a.places += 1
 }
 
-priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, speech.Socket, account.Wire, local.Fetch, phone.Signature, words.LocalTime, ui.WindowHost, LayerHost, desktop.Mac } {
+priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, speech.Socket, account.Wire, local.Fetch, phone.Signature, words.LocalTime, ui.WindowHost, LayerHost, desktop.Mac } {
     let path = mluva.control.path()
     if (try std.os.unix_connect(path)) is .Ok(fd) {
         std.os.close_quiet(move fd)
@@ -194,6 +194,9 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         std.sys.Stdio.eprintln(e.text())
         return 1
     } }
+    // Ctrl+C, a closed terminal and a logout end the app as Quit does, so that nothing it holds is lost.
+    let .Ok(ends) = (try std.sys.Signals.open([.Hup, .Int, .Term])) else { return 1 }
+    defer { let _ = try std.sys.Signals.close(move ends) }
     let trouble = ""
     let config = store.load(paths.settings_file()) catch { e => {
         trouble = e.text()
@@ -304,6 +307,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         load_fonts(mut r)
         let quit = false
         let bell_fd = bell_in.borrow().raw_fd()
+        let end_fd = if std.sys.Signals.poll_fd(ends) is .Some(fd) { fd.raw_fd() } else { bell_fd }
         // The service whose key the settings already know about.
         let asked = app.window.settings.key_wanted()
         shared.keys.with { mut k => app.window.settings.know_keys(k) }
@@ -344,6 +348,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                 sh.on_close(.Hide)
                 if a.window.workspace.editor.blinks() { sh.every("caret", std.time.millis(530), .Window(.Workspace(.Edit(.Blink)))) }
                 sh.fd(bell_fd, .Bell)
+                if end_fd != bell_fd { sh.fd(end_fd, .End) }
                 sh.every("theme", std.time.millis(3_000), .Theme)
                 if a.overlay.phase is .Recording || a.window.settings.models.busy || a.window.notice.len() > 0 || a.window.settings.account.ticks() || a.window.settings.unsaved > 0 || a.window.settings.phone_changed > 0 || a.window.workspace.changed_ns > 0 { sh.every("clock", std.time.millis(200), .Second) }
                 if a.window.meeting.ticks() { sh.every("meeting", std.time.millis(250), .Second) }
@@ -405,6 +410,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                             other => a.window.agent.hear(move other)
                         } }
                     }
+                    .End => if (try std.sys.Signals.try_recv(ends)) is .Ok(.Some(_)) { shared.order(.Quit) }
                     .Second => ()
                     .Ink { screen, x, y } => mluva.ink.draw(shared.paper, shared.camera, screen, x, y, std.sys.Clock.now())
                     .Theme => a.follow_theme(mluva.theme.read())

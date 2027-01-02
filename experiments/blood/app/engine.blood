@@ -204,7 +204,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { speech
         out.target = a.fields.remember()
         out.application = if out.target is .Some(t) { t.application() } else { a.fields.application() }
     }
-    let name = "${std.time.format_rfc3339(std.sys.Clock.wall()).replace(":", "")}.wav"
+    let name = mluva.wav.name_at(std.sys.Clock.wall())
     let file: Option<mluva.wav.Writer> = if config.incognito_mode { .None } else { (try mluva.wav.Writer.open(a.recordings, name)).ok() }
     if file is .Some(open) { out.file = open.path.clone() } else if !config.incognito_mode { out.note = NO_FILE.clone() }
     let opened = std.sys.Clock.now()
@@ -435,7 +435,8 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, st
         }
     }
     if !good {
-        std.os.unlink_quiet(sound.file)
+        // Ended in the middle of a sentence: the next start finds the sound and offers its words.
+        if !(sound.ending is .Quit) || !config.audio_retention_policy.should_retain(false) { std.os.unlink_quiet(sound.file) }
         let _ = a.desk.send(.Dropped)
         return sound.ending is .Quit
     }
@@ -552,7 +553,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, st
     let setup = a.keys.with { mut k => mluva.setup.speech_setup(config, k) }
     let file = ""
     if !config.incognito_mode {
-        let made = try mluva.wav.Writer.open(a.recordings, "${std.time.format_rfc3339(std.sys.Clock.wall()).replace(":", "")}.wav")
+        let made = try mluva.wav.Writer.open(a.recordings, mluva.wav.name_at(std.sys.Clock.wall()))
         if move made is .Ok(w) {
             let open = move w
             let _ = try open.add(pcm)

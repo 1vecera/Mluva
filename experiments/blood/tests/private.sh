@@ -23,4 +23,4 @@ for name in $(env | grep -oE "^(HC_|HERDR|CLAUDE|CODEX|ANTIGRAVITY)[A-Z_]*"); do
 APP="${APP:-$here/build/mluva-blood}" OUT="$out" PATH="$here/tests:$PATH" HOME="$out/home" XDG_RUNTIME_DIR="$run" \
   XDG_CONFIG_HOME="$out/home/.config" XDG_CACHE_HOME="$out/home/.cache" XDG_DATA_HOME="$out/home/.local/share" XDG_STATE_HOME="$out/home/.local/state" \
   WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 ATSPI_DBUS_IMPLEMENTATION=dbus-daemon GTK_A11Y=none GIO_USE_VFS=local GSK_RENDERER=cairo \
-  timeout "${LIMIT:-90}" dbus-run-session -- sway -c "$out/sway.conf" >"$out/sway.log" 2>&1 || :
+  timeout "${LIMIT:-90}" dbus-run-session -- ${SWAY:-sway} -c "$out/sway.conf" >"$out/sway.log" 2>&1 || :

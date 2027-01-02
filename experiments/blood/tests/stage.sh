@@ -13,5 +13,10 @@ if [ -z "${ELEVENLABS_API_KEY:-}" ]; then
   export ELEVENLABS_API_KEY=stand-in-key MLUVA_BLOOD_ENDPOINT="$(url)"
 fi
 trap 'kill ${server:-} 2>/dev/null || :; rm -f "$log"' EXIT
-sh "$here/tests/private.sh" "$out" sh "$here/tests/${SCENE:-scene.sh}"
+if [ -n "${HYPR:-}" ]; then
+  gcc -shared -fPIC -o "$here/build/shell7.so" "$here/tests/shell7.c"
+  cp /usr/bin/sway "$here/build/sway7" # a copy has no special rights, which would keep the library out
+  export SWAY="env LD_PRELOAD=$(readlink -f "$here/build/shell7.so") $(readlink -f "$here/build/sway7")"
+fi
+sh "$here/tests/private.sh" "$out" ${HYPR:+sh "$here/tests/hypr.sh"} sh "$here/tests/${SCENE:-scene.sh}"
 echo "field: $(cat "$out/field.txt" 2>/dev/null)"

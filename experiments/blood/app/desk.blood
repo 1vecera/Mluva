@@ -333,6 +333,27 @@ priv fn Desk.illustrate(mut d: Desk, s: mluva.ink.Sketch, heard: speech.Heard) -
     bundle.summary.clone()
 }
 
+/// Recordings that were cut off, because the app or the computer went down, come into the history as failed ones, so
+/// that their words can still be had. Only files from before `now` count: the next recording is nobody's yet either.
+priv fn Desk.adopt(mut d: Desk, config: store.Config, now: str) -> u64 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { store.Error } {
+    let folder = std.path.join(d.paths.data, "recordings")
+    let .Ok(there) = (try std.sys.Fs.list(folder)) else { return 0 }
+    let owned = d.history.sounds()?
+    let found: u64 = 0
+    for f in there {
+        let path = std.path.join(folder, f.name)
+        let said = mluva.wav.time_of(f.name)
+        if said is .None || f.name >= now || owned.contains(path) { continue }
+        if !config.audio_retention_policy.should_retain(false) || !mluva.wav.mend(path) { std.os.unlink_quiet(path); continue }
+        let _ = d.history.add(store.NewEntry {
+            said_at: said, language_code: config.language_code.clone(), delivery_outcome: "recognition-failed"
+            retained_audio_path: .Some(path), audio_retention_policy: .Some(policy(config))
+        })?
+        found += 1
+    }
+    found
+}
+
 /// Deletes drawings whose conversation is gone.
 priv fn Desk.sweep(mut d: Desk) needs { std.sys.Fs } fails { store.Error } {
     let folder = std.path.join(d.paths.data, "annotations")
@@ -667,7 +688,9 @@ priv fn open_desk(paths: store.Paths, folder: str, spare: str) -> Desk needs { s
 /// Runs until the questions end. A failure becomes a sentence in the window, never the end of the desk.
 pub fn run(paths: store.Paths, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>, config: std.sync.Mutex<store.Config>, fields: desktop.Fields, sketches: std.sync.Channel<mluva.ink.Sketch>, bell: std.os.Fd)
 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, words.LocalTime } {
+    let began = mluva.wav.name_at(std.sys.Clock.wall())
     let worked: Result<(), store.Error> = try {
+        let real = true
         let spare = std.path.join(paths.runtime, "spare")
         let desk = match try open_desk(paths, paths.data, spare) {
             .Ok(d) => d
@@ -675,12 +698,17 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
                 // Dictation goes on with a history in memory, so no word is lost now.
                 let _ = news.send(.Trouble("The history could not be opened. What you dictate now is delivered, but History forgets it when you log out. ${e.text()}"))
                 let _ = try std.os.write_all(bell, [1])
+                real = false
                 open_desk(paths, spare, spare)?
             }
         }
         defer desk.close()
         if (try desk.phoned()) is .Ok(rows) { let _ = news.send(.PhoneRows(rows)) }
         let _ = try desk.prune(config.with { mut c => c.clone() })
+        if real {
+            let cut = (try desk.adopt(config.with { mut c => c.clone() }, began)).ok() ?? 0
+            if cut > 0 { let _ = news.send(.Trouble(if cut == 1 { "Mluva ended during your last recording. Its sound is in History: choose Retry there to get the words." } else { "Mluva ended during $cut recordings. Their sound is in History: choose Retry there to get the words." })) }
+        }
         let _ = news.send(.Changed)
         loop {
             match asks.recv_timeout(if desk.unsaved.is_empty() { TIDY_NS } else { AGAIN_NS }) {

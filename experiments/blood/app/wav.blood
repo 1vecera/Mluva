@@ -23,14 +23,30 @@ pub fn header(sample_bytes: u64) -> Vec<u8> {
     out
 }
 
+/// The file name of a recording that begins at `t`, and the other way round. Names sort by time.
+pub fn name_at(t: std.time.Timestamp) -> str { "${std.time.format_rfc3339(t).replace(":", "")}.wav" }
+pub fn time_of(name: str) -> Option<std.time.Timestamp> {
+    if name.len() < 22 || !name.ends_with("Z.wav") { return .None }
+    (try std.time.parse_rfc3339("${name[0..13]}:${name[13..15]}:${name[15..name.len() - 4]}")).ok()
+}
+
 /// The samples of a WAV file this app wrote, or `.None` for anything else.
 pub fn samples(file: [u8]) -> Option<[u8]> from { file } {
     if file.len < 44 || file[36..40] != std.bytes.of_str("data") { return .None }
     .Some(file[44..file.len])
 }
 
+/// Writes the length into a recording that nobody finished. False when there is no sound in it.
+pub fn mend(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let .Ok(there) = (try std.sys.Fs.lstat(path)) else { return false }
+    if there.kind != .File || there.len <= 44 { return false }
+    let .Ok(fd) = (try std.sys.Fs.open(path, .ReadWriteNoFollow)) else { return false }
+    defer std.os.close_quiet(move fd)
+    (try std.sys.Fs.write_at(fd, 0, header((there.len - 44) / 2 * 2))).is_ok()
+}
+
 pub fn Writer.open(folder: str, name: str) -> Writer needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(folder)?
+    store.private_folder(folder) catch { _ => fail std.sys.IoError { kind: .Denied, path: folder.clone() } }
     let path = std.path.join(folder, name)
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
     errdefer std.os.close_quiet(move fd)

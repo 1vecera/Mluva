@@ -6,6 +6,7 @@
 
 import asyncio
 import json
+import os
 import time
 
 from websockets.asyncio.server import serve
@@ -15,7 +16,7 @@ TEXT = (
     "before the next one is needed, and a word that was misheard is put right where it stands. Příliš žluťoučký kůň úpěl ďábelské "
     "ódy, and then we go on in English for a while, because the view must never jump, however fast somebody talks. When the "
     "speaker stops, the last words are still there to read, and the text goes where it belongs."
-).split()
+).split() * int(os.environ.get("TALK", "1"))
 WORDS_PER_SECOND = 7
 
 

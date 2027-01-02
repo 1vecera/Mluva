@@ -98,7 +98,7 @@ priv fn folder_of(path: str) -> str {
 }
 
 /// Creates `path` when it is missing and closes it to everyone but the owner.
-priv fn private_folder(path: str) needs { std.sys.Fs } fails { Error } {
+pub fn private_folder(path: str) needs { std.sys.Fs } fails { Error } {
     std.sys.Fs.make_dir_all(path) catch { e => fail io(e) }
     set_mode(path, .Read, 0o700)?
 }
