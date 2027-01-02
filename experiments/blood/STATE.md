@@ -59,9 +59,13 @@ Tried only on the invisible desktop, with stand-ins for the microphone and the s
 
 ## On a Mac
 
-`tools/setup && ./build.sh` on Apple silicon builds the same program, and `install/mac-app.sh` packs `build/Mluva Blood.app`. Sound goes through Core Audio, keys and paste through the system's own calls, the network through the system's TLS and saved keys through the login keychain. All tests that are not about Linux pass there. The program has not been opened on one, so the microphone, the global keys, the paste and the windows still wait for their first try.
+`tools/setup && ./build.sh` on Apple silicon builds the same program, and `install/mac-app.sh` packs `build/Mluva Blood.app`. Sound goes through Core Audio, keys and paste through the system's own calls, the network through the system's TLS and saved keys through the login keychain.
 
-A Mac has no exact text field, drawing, meetings, local models, spoken replies or phone page, no installer, and forgets the account sign-in when it ends.
+It does what the present Mac app does: a paste only into the very field and window of the start and never while a password is typed, an item in the menu bar with the same entries, opening at login, drawing with the held key and pins over every screen, the permissions with their buttons in the first start and under Settings → Privacy, and spoken agent replies. `desktop/mac.m` only tells facts and does single things; `desktop/mac.blood`, `annotate/mac.blood` and `app/mac.blood` decide, and their tests run on Linux too. Raw pictures of the screen stay in the program's memory, because a Mac has no folder that lives there.
+
+All tests that are not about Linux pass there. The program has not been opened on one, so everything that needs a screen, a microphone or a permission still waits for its first try.
+
+A Mac has no meetings, local models or phone page, no installer, and forgets the account sign-in when it ends. While its menu is open the windows stand still; a recording goes on.
 
 ## What Blood could not do
 

@@ -104,6 +104,7 @@ pub enum Msg {
     Account(mluva.account.Msg)
     Ink(mluva.ink.Settings)
     Phone(mluva.phone.Msg)
+    Mac(mluva.mac.Wish)
 }
 
 pub struct State {
@@ -170,6 +171,8 @@ pub struct State {
     pub why: bool = false
     /// The welcome was opened again from the command list.
     pub again: bool = false
+    /// What a Mac lets Mluva do.
+    pub allowed: mluva.mac.Allowed = mluva.mac.Allowed { microphone: .Granted }
     pub step: u64 = 0
     welcome_said: str = ""
 }
@@ -357,6 +360,7 @@ pub fn update(mut s: State, move m: Msg, now_ns: u64, mut asks: Vec<mluva.window
             .Remove => asks.push(.Models(.Remove { config: s.config.clone() }))
             .Cancel => asks.push(.StopDownload)
         }
+        .Mac(wish) => asks.push(.Mac(wish))
         .Account(m) => mluva.account.update(mut s.account, move m)
         .Welcome => {
             s.again = true
@@ -364,7 +368,7 @@ pub fn update(mut s: State, move m: Msg, now_ns: u64, mut asks: Vec<mluva.window
             s.welcome_said = ""
             s.look(mut asks)
         }
-        .Back => { s.step = 0; s.welcome_said = "" }
+        .Back => { if s.step > 0 { s.step -= 1 }; s.welcome_said = "" }
         .Next => s.advance(mut asks)
     }
 }
@@ -433,6 +437,7 @@ pub fn State.served(mut s: State, place: str, found: Option<Vec<speech.Model>>) 
 priv fn State.advance(mut s: State, mut asks: Vec<mluva.window.Ask>) {
     if s.key_saving { return }
     if s.step > 0 {
+        if s.step + 1 < first_pages().len() { s.step += 1; return }
         s.config.welcome_completed = true
         s.again = false
         s.step = 0
@@ -708,32 +713,51 @@ priv fn language(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
     }
 }
 
+/// The pages of the first start. A Mac also asks for what it guards.
+@derive(Copy, Eq) priv enum First { Speech, Microphone, Pasting, Recorder }
+priv fn first_pages() -> Vec<First> { if desktop.on_mac() { [.Speech, .Microphone, .Pasting, .Recorder] } else { [.Speech, .Recorder] } }
+
+priv fn First.names(f: First) -> (str, str) {
+    match f {
+        .Speech => ("Choose speech recognition", "Speech"), .Microphone => ("Let Mluva hear you", "Microphone")
+        .Pasting => ("Paste where you were typing", "Pasting"), .Recorder => ("Make Mluva yours", "Recorder")
+    }
+}
+
 /// The first start: which speech service, then how the recorder looks.
 pub fn welcome(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
+    let pages = first_pages()
+    let at = std.num.min(s.step, pages.len() - 1)
+    let (title, name) = pages[at].names()
     v.col("welcome", ui.Box { h: .Fill }) { mut v =>
-        mluva.look.page(mut v, "step-${s.step}", 700.0) { mut v =>
-            mluva.look.text(mut v, l, "setup", "Set up Mluva in two steps", .Quiet)
-            mluva.look.heading(mut v, l, "title", if s.step == 0 { "Choose speech recognition" } else { "Make Mluva yours" }, .Title)
-            mluva.look.text(mut v, l, "step", if s.step == 0 { "Step 1 of 2 · Speech" } else { "Step 2 of 2 · Recorder" }, .Small)
+        mluva.look.page(mut v, "step-$at", 700.0) { mut v =>
+            mluva.look.text(mut v, l, "setup", "Set up Mluva in ${if pages.len() == 2 { "two" } else { "four" }} steps", .Quiet)
+            mluva.look.heading(mut v, l, "title", title, .Title)
+            mluva.look.text(mut v, l, "step", "Step ${at + 1} of ${pages.len()} · $name", .Small)
             v.row("progress", ui.Box { h: .Fixed(4.0), gap: 4.0 }) { mut v =>
-                for i in 0..2 {
-                    let part = v.style(ui.Style { corners: .Capsule, bg: .Some(if i <= s.step { l.c.action } else { l.wash(0.15) }), ..ui.Style.plain() })
+                for i in 0..pages.len() {
+                    let part = v.style(ui.Style { corners: .Capsule, bg: .Some(if i <= at { l.c.action } else { l.wash(0.15) }), ..ui.Style.plain() })
                     v.col_ix(i, ui.Box { style: part, h: .Fixed(4.0) }) { mut _v => () }
                 }
             }
-            if s.step == 0 {
-                speech_choices(mut v, l, s)
-                if s.config.transcription_provider == "local" { language(mut v, l, s) }
-                mluva.look.icon_text_button(mut v, l, "why", if s.why { mluva.icon.UP } else { mluva.icon.DOWN }, "Why these providers", .Plain, .Why)
-                if s.why { benchmark(mut v, l) }
-            } else { recorder(mut v, l, s) }
+            match pages[at] {
+                .Speech => {
+                    speech_choices(mut v, l, s)
+                    if s.config.transcription_provider == "local" { language(mut v, l, s) }
+                    mluva.look.icon_text_button(mut v, l, "why", if s.why { mluva.icon.UP } else { mluva.icon.DOWN }, "Why these providers", .Plain, .Why)
+                    if s.why { benchmark(mut v, l) }
+                }
+                .Microphone => v.scope("mac", .Mac) { mut v => mluva.mac.step(mut v, l, s.allowed, .Microphone) }
+                .Pasting => v.scope("mac", .Mac) { mut v => mluva.mac.step(mut v, l, s.allowed, .Accessibility) }
+                .Recorder => recorder(mut v, l, s)
+            }
         }
         v.row("buttons", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
-            if s.step > 0 { mluva.look.button(mut v, l, "back", "Back", .Plain, .Back) }
+            if at > 0 { mluva.look.button(mut v, l, "back", "Back", .Plain, .Back) }
             mluva.look.text(mut v, l, "need", s.welcome_said, .Small)
             v.describe_live_polite()
-            let ready = s.step > 0 || s.config.transcription_provider != "local" || s.local_ready()
-            mluva.look.button(mut v, l, "next", if s.step == 0 { "Continue" } else { "Open Mluva" }, if ready { .Primary } else { .Plain }, .Next)
+            let ready = at > 0 || s.config.transcription_provider != "local" || s.local_ready()
+            mluva.look.button(mut v, l, "next", if at + 1 < pages.len() { "Continue" } else { "Open Mluva" }, if ready { .Primary } else { .Plain }, .Next)
         }
     }
 }
@@ -785,16 +809,17 @@ priv fn audio(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
 }
 
 /// Drawing on the screen while dictating.
-priv fn drawing(mut v: ui.View<Msg>, l: mluva.look.Look, ink: mluva.ink.Settings) {
-    mluva.look.switch_row(mut v, l, "ink", "Annotate the screen while dictating", "Experimental. On Hyprland, hold the selected key and move to draw; click while holding it to place a pin. Off in Incognito.", ink.enabled, .Ink(mluva.ink.Settings { enabled: !ink.enabled, ..ink }))
+priv fn drawing(mut v: ui.View<Msg>, l: mluva.look.Look, ink: mluva.ink.Settings, allowed: mluva.mac.Allowed) {
+    mluva.look.switch_row(mut v, l, "ink", "Annotate the screen while dictating", if desktop.on_mac() { "While recording, hold the drawing key and move to draw; click while holding it to place a pin. Off in Incognito." } else { "Experimental. On Hyprland, hold the selected key and move to draw; click while holding it to place a pin. Off in Incognito." }, ink.enabled, .Ink(mluva.ink.Settings { enabled: !ink.enabled, ..ink }))
     if !ink.enabled { return }
     mluva.look.setting(mut v, l, "ink-key", "Drawing key", "Hold this key to draw or place a pin") { mut v =>
-        mluva.look.choice(mut v, l, "keys", "Drawing key", mluva.ink.LABELS, .Some(ink.at()), { i =>
+        mluva.look.choice(mut v, l, "keys", "Drawing key", mluva.ink.labels(), .Some(ink.at()), { i =>
             let next = ink.clone()
             next.choose(i)
             .Ink(next)
         })
     }
+    if desktop.on_mac() { v.scope("mac", .Mac) { mut v => mluva.mac.permission(mut v, l, allowed, .ScreenRecording) } }
 }
 
 priv fn recording(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
@@ -948,6 +973,10 @@ priv fn own_words(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
 
 priv fn privacy(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
     let c = s.config
+    if desktop.on_mac() {
+        v.scope("mac", .Mac) { mut v => mluva.mac.page(mut v, l, s.allowed) }
+        mluva.look.divider(mut v, l, "mac-line")
+    }
     group(mut v, l, "retention", "Privacy and retention", "")
     mluva.look.switch_row(mut v, l, "incognito", "Incognito · Experimental", "New sessions write no local history or recovery audio. Recognition uses your selected speech provider.", c.incognito_mode, .Set(.Incognito(!c.incognito_mode)))
     mluva.look.setting(mut v, l, "audio", "Keep audio · Experimental", "Kept recordings can be recognised again from History.") { mut v =>
@@ -998,7 +1027,7 @@ priv fn section(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, agent: mluva.
             .Recording => {
                 recording(mut v, l, s)
                 v.scope("agent", .Agent) { mut v => mluva.agent.settings(mut v, l, agent, s.config.global_recording_key) }
-                drawing(mut v, l, s.ink)
+                drawing(mut v, l, s.ink, s.allowed)
                 v.scope("phone", .Phone) { mut v => mluva.phone.draw(mut v, l, s.phone, s.phone_told) }
             }
             .Audio => audio(mut v, l, s)

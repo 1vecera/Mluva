@@ -11,7 +11,7 @@ priv fn beside_hyprland(mut desktop: StandIn, programs: std.json.Value, response
 
 test "the released answers of Hyprland give the same terminal, or none" {
     if !(std.os.target() is .Linux) { std.test.skip("Hyprland is a Linux desktop"); return }
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, Mac } {
         let desktop = StandIn.start()?
         defer desktop.stop()
         let cases = member(fixture("mluva-core/tests/fixtures/released-terminal-target.json")?, "cases")
@@ -44,7 +44,7 @@ priv fn answer(address: str, pid: str, mapped: str) -> str { "{\"json\":{\"addre
 
 test "a terminal gets the paste key only while it is the same window of the same process" {
     if !(std.os.target() is .Linux) { std.test.skip("Hyprland is a Linux desktop"); return }
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, Mac } {
         let desktop = StandIn.start()?
         defer desktop.stop()
         let first = answer("0x1234", "$$PID0", "true")

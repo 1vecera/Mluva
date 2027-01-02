@@ -30,6 +30,7 @@ pub enum Ask {
     StopDownload
     Phone(mluva.phone.Settings)
     Ink(mluva.ink.Settings)
+    Mac(mluva.mac.Wish)
 }
 
 pub enum Msg {

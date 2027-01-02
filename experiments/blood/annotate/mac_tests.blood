@@ -1,0 +1,56 @@
+/// What a Mac tells becomes the same drawing as on Linux.
+namespace annotate
+
+priv const TWO_SCREENS: str = "Studio\t0.000000\t0.000000\t1600.000000\t1000.000000\t2.000000\t1\nStudio\t1600.000000\t200.000000\t800.000000\t600.000000\t1.000000\t7\nbroken\n"
+
+priv fn two_screens() -> Vec<Screen> { mac_screens(TWO_SCREENS) }
+
+test "a Mac's screens count from the top left, and equal names are told apart" {
+    let screens = two_screens()
+    assert screens == [
+        Screen { name: "Studio", x: 0.0, y: 0.0, width: 1600.0, height: 1000.0, scale: 2.0, display: 1 }
+        Screen { name: "Studio 2", x: 1600.0, y: 200.0, width: 800.0, height: 600.0, scale: 1.0, display: 7 }
+    ]
+    assert mac_corner(screens, 1) == Point { x: 1600.0, y: 200.0 }
+    assert mac_size(screens[0]) == (2560, 1600) && mac_size(screens[1]) == (800, 600)
+}
+
+test "only the chosen key alone draws, from where it went down" {
+    let d = Drawing.apart(two_screens())
+    let hold = Hold.new(.Shift)
+    hold.follow(mut d, 0x20000, Point { x: 10.0, y: 20.0 }, 100)
+    assert d.drawing() && !d.wants()
+    hold.follow(mut d, 0x20000, Point { x: 11.0, y: 20.0 }, 110)
+    assert !d.wants()
+    // Caps lock changes nothing. The ink shows at once, before its picture is there.
+    hold.follow(mut d, 0x30000, Point { x: 40.0, y: 20.0 }, 120)
+    hold.follow(mut d, 0x20000, Point { x: 41.0, y: 20.0 }, 130)
+    hold.follow(mut d, 0x20000, Point { x: 60.0, y: 20.0 }, 140)
+    assert d.wants() && d.shapes("Studio", 140).lines.len() == 2
+    // Another key beside it is a shortcut and no drawing.
+    hold.follow(mut d, 0x120000, Point { x: 90.0, y: 20.0 }, 150)
+    assert !d.drawing()
+    d.pressed(.Some(Point { x: 1700.0, y: 300.0 }), 200)
+    assert d.shapes("Studio 2", 210).rings.len() == 1
+    let c = Drawing.finish(move d, 300)
+    assert c.strokes.len() == 2
+    assert c.strokes[0].points == [StrokePoint { x: 10.0, y: 20.0, t: 120 }, StrokePoint { x: 40.0, y: 20.0, t: 120 }, StrokePoint { x: 60.0, y: 20.0, t: 140 }]
+    assert c.strokes[1].screen == "Studio 2" && c.strokes[1].pin == .Some(1) && c.strokes[1].points[0] == StrokePoint { x: 100.0, y: 100.0, t: 200 }
+}
+
+test "a change of program or Space is noted, the first look and Mluva itself are not" {
+    let d = Drawing.apart(two_screens())
+    let hold = Hold.new(.Alt)
+    for (front, spaces, t) in [("Notes", 0u64, 1u64), ("Notes", 0, 2), ("", 0, 3), ("Notes", 0, 4), ("Safari", 1, 5)] { hold.notice(mut d, front, spaces, t) }
+    assert Drawing.finish(move d, 9).events == [
+        ScreenEvent { t: 4, focus: .Window { class: "Notes" } }, ScreenEvent { t: 5, focus: .Workspace { name: "another Space" } }
+        ScreenEvent { t: 5, focus: .Window { class: "Safari" } }
+    ]
+}
+
+test "windows of other programs are cut to the screen, and only one has the focus" {
+    let lines = "50\t812\n50\t0\t0\t0\t900\t900\n812\t25\t0\t0\t900\t900\n812\t0\t1500\t100\t300\t400\n812\t0\t1650\t250\t200\t200\n9\t0\t2380\t300\t500\t500\n9\t0\t100\t100\t300\t300\n"
+    assert mac_windows(lines, two_screens()[1]) == [
+        WindowBox { area: Area { x0: 0.0, y0: 0.0, x1: 200.0, y1: 300.0 }, active: true }, WindowBox { area: Area { x0: 50.0, y0: 50.0, x1: 250.0, y1: 250.0 }, active: false }
+    ]
+}

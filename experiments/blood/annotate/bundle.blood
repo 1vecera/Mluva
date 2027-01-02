@@ -160,7 +160,7 @@ pub fn write_bundle(folder: str, capture: Capture, transcript: Transcript, font:
         let frame = capture.frames[k.frame]
         let .Some(screen) = capture.screens.get_view(screen_index(capture.screens, frame.screen)) else { fail uncaptured }
         let area = crop(k, marks, frame, screen)
-        let source = load(frame.path)?
+        let source = if frame.held.is_empty() { load(frame.path)? } else { decoded(frame.held.view_of())? }
         let drawn: Option<image.Image> = try keyframe_image(source, k, area, marks, capture.strokes, screen, font)
         let .Some(picture) = move drawn else { fail Error { message: "Could not draw a keyframe." } }
         write_picture("$folder/${picture_file(k.index)}", picture)?
