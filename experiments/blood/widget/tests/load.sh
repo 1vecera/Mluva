@@ -35,6 +35,6 @@ SEEN error 0 false Mluva error
 SEEN stopped 0 false Mluva off
 W
 diff "$out/wanted" "$out/seen"
-printf 'uwsm-app -- cz.mluva.Blood.desktop:background\ntoggle\ncancel\nquit\n' | diff - "$out/words"
+printf 'uwsm-app -- cz.mluva.Blood.desktop:background\nrecord\ncancel\nquit\n' | diff - "$out/words"
 ! grep -E "widget/.*(Error|not defined|Unable)" "$out/log"
 echo "The bar button loads, follows the app and speaks its words."

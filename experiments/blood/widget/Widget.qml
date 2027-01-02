@@ -24,10 +24,10 @@ BarWidget {
     })
     readonly property var help: ({
         "stopped": "Mluva Blood is not running. Click: start it.",
-        "idle": "Mluva Blood is ready. Left: record. Middle: open. Right: quit.",
+        "idle": "Mluva Blood is ready. Left: record to the clipboard. Middle: open latest. Right: quit.",
         "preparing": "Preparing the microphone. Right: cancel.",
-        "recording": "Recording. Left: stop. Middle: open. Right: cancel.",
-        "processing": "Transcribing. Middle: open. Right: cancel.",
+        "recording": "Recording. Left: stop. Middle: open latest. Right: cancel.",
+        "processing": "Transcribing. Middle: open latest. Right: cancel.",
         "error": "The last recording failed. Left: record. Middle: open Mluva for details."
     })
     readonly property string tooltip: failed ? "Mluva Blood did not answer. Start it again." : help[phase]
@@ -66,7 +66,7 @@ BarWidget {
             patience.restart();
             // Through the desktop file, so that the app has its own name and outlives the bar.
             Quickshell.execDetached(["uwsm-app", "--", "cz.mluva.Blood.desktop:background"]);
-        } else if (phase !== "processing" && phase !== "preparing") say("toggle");
+        } else if (phase !== "processing" && phase !== "preparing") say("record");
     }
     function leave() {
         if (active || phase === "processing") say("cancel");
@@ -121,7 +121,7 @@ BarWidget {
         onExited: if (root.bar) root.bar.hideTooltip(root)
         onClicked: mouse => {
             if (mouse.button === Qt.RightButton) root.leave();
-            else if (mouse.button === Qt.MiddleButton) root.say("show");
+            else if (mouse.button === Qt.MiddleButton) root.say("latest");
             else root.press();
         }
     }
