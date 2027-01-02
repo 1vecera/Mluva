@@ -112,7 +112,7 @@ priv fn transcript<Msg>(mut v: ui.View<Msg>, s: State, mono: ui.Font) {
     let rows = mluva.wrap.rows(s.preview, columns)
     let count = rows.len()
     let ahead: f64 = if s.phase is .Recording && count >= s.lines && count > 0 {
-        let fill = words.scalars(s.preview[rows[count - 1].start..rows[count - 1].end]).len().to_f64() / columns.to_f64()
+        let fill = std.text.str_width_range(s.preview, rows[count - 1].start, rows[count - 1].end).to_f64() / columns.to_f64()
         words.forecast(s.pace, columns.to_f64(), fill, HORIZON_S, LOOK_AHEAD)
     } else { 0.0 }
     let target = std.num.max(0.0, count.to_f32() + ahead.to_f32() - s.lines.to_f32()) * LINE

@@ -43,6 +43,8 @@ for p in $(cat "$here/vendored"); do
   mkdir -p "$here/../vendor/$(dirname "$p")"
   cp -r "$root-src/pkg/$p" "$here/../vendor/$p"
 done
+# Every script and emoji in the installed fonts, where Blood has one face for all missing letters.
+patch -d "$here/../vendor" -p1 -s <"$here/fonts.patch"
 # Blood compiles its input method support only when these two generated files are there.
 ime=/usr/share/wayland-protocols/unstable/text-input/text-input-unstable-v3.xml
 if [ -f "$ime" ] && command -v wayland-scanner >/dev/null; then
