@@ -103,7 +103,14 @@ fn Helper.talk(mut h: Helper, places: Places) -> Option<Talk> needs { std.os.Lib
     let above = "${places.runtime}/mluva-blood"
     let folder = "$above/codex"
     for path in [above.clone(), folder.clone()] { let _ = try std.sys.Fs.create_dir_mode(path, 0o700) }
-    if program.is_empty() || !own_entry(folder, .Folder, 0o077) { return .None }
+    if !own_entry(folder, .Folder, 0o077) { return .None }
+    // A command in a terminal borrows the server of the app that runs.
+    for name in names_in(folder, 16, { name => name.starts_with("app-server-") && name.ends_with(".sock") }) {
+        let other = whole_number(name[11..name.len() - 5]) ?? 0
+        let socket = meeting_place("$folder/$name")
+        if other > 1 && other != std.sys.Process.pid().to_u64() && !socket.is_empty() { if (try Talk.open(socket, other, true)) is .Ok(talk) { return .Some(move talk) } }
+    }
+    if program.is_empty() { return .None }
     h.socket = "$folder/app-server-${std.sys.Process.pid()}.sock"
     let _ = try std.sys.Fs.remove(h.socket)
     // `env` becomes the program it starts. The folder is empty, so no project's settings apply.

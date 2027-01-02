@@ -11,6 +11,8 @@ priv const LOOK_NS: u64 = 19 * SECOND / 10
 priv const TICK_NS: u64 = SECOND / 10
 priv const MAX_MESSAGE: u64 = 32_768
 
+priv const NO_VOICE: str = "Choose an ElevenLabs voice ID before enabling speech."
+
 /// Why a message stayed a draft.
 @derive(Copy, Eq)
 pub enum Reason { Kept, Edited, RecipientChanged, Unavailable, Cancelled, Interrupted, Empty, TooLong, Rejected, Busy }
@@ -354,7 +356,7 @@ pub fn State.hear(mut s: State, move w: Word) {
             s.wheel.hear(move entries)
             s.report(before)
         }
-        .Sent { id, outcome, message, history, word } => {
+        .Sent { id, outcome, history, word, .. } => {
             let mine = s.attempt.id == id && s.attempt.phase is .Submitting
             if !mine {
                 if !history.is_empty() { s.asks.push(.Outcome { id: history, outcome: word }) }
@@ -368,7 +370,8 @@ pub fn State.hear(mut s: State, move w: Word) {
                 .Busy => s.enter(.Draft(.Busy))
                 .Rejected => s.enter(.Draft(.Rejected))
             }
-            s.reply = if outcome is .Accepted | .Taken { s.accepted() } else { message }
+            // Every other outcome is the status line itself.
+            s.reply = if outcome is .Accepted | .Taken { s.accepted() } else { "" }
         }
         .Taken { id, history } => {
             if s.attempt.id == id { s.take(); return }
@@ -645,6 +648,7 @@ pub fn settings(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, recording_key
     key_row(mut v, l, "draft-key", "Keep agent draft", "Stop agent dictation without sending", s.settings.draft_key, { by => .DraftKey(by) })
     mluva.look.setting(mut v, l, "socket", "Herdr socket", "Blank for automatic discovery") { mut v => mluva.look.field(mut v, l, "path", "Automatic", s.settings.socket, .Fixed(300.0), { move t => .Socket(move t) }) }
     mluva.look.switch_row(mut v, l, "spoken", "Speak a brief agent status update", "Spoken status uses the saved ElevenLabs key and may incur charges. Only the visible status sentence is sent for speech.", s.settings.spoken, .Mute)
+    if s.reply == NO_VOICE && s.settings.voice.is_empty() { mluva.look.text(mut v, l, "no-voice", NO_VOICE, .Danger) }
     mluva.look.setting(mut v, l, "voice", "ElevenLabs voice ID", "Optional, for the spoken status") { mut v => mluva.look.field(mut v, l, "id", "Voice ID", s.settings.voice, .Fixed(300.0), { move t => .Voice(move t) }) }
     if s.settings.trouble(recording_key) is .Some(why) { mluva.look.text(mut v, l, "trouble", why, .Danger) } else if s.settings.enabled {
         mluva.look.text(mut v, l, "keys", "${s.settings.agent_key} chooses a session; press again to record · ${s.settings.draft_key} keeps a draft", .Small)
@@ -711,7 +715,7 @@ pub fn update(mut s: State, move m: Msg, draft: str) {
         .Read => if s.target() is .Some(t) { s.reply = t.status_sentence(); s.speak() }
         .Replay => s.speak()
         .Mute => {
-            if s.settings.voice.is_empty() && !s.settings.spoken { s.reply = "Choose an ElevenLabs voice ID before enabling speech."; return }
+            if s.settings.voice.is_empty() && !s.settings.spoken { s.reply = NO_VOICE.clone(); return }
             s.settings.spoken = !s.settings.spoken
             if !s.settings.spoken { s.asks.push(.Hush) }
             s.asks.push(.Save)

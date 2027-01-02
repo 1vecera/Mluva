@@ -162,7 +162,7 @@ test "a send nobody could confirm is never repeated" {
     let s = spoken("Run the tests")
     assert s.press() is .None
     s.hear(.Sent { id: s.attempt.id.clone(), outcome: .Unconfirmed, message: "Unknown.", history: "history-1", word: "unconfirmed" })
-    assert s.attempt.phase is .Unconfirmed && s.reply == "Unknown."
+    assert s.attempt.phase is .Unconfirmed && s.reply.is_empty() && s.status().starts_with("Delivery unconfirmed.")
     s.wait(AT + 20 * SECOND)
     let _ = s.send_draft("Run the tests")
     let _ = s.press()
