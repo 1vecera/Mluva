@@ -25,6 +25,7 @@ Package {
     ]
     ffi: Ffi {
         // The layer-shell request `ui.Window.open_layer` stages; `ui.app.Runner` has no field for it yet.
-        symbols: ["blood_linux_stage_layer"]
+        // The second one is ours: `tools/vendor.patch` lets the recorder be dragged.
+        symbols: ["blood_linux_stage_layer", "blood_linux_stage_movable"]
     }
 }

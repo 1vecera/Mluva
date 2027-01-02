@@ -77,10 +77,64 @@ pub fn from_text(file: str) -> Option<Colors> {
     })
 }
 
-/// The desktop's theme file, empty when there is none.
-pub fn read() -> str needs { std.sys.Env, std.sys.Fs } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    try { std.sys.Fs.read_text("$home/.local/state/omarchy/current/theme/colors.toml")? } catch { _ => "" }
+/// What the recorder's panel takes from the desktop's popups, which a theme may colour on their own.
+@derive(Copy)
+pub struct Popup { pub paper: ui.Color, pub ink: ui.Color, pub border: ui.Color }
+
+/// Stands between the palette and the looks of the desktop's own surfaces in what `read` gives.
+pub const SURFACES: str = "\n# --- surfaces ---\n"
+
+/// The last value of `key` in `section`; the person's own file comes after the theme's.
+priv fn surface(file: str, section: str, key: str) -> Option<str> {
+    let parts = file.split(SURFACES)
+    if parts.len() < 2 { return .None }
+    let here = false
+    let found: Option<str> = .None
+    for line in parts[1].lines() {
+        let l = line.trim()
+        if l.starts_with("[") { here = l.starts_with("[$section]"); continue }
+        let pair = l.split("=")
+        if here && pair.len() >= 2 && pair[0].trim() == key { found = .Some(pair[1].split(" #")[0].trim().replace("\"", "").replace("'", "")) }
+    }
+    found
 }
 
-pub fn colors(file: str) -> Colors { from_text(file) ?? standard(true) }
+/// A colour of a surface: itself, the name of a palette colour or of another surface's, or the first of a gradient.
+priv fn surface_color(file: str, said: str, c: Colors, otherwise: ui.Color, steps: u64) -> ui.Color {
+    for word in said.split(" ") {
+        if word.is_empty() || word.ends_with("deg") { continue }
+        if hex_color(word) is .Some(plain) { return plain }
+        match word {
+            "foreground" | "text" => return c.ink
+            "background" => return c.canvas
+            "accent" => return c.action
+            "urgent" => return c.danger
+            _ => ()
+        }
+        let way = word.split(".")
+        if way.len() != 2 || steps == 0 { return otherwise }
+        return if surface(file, way[0], way[1]) is .Some(next) { surface_color(file, next, c, otherwise, steps - 1) } else { otherwise }
+    }
+    otherwise
+}
+
+priv fn popup_color(file: str, key: str, c: Colors, otherwise: ui.Color) -> ui.Color {
+    if surface(file, "popups", key) is .Some(said) { surface_color(file, said, c, otherwise, 4) } else { otherwise }
+}
+
+pub fn popup(file: str) -> Popup {
+    let c = colors(file)
+    Popup { paper: popup_color(file, "background", c, c.canvas), ink: popup_color(file, "text", c, c.ink), border: popup_color(file, "border", c, c.action) }
+}
+
+/// The desktop's theme files, empty when there are none.
+pub fn read() -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let theme = "$home/.local/state/omarchy/current/theme"
+    let palette: str = try { std.sys.Fs.read_text("$theme/colors.toml")? } catch { _ => return "" }
+    let surfaces: str = try { std.sys.Fs.read_text("$theme/shell.toml")? } catch { _ => "" }
+    let own: str = try { std.sys.Fs.read_text("$home/.config/omarchy/shell.toml")? } catch { _ => "" }
+    "$palette$SURFACES$surfaces\n$own"
+}
+
+pub fn colors(file: str) -> Colors { from_text(file.split(SURFACES)[0]) ?? standard(true) }

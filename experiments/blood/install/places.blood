@@ -14,6 +14,8 @@ pub const APP_ID: str = "cz.mluva.Blood"
 pub const PROGRAM: str = "mluva-blood"
 pub const INSTALLER: str = "mluva-blood-install"
 pub const PLUGIN: str = "mluva.blood"
+/// The panel menu and recording bar for GNOME.
+pub const EXTENSION: str = "recording-status@mluva.blood"
 
 /// The folders of one person and the variables that other programs get.
 pub struct Places { pub home: str, pub data: str, pub config: str, pub environ: Vec<(str, str)> }
@@ -59,11 +61,14 @@ pub fn Places.unit_link(p: Places) -> str { "${p.config}/systemd/user/graphical-
 /// Omarchy looks for plugins here, whatever `XDG_CONFIG_HOME` says.
 pub fn Places.plugin(p: Places) -> str { "${p.home}/.config/omarchy/plugins/$PLUGIN" }
 
+/// GNOME Shell looks for a person's extensions here.
+pub fn Places.extension(p: Places) -> str { "${p.data}/gnome-shell/extensions/$EXTENSION" }
+
 /// Every place outside the versions' folder that an installation may fill.
-fn Places.outside(p: Places) -> Vec<str> { [p.command(), p.entry(), p.icon(), p.unit(), p.unit_link(), p.plugin()] }
+fn Places.outside(p: Places) -> Vec<str> { [p.command(), p.entry(), p.icon(), p.unit(), p.unit_link(), p.plugin(), p.extension()] }
 
 /// Refuses every path that is not one of ours, whatever a receipt says. The other Mluva owns `mluva`,
-/// `mluva-shell` and its neighbours, `com.mluva.Linux` and `mluva.dictation`.
+/// `mluva-shell` and its neighbours, `com.mluva.Linux`, `mluva.dictation` and `recording-status@mluva.local`.
 fn Places.guard(p: Places, path: str) fails { Trouble } {
     if p.outside().contains(path) || path == p.own_data() || path == p.own_config() || path.starts_with("${p.own_data()}/") { return }
     fail trouble("Refused to change a path that does not belong to Mluva Blood: $path")

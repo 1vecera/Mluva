@@ -157,7 +157,7 @@ pub fn State.hear(mut s: State, move n: mluva.desk.News) {
         .Retry { id, file } => s.asks.push(.Retry { id, file })
         .OwnWords(w) => s.settings.words = move w
         .WordKept { snippet } => s.settings.word_kept(snippet)
-        .Said(what) => s.say(what)
+        .Said(what) | .Delivered(what) => s.say(what)
         .Trouble(what) => s.warn(what)
         .Phoned { .. } => ()
         .CopyThis { text, said } => s.asks.push(.Copy { text, said })

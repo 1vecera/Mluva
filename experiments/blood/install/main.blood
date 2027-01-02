@@ -2,21 +2,22 @@
 namespace install
 
 priv const USAGE: str = """
-usage: mluva-blood-install install [BUNDLE] [--widget|--no-widget] [--autostart|--no-autostart]
+usage: mluva-blood-install install [BUNDLE] [--widget|--no-widget] [--gnome|--no-gnome] [--autostart|--no-autostart]
        mluva-blood-install uninstall [--delete-data]
-       mluva-blood-install pack BUILD WIDGET ICON BUNDLE
+       mluva-blood-install pack BUILD WIDGET GNOME ICON BUNDLE
 
-An installation over an older one keeps its widget and its autostart unless you say otherwise.
+An installation over an older one keeps its widget, its GNOME extension and its autostart unless you say otherwise.
 """
 
 /// One request from the command line.
 @derive(Eq, Show)
-enum Request { Install { from: str, widget: Option<bool>, autostart: Option<bool> }, Uninstall { delete_data: bool }, Pack { build: str, widget: str, icon: str, out: str }, Unknown }
+enum Request { Install { from: str, widget: Option<bool>, gnome: Option<bool>, autostart: Option<bool> }, Uninstall { delete_data: bool }, Pack { build: str, widget: str, gnome: str, icon: str, out: str }, Unknown }
 
 priv fn parse(args: [str]) -> Request {
     if args.is_empty() { return .Unknown }
     let from = ""
     let widget: Option<bool> = .None
+    let gnome: Option<bool> = .None
     let autostart: Option<bool> = .None
     match args[0] {
         "install" => {
@@ -24,6 +25,8 @@ priv fn parse(args: [str]) -> Request {
                 match a {
                     "--widget" => widget = .Some(true)
                     "--no-widget" => widget = .Some(false)
+                    "--gnome" => gnome = .Some(true)
+                    "--no-gnome" => gnome = .Some(false)
                     "--autostart" => autostart = .Some(true)
                     "--no-autostart" => autostart = .Some(false)
                     _ => {
@@ -32,14 +35,14 @@ priv fn parse(args: [str]) -> Request {
                     }
                 }
             }
-            .Install { from, widget, autostart }
+            .Install { from, widget, gnome, autostart }
         }
         "uninstall" => match args.len() {
             1 => .Uninstall { delete_data: false }
             2 => if args[1] == "--delete-data" { .Uninstall { delete_data: true } } else { .Unknown }
             _ => .Unknown
         }
-        "pack" => if args.len() == 5 { .Pack { build: args[1].clone(), widget: args[2].clone(), icon: args[3].clone(), out: args[4].clone() } } else { .Unknown }
+        "pack" => if args.len() == 6 { .Pack { build: args[1].clone(), widget: args[2].clone(), gnome: args[3].clone(), icon: args[4].clone(), out: args[5].clone() } } else { .Unknown }
         _ => .Unknown
     }
 }
@@ -52,12 +55,12 @@ priv fn own_folder() -> str needs { std.sys.Process } fails { Trouble } {
 
 priv fn obey(r: Request) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Trouble } {
     match r {
-        .Install { from, widget, autostart } => {
+        .Install { from, widget, gnome, autostart } => {
             let bundle = if from.is_empty() { own_folder()? } else { from.clone() }
-            install(Places.read(std.sys.Env.vars())?, bundle, Options { widget, autostart })?
+            install(Places.read(std.sys.Env.vars())?, bundle, Options { widget, gnome, autostart })?
         }
         .Uninstall { delete_data } => uninstall(Places.read(std.sys.Env.vars())?, delete_data)?
-        .Pack { build, widget, icon, out } => ["Packed Mluva Blood ${pack(build, widget, icon, out)?} into $out."]
+        .Pack { build, widget, gnome, icon, out } => ["Packed Mluva Blood ${pack(build, widget, gnome, icon, out)?} into $out."]
         .Unknown => []
     }
 }

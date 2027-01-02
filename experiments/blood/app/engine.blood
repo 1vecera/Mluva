@@ -10,6 +10,11 @@ pub struct Shown {
     pub started_ns: u64 = 0
     /// The conversation being continued; empty for a new one.
     pub conversation: str = ""
+    /// The words may go into the field in front, not only to the clipboard.
+    pub field: bool = false
+    /// What became of the last words, and when; for a desktop's own status.
+    pub told: str = ""
+    pub told_ns: u64 = 0
     pub quit: bool = false
 }
 
@@ -406,6 +411,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, st
         s.preview = ""
         s.level = 0.0
         s.conversation = conversation.clone()
+        s.field = goal is .Field
     }
     let config = a.config.with { mut c => c.clone() }
     let setup = a.keys.with { mut k => mluva.setup.speech_setup(config, k) }

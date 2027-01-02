@@ -38,6 +38,16 @@ fn Session.terminal(s: Session) -> Option<Window> needs { std.os.Libc, std.sys.F
     window_from(answer)
 }
 
+/// How round Hyprland makes the corners of windows, which the bar takes over as well; 0 elsewhere.
+pub fn Session.rounding(s: Session) -> f32 needs { std.os.Libc, std.sys.Clock } {
+    let path = s.hyprland_socket()
+    if path.is_empty() { return 0.0 }
+    let answer = query(path, "j/getoption decoration:rounding") catch { std.os.Errno { .. } => return 0.0 }
+    let found: Result<std.json.Value, std.json.Bad> = try { std.json.Value.parse_bytes(answer.view_of())? }
+    let .Ok(option) = found else { return 0.0 }
+    if option.get_view("int") is .Some(n) { std.num.min((n.as_u64() ?? 0).to_f32(), 24.0) } else { 0.0 }
+}
+
 /// Asks Hyprland one question. The socket closes after the answer.
 priv fn query(path: str, question: str) -> std.bytes.Bytes needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
     let fd = std.os.unix_connect(path)?

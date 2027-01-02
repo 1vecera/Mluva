@@ -188,7 +188,7 @@ test "fields are found once the accessibility service comes back, and leaving th
         let left = std.sync.Atomic.new(0u64)
         scope {
             let eyes = fork { fields.follow() }
-            let watchman = fork { breaks.follow({ => let _ = left.fetch_add(1, .Relaxed) }) }
+            let watchman = fork { breaks.follow({ => let _ = left.fetch_add(1, .Relaxed) }, { _calm: bool => () }) }
             let _: Option<std.json.Value> = try desktop.tell("{\"do\":\"enabled\",\"value\":true}")
             let until = std.sys.Clock.now() + 15_000_000_000
             while !fields.why_not().is_empty() && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(50)) }

@@ -32,6 +32,7 @@ fn Journal.clear(mut j: Journal, last: Receipt, delete_data: bool) -> Vec<str> n
             continue
         }
         if f.path == p.plugin() { let _ = p.run("omarchy", ["plugin", "disable", PLUGIN]) }
+        if f.path == p.extension() { let _ = p.run("gnome-extensions", ["disable", EXTENSION]) }
         j.remove(f.path)?
     }
     j.remove(p.app())?

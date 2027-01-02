@@ -57,6 +57,20 @@ pub fn copy(text: str) -> bool needs { std.sys.Process } {
     }
 }
 
+/// Shows a message of the desktop, over whatever window is in front.
+pub fn notify(title: str, body: str) needs { std.sys.Process } {
+    let cmd = match std.os.target() {
+        .MacOs => std.sys.command("osascript")
+        _ => std.sys.command("notify-send")
+    }
+    cmd.args = match std.os.target() {
+        .MacOs => ["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title.clone(), body.clone()].to_vec()
+        _ => ["--app-name=Mluva Blood", "--icon=cz.mluva.Blood", "--", title.clone(), body.clone()].to_vec()
+    }
+    std.sys.timeout(mut cmd, 3_000_000_000)
+    let _ = try std.sys.run_bytes(cmd, 4_096)
+}
+
 /// Offers marked text to the middle mouse button, as Linux programs do.
 pub fn mark(text: str) needs { std.sys.Process } {
     if std.os.target() is .Linux { let _ = feed("wl-copy", ["--primary", "--type", "text/plain;charset=utf-8"], text) }

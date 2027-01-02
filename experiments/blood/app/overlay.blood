@@ -13,11 +13,21 @@ pub struct State {
     pub lines: u64 = 5
     pub opacity: f32 = 0.82
     pub colors: mluva.theme.Colors
+    pub popup: mluva.theme.Popup
+    /// How round the desktop's corners are.
+    pub radius: f32 = 0.0
+    /// Nothing glides or breathes when the person has turned animations off.
+    pub calm: bool = false
+    /// Where somebody scrolled to, in points from the top; nothing while the view follows the words.
+    reading: Option<f32> = .None
     /// The words of `preview` that replaced others in the last change, and how often that has happened.
     revised: Vec<words.Revision> = []
     revisions: u64 = 0
     /// How much was said when, over the last seconds, to scroll ahead of the speaker.
     pace: Vec<words.PaceSample> = []
+    /// How many rows there are, and which one the view wants on top.
+    rows: u64 = 0
+    top: f32 = 0.0
 }
 
 /// Takes in the newest words. New speech appears at once; only corrected words settle into place.
@@ -36,9 +46,34 @@ pub fn State.hear(mut s: State, preview: str, now_ns: u64) {
     let most = if recent.is_empty() { said } else { std.num.max(recent[recent.len() - 1].characters, said) }
     recent.push(words.PaceSample { milliseconds: now, characters: most })
     s.pace = recent
+    s.aim()
+}
+
+/// Looks ahead of the speaker, and only ever forwards: a slower word or a correction never rolls the text back.
+priv fn State.aim(mut s: State) {
+    if s.preview.is_empty() { s.rows = 0; s.top = 0.0; s.reading = .None; return }
+    let rows = mluva.wrap.rows(s.preview, COLUMNS)
+    let count = rows.len()
+    let last = rows[count - 1]
+    let ahead: f64 = if s.phase is .Recording && count >= s.lines {
+        words.forecast(s.pace, COLUMNS.to_f64(), std.text.str_width_range(s.preview, last.start, last.end).to_f64() / COLUMNS.to_f64(), HORIZON_S, LOOK_AHEAD)
+    } else { 0.0 }
+    // Rows that a correction took away leave no empty space at the bottom.
+    let gone = if count < s.rows { (s.rows - count).to_f32() } else { 0.0 }
+    s.top = std.num.max(0.0, std.num.max(s.top - gone, count.to_f32() + ahead.to_f32() - s.lines.to_f32()))
+    s.rows = count
+}
+
+/// Turns the wheel by `dy` points. Downwards past the newest words the view follows them again.
+pub fn State.turn(mut s: State, dy: f32) {
+    let tail = std.num.max(0.0, s.rows.to_f32() - s.lines.to_f32()) * LINE
+    let to = std.num.min(std.num.max((s.reading ?? tail) + dy, 0.0), tail)
+    s.reading = if dy > 0.0 && to >= tail - 1.0 { .None } else { .Some(to) }
 }
 
 pub const WIDTH: f32 = 500.0
+/// The characters in a row: JetBrains Mono at 14 points is 8.4 wide, and the panel has 480 for the text.
+priv const COLUMNS: u64 = 57
 priv const LINE: f32 = 22.0
 priv const HEADER: f32 = 20.0
 priv const PACE_MS: f64 = 4_000.0
@@ -66,29 +101,44 @@ pub fn clock(elapsed_ns: u64) -> str {
     "${two(s / 60)}:${two(s % 60)}"
 }
 
-/// The light is one filled shape whose edge yields as it breathes, the same curve as `RecordingLight.qml`.
-priv fn paint_light(mut c: ui.canvas.Ctx, t_ns: u64, active: bool, ink: ui.Color) {
+/// The light is one filled shape whose edge yields as it breathes, the same as `RecordingLight.qml`.
+priv fn paint_light(mut c: ui.canvas.Ctx, t_ns: u64, active: bool, calm: bool, ink: ui.Color) {
     let two_pi: f32 = 6.2831855
-    let phase = (t_ns % BREATH_NS).to_f32() / BREATH_NS.to_f32() * two_pi
+    let alive = active && !calm
+    let phase: f32 = if alive { (t_ns % BREATH_NS).to_f32() / BREATH_NS.to_f32() * two_pi } else { two_pi / 4.0 }
     let radius: f32 = if active { 6.4 - 1.6 * std.f32.cos(phase) } else { 3.0 }
-    let sway = std.f32.sin(phase) * std.f32.sin(phase)
-    let cx = c.bounds.x + c.bounds.w / 2.0
-    let cy = c.bounds.y + c.bounds.h / 2.0
-    let center = ui.canvas.Pt { x: cx, y: cy }
-    let last = center
-    for i in 0..=48u64 {
-        let a = i.to_f32() / 48.0 * two_pi
-        let wobble: f32 = if active { sway * (0.07 * std.f32.sin(3.0 * a + phase) + 0.035 * std.f32.sin(5.0 * a - 2.0 * phase)) } else { 0.0 }
-        let p = ui.canvas.Pt { x: cx + radius * (1.0 + wobble) * std.f32.cos(a), y: cy + radius * (1.0 + wobble) * std.f32.sin(a) }
-        if i > 0 { c.tri(center, last, p, ink.with_alpha(0.84), ink.with_alpha(0.3), ink.with_alpha(0.3), 0) }
-        last = p
+    let sway: f32 = if alive { std.f32.sin(phase) * std.f32.sin(phase) } else { 0.0 }
+    let edge: Vec<ui.canvas.Pt> = []
+    let (left, right, top, bottom): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    // A canvas holds 128 triangles, and each step takes three.
+    for i in 0..=40u64 {
+        let a = i.to_f32() / 40.0 * two_pi
+        let r: f32 = 1.0 + sway * (0.07 * std.f32.sin(3.0 * a + phase) + 0.035 * std.f32.sin(5.0 * a - 2.0 * phase))
+        let p = ui.canvas.Pt { x: r * std.f32.cos(a), y: r * std.f32.sin(a) }
+        left = std.num.min(left, p.x); right = std.num.max(right, p.x); top = std.num.min(top, p.y); bottom = std.num.max(bottom, p.y)
+        edge.push(p)
+    }
+    // Yielding never makes it larger, so its outline is fitted to the breath.
+    for i in 0..edge.len() {
+        let p = edge[i]
+        edge[i] = ui.canvas.Pt { x: radius * (2.0 * (p.x - left) / (right - left) - 1.0), y: radius * (2.0 * (p.y - top) / (bottom - top) - 1.0) }
+    }
+    let m = ui.canvas.Pt { x: c.bounds.x + c.bounds.w / 2.0, y: c.bounds.y + c.bounds.h / 2.0 }
+    let (deep, mild, faint) = (ink.with_alpha(0.84), ink.with_alpha(0.66), ink.with_alpha(0.26))
+    for i in 1..edge.len() {
+        let (p, q) = (edge[i - 1], edge[i])
+        let (inner, next) = (ui.canvas.Pt { x: m.x + 0.7 * p.x, y: m.y + 0.7 * p.y }, ui.canvas.Pt { x: m.x + 0.7 * q.x, y: m.y + 0.7 * q.y })
+        let (outer, far) = (ui.canvas.Pt { x: m.x + p.x, y: m.y + p.y }, ui.canvas.Pt { x: m.x + q.x, y: m.y + q.y })
+        c.tri(m, inner, next, deep, mild, mild, 0)
+        c.tri(inner, outer, far, mild, faint, faint, 0)
+        c.tri(inner, far, next, mild, faint, mild, 0)
     }
 }
 
 /// The breathing light on its own.
-pub fn light<Msg>(mut v: ui.View<Msg>, phase: Phase, ink: ui.Color) {
+pub fn light<Msg>(mut v: ui.View<Msg>, phase: Phase, calm: bool, ink: ui.Color) {
     let recording = phase is .Recording
-    v.canvas("light", ui.Size { w: 20.0, h: 20.0 }) { mut c, t => paint_light(mut c, t.ns, recording, ink) }
+    v.canvas("light", ui.Size { w: 20.0, h: 20.0 }) { mut c, t => paint_light(mut c, t.ns, recording, calm, ink) }
 }
 
 /// One row. Words that were just corrected rise three points into place at full strength.
@@ -107,21 +157,15 @@ priv fn row<Msg>(mut v: ui.View<Msg>, s: State, r: mluva.wrap.Row, still: ui.Sty
 
 /// The last rows of the transcript, gliding upwards as it grows.
 priv fn transcript<Msg>(mut v: ui.View<Msg>, s: State, mono: ui.Font) {
-    let cell = v.measure_text("M", mono)
-    let columns: u64 = if cell > 0.0 { ((WIDTH - 20.0) / cell).to_u64() } else { 56 }
-    let rows = mluva.wrap.rows(s.preview, columns)
+    let rows = mluva.wrap.rows(s.preview, COLUMNS)
     let count = rows.len()
-    let ahead: f64 = if s.phase is .Recording && count >= s.lines && count > 0 {
-        let fill = std.text.str_width_range(s.preview, rows[count - 1].start, rows[count - 1].end).to_f64() / columns.to_f64()
-        words.forecast(s.pace, columns.to_f64(), fill, HORIZON_S, LOOK_AHEAD)
-    } else { 0.0 }
-    let target = std.num.max(0.0, count.to_f32() + ahead.to_f32() - s.lines.to_f32()) * LINE
+    let target = s.reading ?? s.top * LINE
     // A new recording starts at the top instead of gliding back there.
     v.col("take-${s.started_ns}", ui.Box { pad: ui.Insets.all(10.0) }) { mut v =>
-        let offset = v.spring("scroll", target, motion.DRIFT)
+        let offset = if s.calm { target } else { v.spring("scroll", target, motion.DRIFT) }
         let first = std.num.min((offset / LINE).to_u64(), count)
-        let still = v.style(ui.Style { color: .Some(s.colors.ink), font: mono, ..ui.Style.plain() })
-        let settling = v.style(ui.Style { color: .Some(s.colors.ink), font: mono, enter_dy: 3.0, transition: .Curve(motion.SWIFT.enter), ..ui.Style.plain() })
+        let still = v.style(ui.Style { color: .Some(s.popup.ink), font: mono, ..ui.Style.plain() })
+        let settling = if s.calm { still } else { v.style(ui.Style { color: .Some(s.popup.ink), font: mono, enter_dy: 3.0, transition: .Curve(motion.SWIFT.enter), ..ui.Style.plain() }) }
         let window = v.style(ui.Style { clip_children: true, ..ui.Style.plain() })
         v.col("window", ui.Box { style: window, h: .Fixed(LINE * s.lines.to_f32()), pad: ui.Insets { left: 0.0, top: first.to_f32() * LINE - offset, right: 0.0, bottom: 0.0 } }) { mut v =>
             for i in first..std.num.min(count, first + s.lines + 1) {
@@ -131,21 +175,23 @@ priv fn transcript<Msg>(mut v: ui.View<Msg>, s: State, mono: ui.Font) {
     }
 }
 
-pub fn draw<Msg>(s: State, mut v: ui.View<Msg>) {
+/// `turn` is what a turn of the wheel by that many points means.
+pub fn draw<Msg>(s: State, mut v: ui.View<Msg>, turn: |f32| -> Msg) {
     let mono = ui.Font { face: mluva.look.REGULAR, explicit_face: true, size_pt: 14.0, line_height: LINE }
-    let text = v.style(ui.Style { color: .Some(s.colors.ink), font: mono, ..ui.Style.plain() })
+    let text = v.style(ui.Style { color: .Some(s.popup.ink), font: mono, ..ui.Style.plain() })
     let recording = s.phase is .Recording
     let ink = if recording || s.phase is .Failed { s.colors.danger } else { s.colors.action }
     v.col("overlay", ui.Box { w: .Fixed(WIDTH) }) { mut v =>
-        v.row("header", ui.Box { h: .Fixed(HEADER), gap: 8.0, align: .Center }) { mut v =>
-            light(mut v, s.phase, ink)
-            v.text("status", status(s.phase), text)
+        // At its largest the light touches the panel's left edge.
+        v.row("header", ui.Box { h: .Fixed(HEADER), gap: 8.0, align: .Center, pad: ui.Insets { left: -2.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            light(mut v, s.phase, s.calm, ink)
+            v.text("status", if s.phase is .Failed { "Dictation failed · open Mluva" } else { status(s.phase) }, text)
             v.space()
             if recording { v.text("time", clock(s.now_ns - std.num.min(s.started_ns, s.now_ns)), text) }
         }
         if !recording && s.preview.is_empty() { return }
         let panel = v.style(ui.Style {
-            bg: .Some(s.colors.canvas.with_alpha(s.opacity)), border: .Some(s.colors.action), border_w: 1.0
+            bg: .Some(s.popup.paper.with_alpha(s.opacity)), border: .Some(s.popup.border), border_w: 1.0, radius: s.radius
             clip_children: true, ..ui.Style.plain()
         })
         v.stack("panel", ui.Box { h: .Fixed(height(s.lines) - HEADER), style: panel }) { mut v =>
@@ -158,4 +204,5 @@ pub fn draw<Msg>(s: State, mut v: ui.View<Msg>) {
             }
         }
     }
+    v.on_input { move e => if e.kind is .Wheel { dy, precise, .. } { .Send(turn(if precise { dy } else { dy / 3.0 })) } else { .Pass } }
 }

@@ -111,6 +111,8 @@ pub enum News {
     Configured(store.Config)
     /// Something the person should read.
     Said(str)
+    /// How the words of a recording reached the person.
+    Delivered(str)
     CopyThis { text: str, said: str }
     /// What became of a phone's recording.
     Phoned { id: str, answer: phone.Answer }
@@ -528,7 +530,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
         let sent = deliver(fields, text, t)
         d.sent = Sent { text: text.clone(), copied: sent.outcome == "copied" }
         let _ = news.send(.Ready(move loose))
-        let _ = news.send(.Said("${sent.said}$more"))
+        let _ = news.send(.Delivered("${sent.said}$more"))
         return
     }
     if !t.conversation.is_empty() {
@@ -538,7 +540,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
                 .Ok(whole) => {
                     let sent = deliver(fields, annotate.delivered_text(whole, drawn), t)
                     let _ = news.send(.Ready(d.conversation(t.conversation)?))
-                    let _ = news.send(.Said("${if sent.outcome == "ready" { "Recording appended. Automatic copy failed; use Copy." } else { sent.said.clone() }}$more"))
+                    let _ = news.send(.Delivered("${if sent.outcome == "ready" { "Recording appended. Automatic copy failed; use Copy." } else { sent.said.clone() }}$more"))
                 }
                 .Err(_) => { let _ = news.send(.Said("Could not append. This recording remains separately in History.$more")) }
             }
@@ -557,7 +559,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
     let (entry, trouble) = d.put(t, heard, text, sent.outcome, keep_good, took)
     if entry is .Some(e) && t.goal is .Field { d.remember_target(e.identifier, t.target) }
     let _ = news.send(.Ready(if entry is .Some(e) { d.conversation(e.identifier)? } else { move loose }))
-    let _ = news.send(.Said("${sent.said}$more$trouble"))
+    let _ = news.send(.Delivered("${sent.said}$more$trouble"))
     let _ = news.send(.Changed)
 }
 
