@@ -310,7 +310,7 @@ needs { std.os.Libc, std.sys.Clock, speech.Socket } {
             let from = std.sys.Clock.now()
             session.send([], true)?
             while !session.settled() {
-                if std.sys.Clock.now() > from + FINISH_NS { fail failed("The transcription did not finish in time.") }
+                if std.sys.Clock.now() > from + FINISH_NS { fail failed("${speech.cloud_name(setup.provider)} did not return a final realtime transcript in time.") }
                 hear(mut session, mut words, 100)?
                 tell(a, bell, words.text(), mut said)
             }

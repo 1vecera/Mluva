@@ -25,6 +25,43 @@ pub fn Language.plain_name(l: Language) -> str {
     }
 }
 
+/// Everything a person may type to find the language, in lower case: its own name, the English one and its codes.
+pub fn Language.search_words(l: Language) -> str {
+    let english = match l.code {
+        "deu" => "german"
+        "fra" => "french"
+        "spa" => "spanish"
+        "por" => "portuguese"
+        "ind" => "indonesian"
+        "ita" => "italian"
+        "rus" => "russian"
+        "vie" => "vietnamese"
+        "tur" => "turkish"
+        "msa" => "malay"
+        "nld" => "dutch"
+        "swe" => "swedish"
+        "dan" => "danish"
+        "fin" => "finnish"
+        "pol" => "polish"
+        "ces" => "czech cestina"
+        "ell" => "greek"
+        "hun" => "hungarian"
+        "mkd" => "macedonian"
+        "ron" => "romanian"
+        "slk" => "slovak slovencina"
+        "ukr" => "ukrainian"
+        "bul" => "bulgarian"
+        "hrv" => "croatian"
+        "est" => "estonian"
+        "lav" => "latvian"
+        "lit" => "lithuanian"
+        "mlt" => "maltese"
+        "slv" => "slovenian"
+        _ => ""
+    }
+    "${l.name.lower()} ${l.plain_name().lower()} $english ${l.code} ${l.iso}"
+}
+
 /// Code, ISO code, name and flag, in the order they are offered. Qwen knows the first thirty.
 priv const LANGUAGES: [(str, str, str, str); 39] = [
     ("eng", "en", "English", "🇬🇧"),

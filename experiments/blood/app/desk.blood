@@ -625,6 +625,13 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
                 store.save(d.paths.settings_file(), next)?
             }
             if kept is .Err(e) {
+                // Somebody who asked for Incognito gets it, even when the disk takes no change.
+                let private_now = config.with { mut c => c.incognito_mode }
+                if next.incognito_mode != private_now && (try next.validate()) is .Ok(_) {
+                    config.with { mut c => c.incognito_mode = next.incognito_mode }
+                    let _ = news.send(.Configured(config.with { mut c => c.clone() }))
+                    fail store.Error.Io { message: "Privacy settings could not be saved. The Incognito choice applies for this session." }
+                }
                 // The page shows what really holds, not what was refused.
                 let _ = news.send(.Configured(config.with { mut c => c.clone() }))
                 fail e

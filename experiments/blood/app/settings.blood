@@ -302,6 +302,7 @@ pub fn update(mut s: State, move m: Msg, now_ns: u64, mut asks: Vec<mluva.window
             let all = s.places()
             if i < all.len() {
                 s.section = all[i].section
+                s.list = .Closed
                 s.jump = [s.section.key()]
                 for name in all[i].row { s.jump.push(name.clone()) }
                 s.patience = 8
@@ -374,6 +375,7 @@ pub fn State.look(mut s: State, mut asks: Vec<mluva.window.Ask>) {
 
 pub fn State.go(mut s: State, section: Section) {
     s.section = section
+    s.list = .Closed
     s.jump = [section.key()]
     s.patience = 8
 }
@@ -689,7 +691,7 @@ priv fn language(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
     let wanted = s.find_language.trim().lower()
     let found: Vec<speech.Language> = []
     for g in speech.languages(if c.transcription_provider == "local" { c.local_model.clone() } else { "" }) {
-        if "${g.name.lower()} ${g.plain_name().lower()} ${g.code} ${g.iso}".contains(wanted) { found.push(g.clone()) }
+        if g.search_words().contains(wanted) { found.push(g.clone()) }
     }
     mluva.look.card(mut v, l, "languages") { mut v =>
         mluva.look.field(mut v, l, "find", "Find a language", s.find_language, .Fill, { move t => .FindLanguage(move t) })
