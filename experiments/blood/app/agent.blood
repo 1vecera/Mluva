@@ -43,7 +43,7 @@ pub struct Settings {
 }
 
 /// Work for the couriers, who may wait on other programs.
-pub enum Job { Look { socket: str }, Send { id: str, target: agents.Target, text: str, history: str }, Speak { text: str, voice: str }, SaveKey { provider: str, key: str }, Devices }
+pub enum Job { Look { socket: str }, Send { id: str, target: agents.Target, text: str, history: str }, Speak { text: str, voice: str }, SaveKey { provider: str, key: str }, Devices, Notify { title: str, body: str } }
 
 pub enum Word {
     Found(agents.Found)
@@ -126,8 +126,25 @@ priv fn State.step(mut s: State, event: store.RouteEvent, outcome: str) {
     if !outcome.is_empty() && !a.history.is_empty() { s.asks.push(.Outcome { id: a.history.clone(), outcome: outcome.clone() }) }
 }
 
+/// Why a message did not arrive, when the person may be looking at the agent and not at Mluva.
+fn undelivered(phase: Phase) -> Option<str> {
+    match phase {
+        .Unconfirmed => .Some("Delivery is unconfirmed. Check that session before you send it again from Mluva.")
+        .Held => .Some("The session holds your message until you approve it there.")
+        .Draft(why) => match why {
+            .Unavailable | .Rejected => .Some("The session is gone or cannot take a message. Your text is kept in Mluva.")
+            .Interrupted => .Some("Sending was interrupted. Your text is kept in Mluva.")
+            .TooLong => .Some("The message is too long. Your text is kept in Mluva.")
+            .Empty => .Some("No words were recognized.")
+            .Kept | .Edited | .Cancelled => .None
+        }
+        _ => .None
+    }
+}
+
 priv fn State.enter(mut s: State, phase: Phase) {
     s.attempt.phase = phase
+    if undelivered(phase) is .Some(body) { s.asks.push(.Job(.Notify { title: "Not sent to ${s.attempt.target.display_name()}", body })) }
     match phase {
         .Grace { .. } => s.step(.CountdownStarted, "")
         .Held => s.step(.SendHeld, "held")
@@ -593,6 +610,7 @@ needs { speech.Socket, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, s
             .SaveKey { provider, key } => {
                 let _ = words.send(.Said(match try speech.save_key(provider, key) { .Ok(_) => "Key saved. You can continue.", .Err(e) => e.message.clone() }))
             }
+            .Notify { title, body } => mluva.platform.notify(title, body)
             .Devices => match try session.devices() {
                 .Ok(list) => { let _ = words.send(.Devices(list)) }
                 .Err(e) => { let _ = words.send(.Said(e.message.clone())) }
