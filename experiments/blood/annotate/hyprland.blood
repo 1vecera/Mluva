@@ -103,7 +103,8 @@ priv fn conflicting(binds: std.json.Value, app: str, modifier: Modifier) -> bool
         let .Some(bound) = binds.at_view(i) else { continue }
         let bound_key = string_in(bound, "key")
         let mask = number_in(bound, "modmask") ?? -1.0
-        let alone = std.text.eq_ignore_ascii_case(bound_key, key) && mask == 0.0
+        // A recent Hyprland counts the key itself among the held ones.
+        let alone = std.text.eq_ignore_ascii_case(bound_key, key) && (mask == 0.0 || mask == bit.to_f64())
         let click = std.text.eq_ignore_ascii_case(bound_key, "mouse:272") && mask == bit.to_f64()
         if (alone || click) && !string_in(bound, "description").starts_with("$app annotate-") { return true }
     }
