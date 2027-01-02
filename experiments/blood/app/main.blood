@@ -349,9 +349,9 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
             app.open_layers()
             // A Mac has no layers that place a window. While the recorder is hidden its place follows the active screen.
             if app.overlay.phase is .Idle { spot = desktop.corner(app.place, mluva.overlay.WIDTH) }
-            if desktop.on_mac() {
-                if app.overlay.phase is .Idle { let around = annotate.mac_screens(desktop.screen_lines()); shared.paper.with { mut p => p.around = around.clone() } }
-                app.follow_menu(bell_out)
+            if desktop.on_mac() && app.overlay.phase is .Idle {
+                let around = annotate.mac_screens(desktop.screen_lines())
+                shared.paper.with { mut p => p.around = around.clone() }
             }
             r.next(
             mut app,
@@ -556,6 +556,8 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
             },
             )
         } {
+            // After a turn, because AppKit has started only then.
+            if desktop.on_mac() { app.follow_menu(bell_out) }
             mluva.editor.tend(mut r, .Main, editor_place(), mut app.window.workspace.editor)
             shared.choosing.store(app.window.agent.wheel.open, .Relaxed)
             let now = app.wanted_keys()
