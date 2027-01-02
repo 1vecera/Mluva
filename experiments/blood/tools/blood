@@ -21,5 +21,6 @@ for ac in /sys/class/power_supply/A*/online; do
 done
 export BLOOD_CC="$here/wgpu-clang" BLOOD_JOBS="${BLOOD_JOBS:-4}"
 systemctl --user set-property --runtime mluvablood.slice CPUQuota=400% MemoryMax=8G MemorySwapMax=0
-exec systemd-run --user --scope --quiet --collect --slice=mluvablood.slice \
+# Two at a time over all copies of this folder; the others wait.
+exec flock "${XDG_RUNTIME_DIR:-/tmp}/mluva-blood-build.$(($$ % 2))" systemd-run --user --scope --quiet --collect --slice=mluvablood.slice \
   nice -n 15 "${BLOOD_HOME:-$HOME/.local/share/blood/0.0.28}/blood" "$@"
