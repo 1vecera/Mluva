@@ -2,8 +2,8 @@
 # Runs a script on a real Hyprland of its own, as a window of the private Sway: `private.sh OUT sh tests/hypr.sh SCRIPT [ARG…]`.
 # It sees neither input devices nor screens, no seat and no system bus, so it cannot reach the real screen or keyboard.
 # Sway has to be started with `shell7.c` preloaded, as `HYPR=1 stage.sh` does.
-cat > "$OUT/hyprland.lua" <<'C'
-hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })
+cat > "$OUT/hyprland.lua" <<C
+hl.monitor({ output = "", mode = "preferred", position = "auto", scale = ${SCALE:-1} })
 hl.config({ general = { gaps_out = 0, border_size = 0 }, animations = { enabled = false }, misc = { disable_hyprland_logo = true, disable_splash_rendering = true, disable_watchdog_warning = true }, ecosystem = { no_update_news = true, no_donation_nag = true } })
 C
 hidden=; for d in /dev/dri/card*; do hidden="$hidden --ro-bind /dev/null $d"; done
