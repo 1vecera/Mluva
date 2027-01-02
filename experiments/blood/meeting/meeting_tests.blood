@@ -211,6 +211,12 @@ test "two tracks become one recording as released" {
         assert kept.sources == [Source.Microphone] && kept.warnings == ["System audio was unavailable; this meeting contains microphone audio only."]
         assert sample(kept.pcm, 0) == 1000 && kept.pcm.len() == 16
 
+        // One that broke off keeps its sound, and the person hears about it.
+        let broken = capture(ID.replace("1", "4"), "", program("1000", 8, "0", "stay")?, program("3000", 6, "0", "fail")?)?
+        listen(mut broken, 600)
+        let part = broken.finish()?
+        assert part.sources.len() == 2 && part.warnings == ["System audio ended before the meeting did."]
+
         let none = capture(ID.replace("1", "3"), sounds, program("0", 0, "0", "fail")?, program("0", 0, "0", "fail")?)?
         listen(mut none, 300)
         let empty = try none.finish()
