@@ -1,0 +1,92 @@
+/// A browser window of its own for signing in. The service returns only to `mluva://account`, and on this desktop that
+/// address may belong to the installed Mluva. Inside this window alone it leads here; nothing on the desktop changes.
+namespace account
+
+/// Browsers of the Chromium family; the first one found is used.
+priv const WINDOWS: [str; 8] = ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "brave", "brave-browser", "vivaldi-stable", "microsoft-edge-stable"]
+
+fn usual_windows() -> Vec<str> { if std.os.target() is .Linux { WINDOWS.to_vec() } else { [] } }
+
+/// The first of `names` that `path` leads to.
+priv fn find_program(names: [str], path: str) -> Option<str> needs { std.sys.Fs } {
+    for name in names {
+        for folder in path.split(":") {
+            let file = std.path.join(folder, name)
+            if folder.starts_with("/") && ((try std.sys.Fs.exists(file)).ok() ?? false) { return .Some(file) }
+        }
+    }
+    .None
+}
+
+/// One word for a shell, whatever is in it.
+priv fn quoted(word: str) -> str { "'${word.replace("'", "'\\''")}'" }
+
+/// Prepares the window's folder and returns the command, or `.None` without a browser for it.
+fn Home.window_command(h: Home, url: str) -> Option<std.sys.Command> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if h.program.is_empty() { return .None }
+    let .Some(browser) = find_program(h.programs.windows, h.path) else { return .None }
+    let folder = h.window_folder()
+    forget_folder(folder)
+    for part in [folder.clone(), "$folder/bin", "$folder/config", "$folder/profile"] { std.sys.Fs.make_dir_all(part)? }
+    let fd = std.sys.Fs.open(folder, .Read)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o700)?
+    // Chromium hands an address of another program to the first `xdg-open` on its path.
+    let opener = "$folder/bin/xdg-open"
+    std.sys.Fs.write(opener, std.bytes.of_str("#!/bin/sh\ncase $$1 in mluva://account*) exec ${quoted(h.program)} \"$$1\" ;; esac\n"))?
+    let script = std.sys.Fs.open(opener, .Read)?
+    defer std.sys.close_quiet(move script)
+    std.sys.set_file_mode(script, 0o700)?
+    // Its own settings folder keeps the person's start options out, one of which lets a closed browser run on.
+    let words = ["XDG_CONFIG_HOME=$folder/config", "PATH=$folder/bin:${h.path}", browser].to_vec()
+    for w in ["--user-data-dir=$folder/profile", "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-extensions", "--password-store=basic", "--ozone-platform-hint=auto", "--app=$url"] { words.push(w.clone()) }
+    let command = std.sys.command("env")
+    command.args = words
+    .Some(command)
+}
+
+/// The window's profile. It exists only while the window does, so no session of the account stays in it.
+fn Home.window_folder(h: Home) -> str { std.path.join(std.path.parent(h.history) ?? "", "sign-in") }
+
+/// A browser that is just ending may still write, so this tries for a moment.
+fn forget_folder(folder: str) needs { std.sys.Fs } {
+    for _ in 0..20 {
+        let _ = try std.sys.Fs.remove_tree(folder)
+        if !((try std.sys.Fs.exists(folder)).ok() ?? false) { return }
+    }
+}
+
+/// Starts it. `.None` when it ended at once, as a browser does that cannot open.
+fn open_window(command: std.sys.Command) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch { _ => return .None }
+    if (try child.wait_within(1_000_000_000)) is .Ok(.None) { return .Some(move child) }
+    std.sys.IoChild.abort(move child)
+    .None
+}
+
+fn Worker.hold(mut w: Worker, move child: std.sys.IoChild) needs { std.sys.Process } {
+    if std.mem.replace(mut w.window, .Some(move child)) is .Some(old) { std.sys.IoChild.abort(move old) }
+}
+
+/// Closes the window, when there is one, and forgets everything in it.
+fn Worker.close_window(mut w: Worker, a: Shared, bell: std.os.Fd) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    say(a, bell, .ByHand(false))
+    if std.mem.replace(mut w.window, .None) is .Some(child) {
+        std.sys.IoChild.abort(move child)
+        forget_folder(w.home.window_folder())
+    }
+}
+
+/// Looks after the window: one that the person closed, or that waited too long, goes.
+fn Worker.watch_window(mut w: Worker, a: Shared, bell: std.os.Fd) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let taken = std.mem.replace(mut w.window, .None)
+    let .Some(held) = move taken else { return }
+    let child = move held
+    let closed = !((try child.try_wait()) is .Ok(.None))
+    w.hold(move child)
+    let late = if w.login is .Some(l) { std.sys.Clock.now() > l.started + LOGIN_NS } else { true }
+    if !closed && !late { return }
+    w.close_window(a, bell)
+    // The sign-in itself stays good: its answer may be on the way.
+    say(a, bell, .Status(if closed { "The sign-in window was closed. Sign in again to connect this device." } else { "Sign-in expired. Start again from Mluva." }))
+}

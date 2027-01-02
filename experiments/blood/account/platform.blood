@@ -5,6 +5,9 @@ namespace account
 pub struct Programs {
     /// Empty where no key store is available yet, as on a Mac: a sign-in lasts there until Mluva closes.
     pub keyring: Vec<str> = usual_keyring()
+    /// The browsers for a window of its own. Without one of them `browser` opens the sign-in, and the address it
+    /// returns to goes wherever the desktop sends it.
+    pub windows: Vec<str> = usual_windows()
     pub browser: Vec<str> = usual_browser()
 }
 
