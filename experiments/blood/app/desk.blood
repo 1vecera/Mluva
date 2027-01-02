@@ -584,7 +584,7 @@ needs { desktop.Mac, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std
 priv fn Desk.finish_retry(mut d: Desk, t: mluva.engine.Take, news: std.sync.Channel<News>)
 needs { std.sys.Fs, words.LocalTime } fails { store.Error } {
     match t.heard {
-        .Err(e) => { let _ = news.send(.Said("Transcription retry failed: ${e.message}. History and retained audio remain recoverable.")) }
+        .Err(e) => { let _ = news.send(.Said("Transcription retry failed: ${std.text.strip_suffix(e.message, ".") catch { std.NotFound { .. } => e.message.clone() }}. History and retained audio remain recoverable.")) }
         .Ok(heard) => {
             let old = d.history.find(t.retry)?
             let _ = d.history.mark_retry_ready(t.retry, store.Retry {

@@ -96,6 +96,8 @@ test "the welcome says what is missing before it goes on" {
     assert s.step == 0
     s.key_kept("")
     assert s.step == 1
+    // A Mac asks for the microphone and for pasting in between.
+    for _ in 2..first_pages().len() { let _ = done(mut s, .Next) }
     let last = done(mut s, .Next)
     assert last is .Some(c) && c.welcome_completed
 }
