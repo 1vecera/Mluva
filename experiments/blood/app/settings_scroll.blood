@@ -113,14 +113,25 @@ pub fn tend<Win: std.Eq, M>(mut r: ui.app.Runner<Win, M>, win: Win, page: ui.Id,
         s.width = seen.w
         let offset = seen.y + OVER - whole.y
         let most = std.f32.max(0.0, whole.h + OVER + UNDER - seen.h)
+        let now_ns = std.sys.Clock.now()
+        // Devices and models are found after the page has opened and push the rows below them down.
+        if s.jump.is_empty() && now_ns < s.landed_until && s.held is .Some(there) && std.f32.abs(offset - there) < 2.0 {
+            let id = column
+            for name in s.landed { id = id.child(name) }
+            if w.session.scene.rect_of(id) is .Some(at) {
+                let wanted = std.f32.max(0.0, std.f32.min(most, offset + at.y - seen.y - LANDING))
+                if std.f32.abs(wanted - offset) > 2.0 { s.jump = s.landed.clone(); s.patience = 8 }
+            }
+        }
         if !s.jump.is_empty() {
             let id = column
             for name in s.jump { id = id.child(name) }
             if w.session.scene.rect_of(id) is .Some(at) {
                 let by = at.y - seen.y - LANDING
-                let _ = w.session.scene.eph.scroll_by(scroll, by, most, std.sys.Clock.now())
+                let _ = w.session.scene.eph.scroll_by(scroll, by, most, now_ns)
                 s.held = .Some(std.f32.max(0.0, std.f32.min(most, offset + by)))
-                s.jump = []
+                if s.jump != s.landed || now_ns >= s.landed_until { s.landed_until = now_ns + 2_000_000_000 }
+                s.landed = std.mem.replace(mut s.jump, [])
                 s.patience = 8
             } else if s.patience == 0 { s.jump = [] } else { s.patience -= 1 }
             stale = true

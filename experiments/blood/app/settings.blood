@@ -114,6 +114,9 @@ pub struct State {
     patience: u64 = 0
     /// Where the page stood after a jump. The list keeps the chosen part until the page moves from there.
     held: Option<f32> = .None
+    /// The row that a jump went to, and until when the page moves with it if something above it still grows.
+    landed: Vec<str> = []
+    landed_until: u64 = 0
     width: f32 = 900.0
     /// What the phone page's server says, and when its changed settings are due.
     pub phone: mluva.phone.Settings = mluva.phone.Settings {}
