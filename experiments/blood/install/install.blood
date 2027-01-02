@@ -2,7 +2,7 @@
 namespace install
 
 /// What the person asked for. `.None` keeps what the last installation did.
-pub struct Options { pub widget: Option<bool> = .None, pub autostart: Option<bool> = .None }
+pub struct Options { pub widget: Option<bool> = .None, pub gnome: Option<bool> = .None, pub autostart: Option<bool> = .None }
 
 /// One thing outside the versions' folder and what it looked like when we put it there.
 @derive(Eq, Show, std.Json)
@@ -81,8 +81,9 @@ pub fn install(p: Places, from: str, o: Options) -> Vec<str> needs { std.sys.Clo
     let lock = j.lock()?
     defer std.sys.Fs.close_quiet(move lock)
     let widget = o.widget ?? !last.mark(p.plugin()).is_empty()
+    let gnome = o.gnome ?? !last.mark(p.extension()).is_empty()
     let autostart = o.autostart ?? !last.mark(p.unit()).is_empty()
-    let version = j.put(last, from, widget, autostart) catch { e => {
+    let version = j.put(last, from, widget, gnome, autostart) catch { e => {
         let left = j.undo()
         // The bar may have seen the new plugin already.
         if widget { let _ = p.run("omarchy-shell", ["shell", "rescanPlugins"]) }
@@ -95,12 +96,16 @@ pub fn install(p: Places, from: str, o: Options) -> Vec<str> needs { std.sys.Clo
     p.prune(version, last.version, running)
     p.refresh(autostart || !last.mark(p.unit()).is_empty())
     let said = ["Mluva Blood $version is installed. Start it with ${p.command()}."]
+    // GNOME finds a new extension only when the person signs in.
+    if gnome && last.mark(p.extension()).is_empty() && p.run("gnome-extensions", ["enable", EXTENSION]).is_none() {
+        said.push("Log out and in once, then run: gnome-extensions enable $EXTENSION")
+    }
     if running is .Some(folder) && !folder.ends_with("/$version") { said.push("An older version is still running. Quit it and start it again.") }
     if !variable(p.environ, "PATH").split(":").contains("${p.home}/.local/bin") { said.push("${p.home}/.local/bin is not in PATH.") }
     said
 }
 
-fn Journal.put(mut j: Journal, last: Receipt, from: str, widget: bool, autostart: bool) -> str
+fn Journal.put(mut j: Journal, last: Receipt, from: str, widget: bool, gnome: bool, autostart: bool) -> str
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Trouble } {
     let p = j.places
     // Checked after copying, so what was checked is what runs.
@@ -130,6 +135,10 @@ fn Journal.put(mut j: Journal, last: Receipt, from: str, widget: bool, autostart
         let _ = p.run("omarchy", ["plugin", "disable", PLUGIN])
         j.take(last, p.plugin())?
         let _ = p.run("omarchy-shell", ["shell", "rescanPlugins"])
+    }
+    if gnome { j.place_extension(last, mut next, "$folder/gnome")? } else if !last.mark(p.extension()).is_empty() {
+        let _ = p.run("gnome-extensions", ["disable", EXTENSION])
+        j.take(last, p.extension())?
     }
     let receipt = std.bytes.of_str(std.json.encode_pretty(next))
     if mark(p.receipt())? != "file ${sha256(receipt)}" { j.write(p.receipt(), receipt)? }
@@ -166,11 +175,27 @@ fn Journal.place_plugin(mut j: Journal, last: Receipt, mut next: Receipt, source
     if last.mark(target).is_empty() && p.run("omarchy", ["plugin", "enable", PLUGIN]).is_none() { fail trouble("The Omarchy bar did not take the widget.") }
 }
 
+/// Puts the extension where GNOME Shell looks for it.
+fn Journal.place_extension(mut j: Journal, last: Receipt, mut next: Receipt, source: str) needs { std.sys.Fs } fails { Trouble } {
+    let target = j.places.extension()
+    j.folder(std.path.parent(target) catch { NotFound { .. } => "/" })?
+    let stage = beside(target, "new")?
+    remove(stage)?
+    j.steps.push(.Gone(stage.clone()))
+    copy(source, stage)?
+    // The desktop's PATH may lack the person's own programs.
+    write("$stage/watcher.js", swapped("$source/watcher.js", "'mluva-blood'", "'${j.places.command()}'")?, 0o644)?
+    let wanted = mark(stage)?
+    check_owner(last, target, wanted)?
+    next.files.push(Placed { path: target.clone(), mark: wanted.clone() })
+    if mark(target)? == wanted { remove(stage)? } else { j.publish(stage, target)? }
+}
+
 /// The text of a file with one word replaced. The word must be there.
 priv fn swapped(path: str, old: str, new: str) -> Vec<u8> needs { std.sys.Fs } fails { Trouble } {
     let raw = read(path)?
-    let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail trouble("The bar widget is damaged.") }
-    if !text.contains(old) { fail trouble("The bar widget is damaged.") }
+    let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail trouble("The bundle is damaged.") }
+    if !text.contains(old) { fail trouble("The bundle is damaged.") }
     std.bytes.of_str(text.replace(old, new))
 }
 

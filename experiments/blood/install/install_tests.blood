@@ -27,7 +27,7 @@ priv fn bundle(root: str, name: str, program: str) -> str needs { std.sys.Clock,
     put("$root/$name-build/JetBrainsMono-Regular.ttf", "font")?
     let here = std.sys.Fs.resolve(".")?
     let checkout = here[0..here.find("/experiments/blood")?]
-    let _ = pack("$root/$name-build", "$checkout/experiments/blood/widget", "$checkout/linux/resources/com.mluva.Linux.svg", "$root/$name")?
+    let _ = pack("$root/$name-build", "$checkout/experiments/blood/widget", "$checkout/experiments/blood/gnome", "$checkout/linux/resources/com.mluva.Linux.svg", "$root/$name")?
     "$root/$name"
 }
 
@@ -41,7 +41,7 @@ priv fn stage(t: std.r#test.TempDir) -> Stage needs { std.sys.Clock, std.sys.Fs,
     put("$home/.config/mluva/config.json", "other")?
     put("$home/.config/omarchy/plugins/mluva.dictation/manifest.json", "{\"id\":\"mluva.dictation\"}")?
     put("$home/.local/share/mluva-blood/history.sqlite3", "history")?
-    for name in ["omarchy", "omarchy-shell", "systemctl", "update-desktop-database"] { put("$root/bin/$name", STAND_IN)? }
+    for name in ["omarchy", "omarchy-shell", "gnome-extensions", "systemctl", "update-desktop-database"] { put("$root/bin/$name", STAND_IN)? }
     put("$root/fail", "nothing\n")?
     let places = Places.read([("HOME", home), ("PATH", "$root/bin"), ("XDG_CONFIG_HOME", "relative")])?
     Stage { places, bundle: bundle(root, "one", "first")?, root }
@@ -78,6 +78,7 @@ test "a first installation writes only its own names and leaves the desktop's ex
         let said = install(p, s.bundle, Options {})?
         assert said[0].starts_with("Mluva Blood 0.1.0-")
         assert text(p.command()) == "first"
+        assert text(p.entry()).contains("Exec=\"${p.command()}\" %u\n") && text(p.entry()).contains("MimeType=x-scheme-handler/mluva;\n")
         assert std.sys.Fs.read_link(p.command())? == "${p.home}/.local/share/mluva-blood/app/current/mluva-blood"
         assert std.sys.Fs.stat("${p.current()}/mluva-blood")?.mode & 0o777 == 0o755
         assert text(p.entry()).contains("Exec=\"${p.home}/.local/bin/mluva-blood\"\n")
@@ -98,7 +99,9 @@ test "a newer bundle replaces the older one and keeps the widget and the autosta
         defer { let _ = try std.r#test.TempDir.close(move t) }
         let s = stage(t)?
         let p = s.places
-        let _ = install(p, s.bundle, Options { widget: .Some(true), autostart: .Some(true) })?
+        let _ = install(p, s.bundle, Options { widget: .Some(true), gnome: .Some(true), autostart: .Some(true) })?
+        assert calls(s).contains("gnome-extensions enable recording-status@mluva.blood\n")
+        assert text("${p.extension()}/watcher.js").contains("const PROGRAM = '${p.command()}'")
         assert calls(s).contains("omarchy plugin enable mluva.blood\n") && calls(s).contains("systemctl --user daemon-reload\n")
         assert std.sys.Fs.read_link(p.unit_link())? == p.unit()
         let first = std.sys.Fs.read_link(p.current())?
@@ -112,11 +115,11 @@ test "a newer bundle replaces the older one and keeps the widget and the autosta
         assert text("${p.plugin()}/manifest.json").contains("\"$second/Widget.qml\"")
         // The person may have turned the widget off, so it is not turned on again.
         assert !calls(s).contains("enable")
-        assert kind(p.unit()) is .Some(.File)
+        assert kind(p.unit()) is .Some(.File) && kind(p.extension()) is .Some(.Dir)
         // The version before stays for an app that still runs from it; older ones go.
-        let _ = install(p, bundle(s.root, "three", "third")?, Options { widget: .Some(false), autostart: .Some(false) })?
+        let _ = install(p, bundle(s.root, "three", "third")?, Options { widget: .Some(false), gnome: .Some(false), autostart: .Some(false) })?
         assert kind("${p.app()}/$first").is_none() && kind("${p.app()}/$second").is_some()
-        assert kind(p.plugin()).is_none() && kind(p.unit()).is_none() && kind(p.unit_link()).is_none()
+        assert kind(p.plugin()).is_none() && kind(p.extension()).is_none() && kind(p.unit()).is_none() && kind(p.unit_link()).is_none()
         assert calls(s).contains("omarchy plugin disable mluva.blood\n")
     }
 }
@@ -210,7 +213,7 @@ test "removing takes out what was put there and keeps the history and changed fi
         defer { let _ = try std.r#test.TempDir.close(move t) }
         let s = stage(t)?
         let p = s.places
-        let _ = install(p, s.bundle, Options { widget: .Some(true), autostart: .Some(true) })?
+        let _ = install(p, s.bundle, Options { widget: .Some(true), gnome: .Some(true), autostart: .Some(true) })?
         put(p.entry(), "changed by hand")?
         // A folder that cannot move aside stops the removal, and everything comes back.
         let before = picture(p.home)?
@@ -221,7 +224,7 @@ test "removing takes out what was put there and keeps the history and changed fi
         assert picture(p.home)? == before
         let said = uninstall(p, false)?
         assert said[0] == "Kept ${p.entry()}, because it has been changed."
-        for path in [p.app(), p.command(), p.icon(), p.unit(), p.unit_link(), p.plugin()] { assert kind(path).is_none() }
+        for path in [p.app(), p.command(), p.icon(), p.unit(), p.unit_link(), p.plugin(), p.extension()] { assert kind(path).is_none() }
         assert text("${p.own_data()}/history.sqlite3") == "history"
         assert text(p.entry()) == "changed by hand"
         assert calls(s).contains("omarchy plugin disable mluva.blood\n")
@@ -267,7 +270,7 @@ test "a home that desktop files cannot name is refused" {
 }
 
 test "the words of the command line" {
-    assert parse(["install", "/b", "--widget", "--no-autostart"]) == .Install { from: "/b", widget: .Some(true), autostart: .Some(false) }
+    assert parse(["install", "/b", "--widget", "--no-autostart"]) == .Install { from: "/b", widget: .Some(true), gnome: .None, autostart: .Some(false) }
     assert parse(["uninstall", "--delete-data"]) == .Uninstall { delete_data: true }
     let bad: Vec<Vec<str>> = [[], ["what"], ["install", "--what"], ["uninstall", "now"], ["pack", "a"]]
     for words in bad { assert parse(words) is .Unknown }

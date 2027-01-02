@@ -7,7 +7,7 @@
     experiments/blood/tools/setup && experiments/blood/build.sh   # once, about a minute
     experiments/blood/run.sh                                      # F8 starts and stops, or hold it while you speak
 
-`install/from-source.sh --widget --autostart` installs it for good, with a button in the Omarchy bar. `mluva-blood-install uninstall` takes it away again.
+`install/from-source.sh --widget --autostart` installs it for good, with a button in the Omarchy bar; `--gnome` adds a panel menu and a recording bar to GNOME Shell. `mluva-blood-install uninstall` takes it away again.
 
 It lives beside the installed Mluva: name `mluva-blood`, window class `mluva-blood`, settings in `~/.config/mluva-blood`, data in `~/.local/share/mluva-blood`, keys F8 (dictate), F6 (agent), F4 (keep), Shift+F8 (latest words) and Ctrl+Alt+Shift+Escape (cancel). It reads the provider keys where Mluva keeps them and keeps a key you type here in an entry of its own. A second small process gives the keys back to the desktop if the app dies.
 
@@ -26,7 +26,7 @@ From a terminal: `build/mluva-blood toggle`, `cancel`, `history`, `settings`, `w
 | `agents/` | Herdr sessions, sending once, spoken status | 1,700 |
 | `local/` | Whisper, Parakeet and Qwen on this computer | 900 |
 | `meeting/` | Both sides of a conversation, archive and export | 850 |
-| `install/`, `widget/` | Installer and the bar button | 750 |
+| `install/`, `widget/`, `gnome/` | Installer, the bar button and the GNOME status | 750 |
 | `phone/` | The page a phone records with | 750 |
 | `account/` | Sign-in, text sync and live words between devices | 1,000 |
 
@@ -54,6 +54,8 @@ Tried only on the invisible desktop, with stand-ins for the microphone and the s
 | Local models | the present Whisper, Parakeet and Qwen workers |
 | Drawing below `ui` | wgpu-native, FreeType, HarfBuzz, Fontconfig |
 | The bar button | QML, because the Omarchy bar loads nothing else |
+| The GNOME status | JavaScript, for the same reason |
+| Dragging the recorder | `tools/vendor.patch`, 150 lines of C in Blood's `ui`, because a layer surface cannot be moved from Blood |
 
 ## On a Mac
 
@@ -67,7 +69,7 @@ A Mac has no exact text field, drawing, meetings, local models, spoken replies o
 - TLS that its makers call safe, so the network goes through libcurl.
 - More than one fallback font, so rare scripts and colour emoji can show as empty boxes.
 - Speak to a screen reader on Linux.
-- Run inside the Omarchy bar or GNOME Shell. The bar button is QML; the GNOME status is left out.
+- Run inside the Omarchy bar or GNOME Shell. The bar button is QML and the GNOME status is JavaScript; both follow `mluva-blood watch`. The GNOME one was checked only against stand-ins for the Shell (`gnome/tests/check.sh`).
 
 ## What Blood taught us
 

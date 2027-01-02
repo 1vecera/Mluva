@@ -23,8 +23,9 @@ fn Places.run(p: Places, program: str, args: [str]) -> Option<str> needs { std.s
 }
 
 /// The desktop file. The bar starts the app through its action, which gives the app its own name and unit.
+/// A browser brings a sign-in back with an address of the scheme `mluva`.
 fn Places.entry_text(p: Places) -> str {
-    "[Desktop Entry]\nType=Application\nName=Mluva Blood\nGenericName=Voice Dictation\nComment=Hold a key, speak, and the words land where you type\nExec=\"${p.command()}\"\nIcon=$APP_ID\nStartupWMClass=mluva-blood\nTerminal=false\nCategories=Utility;\nKeywords=Dictation;Transcription;Voice;Speech;\nActions=background;\n\n[Desktop Action background]\nName=Start in the Background\nExec=\"${p.command()}\" background\n"
+    "[Desktop Entry]\nType=Application\nName=Mluva Blood\nGenericName=Voice Dictation\nComment=Hold a key, speak, and the words land where you type\nExec=\"${p.command()}\" %u\nIcon=$APP_ID\nStartupWMClass=mluva-blood\nTerminal=false\nCategories=Utility;\nMimeType=x-scheme-handler/mluva;\nKeywords=Dictation;Transcription;Voice;Speech;\nActions=background;\n\n[Desktop Action background]\nName=Start in the Background\nExec=\"${p.command()}\" background\n"
 }
 
 /// The unit that starts the app with the desktop and ends it with the desktop. `quit` returns before the app has

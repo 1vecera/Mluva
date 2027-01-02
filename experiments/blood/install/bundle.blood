@@ -1,6 +1,6 @@
 /// A bundle: one folder with a build and `manifest.json`, which names every file and its checksum.
 ///
-///     mluva-blood  mluva-blood-install  libwgpu_native.so  JetBrainsMono-*.ttf  OFL.txt  icon.svg  widget/
+///     mluva-blood  mluva-blood-install  libwgpu_native.so  JetBrainsMono-*.ttf  OFL.txt  icon.svg  widget/  gnome/
 namespace install
 
 priv const MANIFEST: str = "manifest.json"
@@ -30,7 +30,7 @@ pub fn verify(folder: str) -> str needs { std.sys.Fs } fails { Trouble } {
         } else { fail trouble("The bundle is damaged: ${item.path} is missing.") }
     }
     if found.len() != m.files.len() { fail trouble("The bundle has files that its manifest does not name.") }
-    for needed in [PROGRAM, INSTALLER, "icon.svg", "widget/manifest.json"] {
+    for needed in [PROGRAM, INSTALLER, "icon.svg", "widget/manifest.json", "gnome/metadata.json"] {
         if !found.any({ f => f.path == needed }) { fail trouble("The bundle is damaged: $needed is missing.") }
     }
     "${m.version}-${sha256(raw)[0..12]}"
@@ -52,13 +52,15 @@ priv fn copy(from: str, to: str) needs { std.sys.Fs } fails { Trouble } {
     }
 }
 
-/// Makes a bundle in the new folder `out` from the folder of a finished build, the widget's folder and the icon.
+/// Makes a bundle in the new folder `out` from the folder of a finished build, the two folders for the desktops' bars and the icon.
 /// The program then finds its library beside itself, not in the toolchain.
-pub fn pack(build: str, widget: str, icon: str, out: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+pub fn pack(build: str, widget: str, gnome: str, icon: str, out: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
     if kind(out).is_some() { fail trouble("The bundle's folder exists already: $out") }
     copy(build, out)?
     std.sys.Fs.create_dir_mode("$out/widget", 0o755) catch { e => fail io(e) }
     for name in ["manifest.json", "Widget.qml", "RecordingLight.qml"] { write("$out/widget/$name", read("$widget/$name")?, 0o644)? }
+    std.sys.Fs.create_dir_mode("$out/gnome", 0o755) catch { e => fail io(e) }
+    for name in ["metadata.json", "extension.js", "recordingOverlay.js", "watcher.js", "stylesheet.css", "mluva-symbolic.svg"] { write("$out/gnome/$name", read("$gnome/$name")?, 0o644)? }
     write("$out/icon.svg", read(icon)?, 0o644)?
     carry_libraries(out)?
     let m = Manifest { name: PROGRAM.clone(), version: VERSION.clone(), system: system(), files: checksums(out)? }
