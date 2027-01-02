@@ -8,6 +8,7 @@ version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' app/package.blood)
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp build/mluva-blood "$app/Contents/MacOS/"
+cp ../../docs/brand/svg/mluva-mark-symbolic.svg "$app/Contents/Resources/MenuBarMark.svg"
 cp -R build/JetBrainsMono-*.ttf build/OFL.txt build/phone "$app/Contents/Resources/"
 printf 'APPL????' > "$app/Contents/PkgInfo"
 cat > "$app/Contents/Info.plist" <<PLIST
@@ -27,6 +28,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleVersion</key><string>1</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
     <key>LSMinimumSystemVersion</key><string>26.0</string>
+    <!-- It lives in the menu bar and not in the Dock. -->
+    <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSHumanReadableCopyright</key><string>Apache License 2.0</string>
     <key>NSMicrophoneUsageDescription</key><string>Mluva records your voice only while you dictate, to turn it into text.</string>

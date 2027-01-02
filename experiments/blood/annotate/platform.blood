@@ -1,5 +1,5 @@
 /// Everything that differs between Linux and macOS: how the screen is photographed, where Hyprland
-/// answers and which folders live in memory. On macOS drawing on the screen is not available yet.
+/// answers and which folders live in memory. macOS answers through the app; `mac.blood` reads that.
 namespace annotate
 
 /// Raw pictures are in folders with this name. The installed Mluva uses another one and leaves them alone.
@@ -13,7 +13,7 @@ pub struct Desktop { socket: str, events: str }
 
 /// Finds Hyprland from the environment's `XDG_RUNTIME_DIR` and `HYPRLAND_INSTANCE_SIGNATURE`.
 pub fn desktop(runtime: str, signature: str) -> Desktop fails { Error } {
-    if !linux() { fail Error { message: "Screen annotation is not available on macOS yet." } }
+    if !linux() { fail unavailable() }
     if runtime.is_empty() || signature.is_empty() || signature.contains("/") { fail Error { message: "Screen annotation needs Hyprland." } }
     Desktop { socket: "$runtime/hypr/$signature/.socket.sock", events: "$runtime/hypr/$signature/.socket2.sock" }
 }

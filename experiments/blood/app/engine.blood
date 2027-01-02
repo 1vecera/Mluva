@@ -196,7 +196,7 @@ priv struct Live {
 /// Listens until the person stops, on a thread of its own, so that no word waits for a service. `pieces` gets the
 /// sound as it comes and is closed at the end; `dropped` tells that nobody wants the words any more.
 priv fn capture(a: Shared, config: store.Config, for_field: bool, bell: std.os.Fd, pieces: std.sync.Channel<Vec<u8>>, dropped: std.sync.Atomic<bool>) -> Sound
-needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { speech.Error } {
+needs { desktop.Mac, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { speech.Error } {
     defer pieces.close()
     let out = Sound {}
     let mic = microphone(config)?
@@ -385,7 +385,7 @@ priv fn Brain.fit(mut b: Brain, home: mluva.models.Home, c: store.Config) needs 
 
 /// One dictation, from the key to the desk. Returns whether the app should quit.
 priv fn dictate(a: Shared, mut brain: Brain, bell: std.os.Fd, goal: Goal, conversation: str) -> bool
-needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, speech.Socket } fails { speech.Error } {
+needs { desktop.Mac, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, speech.Socket } fails { speech.Error } {
     let other = a.talking.load(.Relaxed)
     if other == PHONE {
         // Either device may end the phone's recording.
@@ -608,7 +608,7 @@ pub fn Shared.order(a: Shared, move o: Order) {
 }
 
 /// Runs until `Quit` or until the orders end.
-pub fn run(a: Shared, bell: std.os.Fd) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, speech.Socket } {
+pub fn run(a: Shared, bell: std.os.Fd) needs { desktop.Mac, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, speech.Socket } {
     let quit = false
     let first = a.config.with { mut c => c.clone() }
     let brain = Brain { model: local.Recogniser.new(mluva.models.options(a.home, first)), name: brain_name(first) }

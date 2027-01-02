@@ -14,7 +14,7 @@ Package {
         macos: Link {
             c_sources: ["mac.m"]
             c_flags: ["-fobjc-arc", "-Wall", "-Wextra"]
-            frameworks: ["AppKit", "ApplicationServices", "AudioToolbox", "AVFoundation", "Carbon", "CoreAudio"]
+            frameworks: ["AppKit", "ApplicationServices", "AudioToolbox", "AVFoundation", "Carbon", "CoreAudio", "ImageIO", "ScreenCaptureKit", "ServiceManagement"]
         }
     }
 }

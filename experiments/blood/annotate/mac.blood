@@ -1,0 +1,111 @@
+/// A Mac's side: the held key and the pointer are looked at many times a second, a picture leaves Mluva's own windows out
+/// by itself, and it stays in this process, because a Mac has no folder that lives in memory. The app asks the system and
+/// hands the answers in, so nothing here needs a Mac.
+namespace annotate
+
+/// Shift, Control, Option and Command among a Mac's event flags. Caps lock and fn do not count.
+priv const HELD: u64 = 0x1E0000
+/// A press becomes a stroke once the pointer has moved this far, and a stroke takes a new point after that.
+priv const START: f64 = 2.0
+priv const STEP: f64 = 1.5
+/// The long side a raw picture has at most.
+priv const LONGEST: f64 = 2560.0
+/// Smaller windows are no windows a person would mean.
+priv const SMALLEST: f64 = 40.0
+
+priv fn Modifier.flag(m: Modifier) -> u64 { match m { .Shift => 0x20000, .Control => 0x40000, .Alt => 0x80000, .Super => 0x100000 } }
+
+/// What drives the ink on a Mac.
+pub struct Hold {
+    priv modifier: Modifier
+    priv last: Point = Point { x: 0.0, y: 0.0 }
+    priv moved: bool = false
+    priv front: Option<str> = .None
+    priv spaces: Option<u64> = .None
+}
+
+pub fn Hold.new(modifier: Modifier) -> Hold { Hold { modifier } }
+
+/// Takes in what a look told: the event flags and the pointer, counted from the first screen's top left corner. Only the
+/// chosen key alone draws.
+pub fn Hold.follow(mut p: Hold, mut d: Drawing, flags: u64, at: Point, t: u64) {
+    if flags & HELD != p.modifier.flag() { d.key_up(t); return }
+    if !d.drawing() {
+        d.key_down(.Some(at))
+        p.last = at
+        p.moved = false
+        return
+    }
+    if std.f64.hypot(at.x - p.last.x, at.y - p.last.y) < (if p.moved { STEP } else { START }) { return }
+    p.last = at
+    p.moved = true
+    if d.place_of(.Some(at)) is .Some(place) { d.moved(place.screen, place.at.x, place.at.y, t) }
+}
+
+/// Tells the drawing when another program came to the front or the Space changed. `front` is empty while it is Mluva.
+pub fn Hold.notice(mut p: Hold, mut d: Drawing, front: str, spaces: u64, t: u64) {
+    if p.spaces is .Some(n) { if n != spaces { d.focused(.Workspace { name: "another Space" }, t) } }
+    p.spaces = .Some(spaces)
+    if p.front is .Some(name) { if name != front && !front.is_empty() { d.focused(.Window { class: front.clone() }, t) } }
+    p.front = .Some(front.clone())
+}
+
+priv fn mac_number(text: str) -> f64 { std.num.parse_f64(text) ?? 0.0 }
+
+/// The screens from the lines of `desktop.screen_lines`. AppKit counts from the bottom left of the first one.
+pub fn mac_screens(lines: str) -> Vec<Screen> {
+    let found: Vec<Screen> = []
+    let first = 0.0
+    for line in lines.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 7 { continue }
+        let (width, height) = (mac_number(parts[3]), mac_number(parts[4]))
+        if width <= 0.0 || height <= 0.0 { continue }
+        if found.is_empty() { first = height }
+        let same: u64 = 1
+        for s in found { if s.name == parts[0] || s.name.starts_with("${parts[0]} ") { same += 1 } }
+        found.push(Screen {
+            name: if same > 1 { "${parts[0]} $same" } else { parts[0].clone() }, x: mac_number(parts[1]), y: first - mac_number(parts[2]) - height
+            width, height, scale: mac_number(parts[5]), display: std.num.parse_u32(parts[6]) ?? 0
+        })
+    }
+    found
+}
+
+/// The lower left corner of a screen as AppKit places a window.
+pub fn mac_corner(screens: [Screen], i: u64) -> Point { Point { x: screens[i].x, y: screens[0].height - screens[i].y - screens[i].height } }
+
+/// How many pixels a raw picture of a screen has.
+pub fn mac_size(s: Screen) -> (u32, u32) {
+    let pixels = std.f64.min(if s.scale > 0.0 { s.scale } else { 1.0 }, LONGEST / std.f64.max(s.width, s.height))
+    ((s.width * pixels).to_u32(), (s.height * pixels).to_u32())
+}
+
+/// The boxes of the other programs' windows on a screen, from the lines of `desktop.window_lines`.
+pub fn mac_windows(lines: str, screen: Screen) -> Vec<WindowBox> {
+    let found: Vec<WindowBox> = []
+    let own = ""
+    let front = ""
+    for line in lines.lines() {
+        let parts = line.split("\t")
+        if parts.len() == 2 { own = parts[0].clone(); front = parts[1].clone() }
+        if parts.len() != 6 || parts[0] == own || parts[1] != "0" { continue }
+        let x = mac_number(parts[2]) - screen.x
+        let y = mac_number(parts[3]) - screen.y
+        let area = Area { x0: std.f64.max(x, 0.0), y0: std.f64.max(y, 0.0), x1: std.f64.min(x + mac_number(parts[4]), screen.width), y1: std.f64.min(y + mac_number(parts[5]), screen.height) }
+        if area.x1 - area.x0 < SMALLEST || area.y1 - area.y0 < SMALLEST { continue }
+        // They come from front to back, so the first of the program in front has the focus.
+        found.push(WindowBox { area, active: parts[0] == front && !found.any({ w => w.active }) })
+    }
+    found
+}
+
+/// The frame of a picture that was taken into memory; `.None` when there is none.
+pub fn held_frame(shot: Shot, move jpeg: Vec<u8>, move boxes: Vec<WindowBox>) -> Option<Frame> {
+    let read = try decoded(jpeg.view_of())
+    let .Ok(picture) = move read else { return .None }
+    let width = picture.w.to_u64()
+    let height = picture.h.to_u64()
+    let bytes = jpeg.len()
+    .Some(Frame { t: shot.t, screen: shot.screen.name.clone(), path: "", width, height, bytes, held: move jpeg, grey: grey_of(picture.pixels, width, height), windows: move boxes })
+}

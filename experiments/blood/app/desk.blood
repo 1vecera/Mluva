@@ -51,6 +51,7 @@ pub enum Ask {
     Recent { query: str, limit: i64 }
     Open(str)
     OpenLatest
+    CopyLatest
     SaveText { id: str, text: str }
     Rename { id: str, title: str }
     Delete(str)
@@ -238,7 +239,7 @@ priv fn fallback_words(reason: str, model: str) -> str {
 struct Delivery { outcome: str, said: str }
 
 /// Copies the words and, when the recording was for a field, puts them there once.
-priv fn deliver(fields: desktop.Fields, text: str, t: mluva.engine.Take) -> Delivery needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn deliver(fields: desktop.Fields, text: str, t: mluva.engine.Take) -> Delivery needs { desktop.Mac, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     // A phone's words are for whoever holds the phone, so no window gets them.
     let r = if t.goal is .Field { fields.insert(t.target, text) } else { fields.to_clipboard(text) }
     Delivery { outcome: r.outcome(), said: r.guidance }
@@ -363,7 +364,7 @@ priv fn Desk.sweep(mut d: Desk) needs { std.sys.Fs } fails { store.Error } {
 }
 
 priv fn Desk.finish(mut d: Desk, t: mluva.engine.Take, news: std.sync.Channel<News>, fields: desktop.Fields, sketches: std.sync.Channel<mluva.ink.Sketch>)
-needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, words.LocalTime } fails { store.Error } {
+needs { desktop.Mac, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, words.LocalTime } fails { store.Error } {
     let keep_failed = !t.config.incognito_mode && t.config.audio_retention_policy.should_retain(false)
     let keep_good = !t.config.incognito_mode && t.config.audio_retention_policy.should_retain(true)
     let heard = match t.heard {
@@ -466,7 +467,7 @@ priv fn after(note: str) -> str { if note.is_empty() { "" } else { " $note" } }
 
 /// Finishes a phone's recording and tells the page.
 priv fn Desk.answer_phone(mut d: Desk, t: mluva.engine.Take, news: std.sync.Channel<News>, fields: desktop.Fields, sketches: std.sync.Channel<mluva.ink.Sketch>)
-needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, words.LocalTime } fails { store.Error } {
+needs { desktop.Mac, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, words.LocalTime } fails { store.Error } {
     d.sent = Sent {}
     let done = try d.finish(t, news, fields, sketches)
     let message = match t.heard {
@@ -522,7 +523,7 @@ priv fn Desk.rows(mut d: Desk, entries: [store.Entry], twelve_hours: bool) -> Ve
 }
 
 priv fn Desk.answer(mut d: Desk, ask: Ask, config: std.sync.Mutex<store.Config>, news: std.sync.Channel<News>, fields: desktop.Fields, sketches: std.sync.Channel<mluva.ink.Sketch>)
-needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, words.LocalTime } fails { store.Error } {
+needs { desktop.Mac, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, words.LocalTime } fails { store.Error } {
     match ask {
         .Finished(t) => if t.application.starts_with(mluva.engine.FROM_PHONE) { d.answer_phone(t, news, fields, sketches)? } else if t.retry.is_empty() { d.finish(t, news, fields, sketches)? } else { d.finish_retry(t, news)? }
         .Dropped => { let _ = news.send(.Dropped) }
@@ -548,6 +549,10 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
         .OpenLatest => {
             let found = d.history.search("", 1, .None)?
             if found.is_empty() { let _ = news.send(.Said("There is no conversation yet.")) } else { let _ = news.send(.Opened(d.conversation(found[0].identifier)?)) }
+        }
+        .CopyLatest => {
+            let found = d.history.search("", 1, .None)?
+            let _ = news.send(if found.is_empty() { .Said("There is no conversation yet.") } else { .CopyThis { text: found[0].delivered_text.clone(), said: "Copied." } })
         }
         .SaveText { id, text } => {
             d.unsaved = d.unsaved.filter({ u => u.0 != id })
@@ -687,7 +692,7 @@ priv fn open_desk(paths: store.Paths, folder: str, spare: str) -> Desk needs { s
 
 /// Runs until the questions end. A failure becomes a sentence in the window, never the end of the desk.
 pub fn run(paths: store.Paths, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>, config: std.sync.Mutex<store.Config>, fields: desktop.Fields, sketches: std.sync.Channel<mluva.ink.Sketch>, bell: std.os.Fd)
-needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, words.LocalTime } {
+needs { desktop.Mac, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, words.LocalTime } {
     let began = mluva.wav.name_at(std.sys.Clock.wall())
     let worked: Result<(), store.Error> = try {
         let real = true

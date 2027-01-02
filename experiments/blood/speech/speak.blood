@@ -8,9 +8,10 @@ priv const LONGEST: u64 = 1_200_000
 
 /// The player's side of a spoken sentence: it takes 24 kHz, 16-bit mono sound.
 pub fn player() -> std.sys.IoChild needs { std.sys.Process } fails { Error } {
-    let c = std.sys.command("pw-cat")
-    for a in ["--playback", "--rate=24000", "--channels=1", "--format=s16", "-"] { std.sys.arg(mut c, a) }
-    std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch { _ => fail Error { message: "Install PipeWire's pw-cat to hear spoken replies." } }
+    let c = if std.os.target() is .MacOs { std.sys.command(std.sys.Process.self_path() ?? "mluva-blood") } else { std.sys.command("pw-cat") }
+    // A Mac plays through this program again, see `desktop/mac.m`.
+    c.args = if std.os.target() is .MacOs { ["play"] } else { ["--playback", "--rate=24000", "--channels=1", "--format=s16", "-"] }
+    std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch { _ => fail Error { message: if std.os.target() is .MacOs { "The reply could not be played." } else { "Install PipeWire's pw-cat to hear spoken replies." } } }
 }
 
 /// What the service refused, in words the person can act on.

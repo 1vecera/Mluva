@@ -50,7 +50,6 @@ priv fn deliver(
     std.sys.Clock.sleep(std.time.nanos(SETTLE_NS))
     if !authorize() { return copied("The captured target could not be revalidated immediately before keyboard delivery, so no paste was attempted. The complete text remains on the clipboard.") }
     let ended = run(press, "")
-    if ended is .Some(exit) && unsent(exit) is .Some(why) { return copied(why) }
     if !(ended is .Some(.Code { code: 0 })) { return attempted("Paste was attempted once, but the input injector did not report success. The complete text remains on the clipboard; inspect the target before any manual retry.", .None) }
     let until = std.sys.Clock.now() + confirm_ns
     let arrived = confirm()

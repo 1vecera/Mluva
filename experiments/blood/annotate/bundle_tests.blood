@@ -136,3 +136,19 @@ test "long clauses are cut between words" {
     let short = shortened(long)
     assert(short.ends_with("word…") && short.len() <= MAX_SAID + 3 && !short.contains("  "))
 }
+
+test "a picture kept in memory ends in the bundle and in no other file" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("mac-bundle")?
+        defer root.close_quiet()
+        let d = Drawing.apart([Screen { name: "Studio", x: 0.0, y: 0.0, width: 1600.0, height: 1000.0, scale: 1.0 }])
+        d.pressed(.Some(Point { x: 300.0, y: 300.0 }), 50)
+        let .Some(shot) = d.next_shot() else { assert false; return }
+        d.taken(shot, held_frame(shot, image.jpeg_encode_420(blank(160, 100), 90)?, []), 80)
+        assert held_frame(shot, [1, 2, 3], []).is_none()
+        let c = Drawing.finish(move d, 1000)
+        assert c.frames.len() == 1 && c.frames[0].path.is_empty() && c.frames[0].width == 160
+        let made = write_bundle(root.path(), c, transcript("look here", [], [], 1000), bold()?)?
+        assert made.keyframes == 1 && std.sys.Fs.list(root.path())?.len() == 4
+    }
+}

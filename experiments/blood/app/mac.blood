@@ -1,0 +1,144 @@
+/// What only a Mac's app has: the item in the menu bar, and what the person allows it. Words and order are those of the
+/// present Mac app.
+namespace mluva.mac
+
+/// What the person allows now.
+@derive(Copy, Eq)
+pub struct Allowed {
+    pub microphone: desktop.Answer = .Unasked
+    pub accessibility: desktop.Answer = .Unasked
+    pub screen: desktop.Answer = .Unasked
+    pub login: desktop.Answer = .Unasked
+}
+
+pub fn look() -> Allowed needs { desktop.Mac } {
+    if !desktop.on_mac() { return Allowed { microphone: .Granted } }
+    Allowed { microphone: desktop.allowed(.Microphone), accessibility: desktop.allowed(.Accessibility), screen: desktop.allowed(.ScreenRecording), login: desktop.allowed(.Login) }
+}
+
+/// What a button on a page wants. Nothing is asked of the system without one.
+@derive(Copy, Eq)
+pub enum Wish { Allow(desktop.Permission), Login(bool) }
+
+/// Does it, and says what went wrong.
+pub fn grant(w: Wish) -> str needs { desktop.Mac } {
+    match w {
+        .Allow(p) => { let _ = desktop.allow(p); "" }
+        .Login(on) => if desktop.open_at_login(on) is .Failed { "macOS did not change the login item. Move Mluva to Applications and try again." } else { "" }
+    }
+}
+
+/// A permission's name, what it is for, and whether dictation needs it.
+priv fn about(p: desktop.Permission) -> (str, str) {
+    match p {
+        .Microphone => ("Microphone", "Records your voice while you dictate. Nothing is recorded until you press the shortcut.")
+        .Accessibility => ("Accessibility · optional", "Pastes a finished dictation into the exact field you started from. Without it, Mluva copies to the clipboard.")
+        .ScreenRecording => ("Screen Recording · optional", "Lets screen annotation capture what you marked, so an agent can see it.")
+        .Login => ("Open Mluva at login", "")
+    }
+}
+
+priv fn Allowed.of(a: Allowed, p: desktop.Permission) -> desktop.Answer {
+    match p { .Microphone => a.microphone, .Accessibility => a.accessibility, .ScreenRecording => a.screen, .Login => a.login }
+}
+
+/// A permission with its state, or the button that asks for it or opens its page in System Settings.
+pub fn permission(mut v: ui.View<Wish>, l: mluva.look.Look, a: Allowed, p: desktop.Permission) {
+    let (name, purpose) = about(p)
+    mluva.look.setting(mut v, l, name, name, purpose) { mut v =>
+        match a.of(p) {
+            .Granted => mluva.look.text(mut v, l, "state", "allowed", .Success)
+            .Denied => mluva.look.button(mut v, l, "ask", "Open Settings", .Plain, .Allow(p))
+            _ => mluva.look.button(mut v, l, "ask", "Allow…", .Primary, .Allow(p))
+        }
+    }
+}
+
+/// The Mac's part of the Privacy page.
+pub fn page(mut v: ui.View<Wish>, l: mluva.look.Look, a: Allowed) {
+    mluva.look.switch_row(mut v, l, "login", "Open Mluva at login", if a.login is .Denied { "Approve Mluva in System Settings → General → Login Items." } else { "" }, a.login is .Granted | .Denied, .Login(!(a.login is .Granted | .Denied)))
+    mluva.look.divider(mut v, l, "line")
+    for p in [desktop.Permission.Microphone, .Accessibility, .ScreenRecording] { permission(mut v, l, a, p) }
+    mluva.look.text(mut v, l, "enough", "Mluva works with the microphone alone: dictations are copied. The other permissions add pasting and screen annotation.", .Small)
+}
+
+/// One step of the first start: what a permission gives, and its button.
+pub fn step(mut v: ui.View<Wish>, l: mluva.look.Look, a: Allowed, p: desktop.Permission) {
+    let (_, purpose) = about(p)
+    mluva.look.text(mut v, l, "purpose", purpose, .Body)
+    if a.of(p) is .Granted {
+        mluva.look.text(mut v, l, "state", if p is .Microphone { "microphone allowed" } else { "accessibility allowed" }, .Success)
+        return
+    }
+    let words = if !(p is .Microphone) { "Open Accessibility Settings" } else if a.microphone is .Denied { "Open Microphone Settings" } else { "Allow Microphone" }
+    mluva.look.button(mut v, l, "ask", words, .Primary, .Allow(p))
+    if !(p is .Microphone) { mluva.look.text(mut v, l, "skip", "Switch on Mluva in the list, then come back. You can skip this: Mluva will copy instead.", .Small) }
+}
+
+/// What the menu shows, apart from the window it is made from.
+pub struct Facts {
+    pub phase: mluva.overlay.Phase = .Idle
+    pub incognito: bool = false
+    pub key_missing: bool = false
+    pub microphone: bool = true
+    pub record_key: str = ""
+    pub agent_key: str = ""
+    pub chosen: str = ""
+    /// The sessions' names, in the order `session N` counts them.
+    pub sessions: Vec<str> = []
+    /// The latest conversation: its title and when it was; empty when there is none.
+    pub last: str = ""
+    pub when: str = ""
+}
+
+pub fn facts(w: mluva.window.State) -> Facts {
+    let c = w.settings.config
+    let f = Facts {
+        phase: w.live.phase, incognito: c.incognito_mode, microphone: w.settings.allowed.microphone is .Granted
+        key_missing: c.is_cloud_provider() && w.settings.key_state is .Missing, record_key: c.global_recording_key.clone(), agent_key: w.agent.settings.agent_key.clone()
+        chosen: if w.agent.target() is .Some(t) { t.display_name() } else { "" }
+    }
+    for t in w.agent.wheel.entries { f.sessions.push(if t.draft_only() { "${t.display_name()} — draft only" } else { t.display_name() }) }
+    // A search shows other conversations than the latest.
+    if w.search.is_empty() && !w.rows.is_empty() { f.last = w.rows[0].title.clone(); f.when = w.rows[0].when.clone() }
+    f
+}
+
+priv const LONGEST: u64 = 60
+
+priv fn shortened(text: str) -> str {
+    let short = ""
+    let n: u64 = 0
+    for c in text.chars() { if n == LONGEST { return "$short…" }; std.text.push_char(mut short, c); n += 1 }
+    short
+}
+
+/// The entries of the menu-bar item from top to bottom.
+pub fn entries(f: Facts) -> Vec<desktop.Entry> {
+    let setup = f.key_missing || !f.microphone
+    let recording = f.phase is .Recording
+    let status = match f.phase { .Recording => "recording", .Preparing => "arming", .Processing => "reading", _ => if setup { "setup" } else { "ready" } }
+    let list: Vec<desktop.Entry> = [desktop.Entry { title: "mluva · $status${if f.incognito { " · incognito" } else { "" }}" }]
+    if setup {
+        list.push(desktop.Entry { title: if f.key_missing { "Add your speech service's key to start dictating." } else { "Allow the microphone to start dictating." } })
+        list.push(desktop.Entry { word: "setup", title: "Set up…" })
+    }
+    list.push(desktop.Entry {})
+    let closed = setup || f.phase is .Processing
+    list.push(desktop.Entry { word: if closed && !recording { "" } else { "toggle" }, title: if recording { "Stop and Copy" } else { "Dictate to Clipboard" }, key: f.record_key.clone() })
+    let wheel = if !f.chosen.is_empty() { shortened(f.chosen) } else if f.sessions.len() == 1 { "1 session" } else { "${f.sessions.len()} sessions" }
+    list.push(desktop.Entry { word: "agent", title: "Agent Wheel · $wheel", key: f.agent_key.clone() })
+    list.push(desktop.Entry { title: "Choose Session" })
+    if f.sessions.is_empty() { list.push(desktop.Entry { title: "No agent sessions found", inner: true }) }
+    for i in 0..f.sessions.len() { list.push(desktop.Entry { word: "session $i", title: shortened(f.sessions[i]), inner: true }) }
+    list.push(desktop.Entry {})
+    if !f.last.is_empty() {
+        list.push(desktop.Entry { title: "Last · ${f.when}" })
+        list.push(desktop.Entry { title: shortened(f.last) })
+        list.push(desktop.Entry { word: "copy", title: "Copy" })
+        list.push(desktop.Entry { word: "open", title: "Open in History" })
+        list.push(desktop.Entry {})
+    }
+    for (word, title) in [("history", "History"), ("settings", "Settings"), ("quit", "Quit Mluva")] { list.push(desktop.Entry { word: word.clone(), title: title.clone() }) }
+    list
+}

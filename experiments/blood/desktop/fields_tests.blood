@@ -16,7 +16,7 @@ priv fn look(fields: Fields) needs { std.os.Libc, std.sys.Clock } { fields.focus
 
 test "released targets are remembered, restored, edited and confirmed the same" {
     if !(std.os.target() is .Linux) { std.test.skip("text fields are found over D-Bus"); return }
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, Mac } {
         let desktop = StandIn.start()?
         defer desktop.stop()
         let cases = member(fixture("mluva-gtk/tests/fixtures/text-target-cases.json")?, "cases")
@@ -69,7 +69,7 @@ test "released targets are remembered, restored, edited and confirmed the same" 
 
 test "the whole way: remember, edit, and only copy once the field is gone" {
     if !(std.os.target() is .Linux) { std.test.skip("text fields are found over D-Bus"); return }
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mac } {
         let desktop = StandIn.start()?
         defer desktop.stop()
         let (session, root) = beside_field(mut desktop, "{\"text\":\"Ahoj světe\",\"start\":5,\"end\":5,\"focus\":\"button\"}")?
@@ -86,7 +86,7 @@ test "the whole way: remember, edit, and only copy once the field is gone" {
     }
 }
 
-priv fn whole_way(fields: Fields, mut desktop: StandIn, root: str) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
+priv fn whole_way(fields: Fields, mut desktop: StandIn, root: str) needs { Mac, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
     // A button has the keyboard, then the field gets it.
     assert fields.remember() is .None
     let _ = desktop.tell("{\"do\":\"focus\",\"to\":\"field\"}")?
@@ -117,7 +117,7 @@ priv fn as_browser(folder: std.r#test.TempDir, name: str) -> str needs { std.sys
 
 test "Firefox gets the paste key and is confirmed in its own way of counting" {
     if !(std.os.target() is .Linux) { std.test.skip("text fields are found over D-Bus"); return }
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, Mac } {
         let folder = std.r#test.TempDir.with_prefix("browser")?
         defer folder.close_quiet()
         let desktop = StandIn.start_as(as_browser(folder, "firefox"))?
@@ -136,7 +136,7 @@ test "Firefox gets the paste key and is confirmed in its own way of counting" {
 
 test "Chromium's selection is replaced only while nothing about it has changed" {
     if !(std.os.target() is .Linux) { std.test.skip("text fields are found over D-Bus"); return }
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, Mac } {
         let folder = std.r#test.TempDir.with_prefix("browser")?
         defer folder.close_quiet()
         let desktop = StandIn.start_as(as_browser(folder, "chromium"))?
@@ -159,7 +159,7 @@ test "Chromium's selection is replaced only while nothing about it has changed" 
 
 test "a desktop without accessibility says so and still copies" {
     if !(std.os.target() is .Linux) { std.test.skip("text fields are found over D-Bus"); return }
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, Mac } {
         let desktop = StandIn.start()?
         defer desktop.stop()
         let _ = desktop.tell("{\"do\":\"enabled\",\"value\":false}")?
@@ -176,7 +176,7 @@ test "a desktop without accessibility says so and still copies" {
 
 test "fields are found once the accessibility service comes back, and leaving the computer is noticed" {
     if !(std.os.target() is .Linux) { std.test.skip("text fields are found over D-Bus"); return }
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mac } {
         let desktop = StandIn.start()?
         defer desktop.stop()
         let _ = desktop.tell("{\"do\":\"enabled\",\"value\":false}")?

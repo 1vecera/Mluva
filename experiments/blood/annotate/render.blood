@@ -16,8 +16,12 @@ priv const BACKGROUND: Colour = Colour { r: 0.12, g: 0.12, b: 0.12, a: 1.0 }
 priv fn load(path: str) -> image.Image needs { std.sys.Fs } fails { Error } {
     let unreadable = Error { message: "Could not read a captured frame." }
     let .Ok(data) = (try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_PICTURE_BYTES)) else { fail unreadable }
-    let decoded = try image.decode(data.view_of(), image.Caps.default())
-    if move decoded is .Ok(picture) { picture } else { fail unreadable }
+    decoded(data.view_of())?
+}
+
+priv fn decoded(data: [u8]) -> image.Image fails { Error } {
+    let found = try image.decode(data, image.Caps.default())
+    if move found is .Ok(picture) { picture } else { fail Error { message: "Could not read a captured frame." } }
 }
 
 /// A picture being drawn on.

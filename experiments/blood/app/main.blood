@@ -17,9 +17,12 @@ priv enum Win {
 /// Where the text editor is in the main window.
 fn editor_place() -> ui.Id { ui.key("main").child("window").child("frame").child("body").child("page").child("content").child("workspace").child("workspace").child("editor").child("text") }
 
-priv enum Msg { Bell, End, Second, Ink { screen: u64, x: f32, y: f32 }, Theme, Hide, Window(mluva.window.Msg), Wheel(mluva.wheel.Msg) }
+priv enum Msg { Bell, End, Second, Ink { screen: u64, x: f32, y: f32 }, Pin { screen: u64, x: f32, y: f32 }, Theme, Hide, Window(mluva.window.Msg), Wheel(mluva.wheel.Msg) }
 
-priv struct App { window: mluva.window.State, overlay: mluva.overlay.State, theme: str, visible: bool, place: str, places: u64 = 0, layers: Vec<Win> = [], pending: bool = false, phoning: bool = false, ink: Ink = Ink {} }
+priv struct App { window: mluva.window.State, overlay: mluva.overlay.State, theme: str, visible: bool, place: str, places: u64 = 0, layers: Vec<Win> = [], pending: bool = false, phoning: bool = false, ink: Ink = Ink {}, menu: Menu = Menu {} }
+
+/// What a Mac's menu-bar item shows now, and the sessions its entries count.
+priv struct Menu { entries: Vec<desktop.Entry> = [], recording: bool = false, sessions: Vec<agents.Target> = [] }
 
 /// What the overlays of the screens show now.
 priv struct Ink { screens: Vec<annotate.Screen> = [], shapes: Vec<annotate.Shapes> = [], held: bool = false, moving: bool = false }
@@ -143,7 +146,7 @@ priv fn App.follow_phone(mut a: App, hub: std.sync.Shared<std.sync.Mutex<mluva.p
     }
 }
 
-priv fn App.command(mut a: App, place: mluva.control.Place) needs { std.sys.Clock } {
+priv fn App.command(mut a: App, place: mluva.control.Place) needs { desktop.Mac, std.sys.Clock } {
     if place is .Agent {
         if a.window.agent.press() is .Some(why) { a.window.say(why) }
         return
@@ -157,6 +160,7 @@ priv fn App.command(mut a: App, place: mluva.control.Place) needs { std.sys.Cloc
     }
     if place is .Keep { mluva.window.update(mut a.window, .Agent(.Keep)); return }
     a.visible = true
+    desktop.come_forward()
     match place {
         .History => mluva.window.update(mut a.window, .Show(.History))
         .Settings => mluva.window.update(mut a.window, .Show(.Settings))
@@ -164,6 +168,34 @@ priv fn App.command(mut a: App, place: mluva.control.Place) needs { std.sys.Cloc
         .Latest => a.window.open_latest()
         .Left | .Transcript | .Cancelled => ()
         .Window | .Agent | .Keep => ()
+    }
+}
+
+/// Keeps a Mac's menu-bar item as the window knows things.
+priv fn App.follow_menu(mut a: App, bell: std.os.Fd) needs { desktop.Mac } {
+    let entries = mluva.mac.entries(mluva.mac.facts(a.window))
+    let recording = a.window.live.phase is .Recording
+    if entries == a.menu.entries && recording == a.menu.recording { return }
+    desktop.show_menu(entries, recording, bell)
+    a.menu = Menu { entries, recording, sessions: a.window.agent.wheel.entries.clone() }
+}
+
+/// Does what was picked in the menu.
+priv fn App.pick(mut a: App, word: str, shared: mluva.engine.Shared) needs { desktop.Mac, std.sys.Clock } {
+    match word {
+        "" => ()
+        "toggle" => shared.order(.Toggle(.Copy))
+        "agent" => a.command(.Agent)
+        "copy" => a.window.asks.push(.Library(.CopyLatest))
+        "open" => { a.command(.History); if !a.window.rows.is_empty() { a.window.asks.push(.Library(.Inspect(a.window.rows[0].id.clone()))) } }
+        "history" => a.command(.History)
+        "settings" => a.command(.Settings)
+        "setup" => {
+            a.window.settings.section = if a.window.settings.key_state is .Missing && a.window.settings.config.is_cloud_provider() { .Speech } else { .Privacy }
+            a.command(.Settings)
+        }
+        "quit" => shared.order(.Quit)
+        _ => for i in 0..a.menu.sessions.len() { if word == "session $i" { a.window.agent.choose(.Some(a.menu.sessions[i].clone())); return } }
     }
 }
 
@@ -273,7 +305,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         theme
         window: mluva.window.State {
             look: mluva.look.Look { c: colors }, sidebar: config.history_sidebar_visible
-            settings: mluva.settings.State { config: config.clone(), ink, phone: phone_settings }
+            settings: mluva.settings.State { config: config.clone(), ink, phone: phone_settings, allowed: mluva.mac.look() }
             agent: mluva.agent.State { settings: agent_settings, wheel: mluva.wheel.State { motion: mluva.dial.Motion {}, selected: chosen, transcript_key: config.global_recording_key.clone() } }
         }
         visible
@@ -317,6 +349,10 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
             app.open_layers()
             // A Mac has no layers that place a window. While the recorder is hidden its place follows the active screen.
             if app.overlay.phase is .Idle { spot = desktop.corner(app.place, mluva.overlay.WIDTH) }
+            if desktop.on_mac() {
+                if app.overlay.phase is .Idle { let around = annotate.mac_screens(desktop.screen_lines()); shared.paper.with { mut p => p.around = around.clone() } }
+                app.follow_menu(bell_out)
+            }
             r.next(
             mut app,
             { a, mut sh =>
@@ -327,8 +363,9 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                 } })
                 for i in 0..a.ink.screens.len() {
                     let size = ui.Size { w: a.ink.screens[i].width.to_f32(), h: a.ink.screens[i].height.to_f32() }
-                    if a.layers.contains(.Ink(i)) { sh.window_with(.Ink(i), "Mluva Blood drawing", ui.app.WindowSpec { kind: .OverlayHud { size, ignores_mouse: true }, capacity: 64 }) }
-                    if a.layers.contains(.Glass(i)) { sh.window_with(.Glass(i), "Mluva Blood pen", ui.app.WindowSpec { kind: .OverlayHud { size, visible: a.ink.held }, capacity: 64 }) }
+                    let origin: Option<ui.app.Point> = if desktop.on_mac() { let at = annotate.mac_corner(a.ink.screens, i); .Some(ui.app.Point { x: at.x.to_f32(), y: at.y.to_f32() }) } else { .None }
+                    if a.layers.contains(.Ink(i)) { sh.window_with(.Ink(i), "Mluva Blood drawing", ui.app.WindowSpec { kind: .OverlayHud { size, origin, ignores_mouse: true, level: .ScreenSaver }, capacity: 64 }) }
+                    if a.layers.contains(.Glass(i)) { sh.window_with(.Glass(i), "Mluva Blood pen", ui.app.WindowSpec { kind: .OverlayHud { size, origin, visible: a.ink.held, level: .ScreenSaver }, capacity: 64 }) }
                 }
                 if a.pending { sh.every("windows", std.time.millis(1), .Second) }
                 if a.ink.moving { sh.every("ink", std.time.millis(8), .Second) }
@@ -349,7 +386,8 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                 if a.window.workspace.editor.blinks() { sh.every("caret", std.time.millis(530), .Window(.Workspace(.Edit(.Blink)))) }
                 sh.fd(bell_fd, .Bell)
                 if end_fd != bell_fd { sh.fd(end_fd, .End) }
-                sh.every("theme", std.time.millis(3_000), .Theme)
+                // Whoever comes back from System Settings wants to see what changed there.
+                sh.every("theme", std.time.millis(if desktop.on_mac() && a.visible { 1_000 } else { 3_000 }), .Theme)
                 if a.overlay.phase is .Recording || a.window.settings.models.busy || a.window.notice.len() > 0 || a.window.settings.account.ticks() || a.window.settings.unsaved > 0 || a.window.settings.phone_changed > 0 || a.window.workspace.changed_ns > 0 { sh.every("clock", std.time.millis(200), .Second) }
                 if a.window.meeting.ticks() { sh.every("meeting", std.time.millis(250), .Second) }
                 if a.window.settings.phone.enabled { sh.every("phone", std.time.millis(200), .Second) }
@@ -362,8 +400,13 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                     v.canvas("ink", ui.Size { w: a.ink.screens[i].width.to_f32(), h: a.ink.screens[i].height.to_f32() }) { mut c, _t => mluva.ink.paint(mut c, shapes) }
                 }
                 .Glass(i) => {
-                    v.col("glass", ui.Box.fill()) { mut _v => () }
-                    v.on_input { move e => if e.kind is .Move { .Send(.Ink { screen: i, x: e.x, y: e.y }) } else { .Pass } }
+                    // A Mac lets clicks fall through what is quite clear; there the pointer is followed without the glass.
+                    let pane = v.style(ui.Style { bg: .Some(if desktop.on_mac() { ui.Color.from_rgb(0, 0.004) } else { ui.Color.clear() }), ..ui.Style.plain() })
+                    v.col("glass", ui.Box { style: pane, ..ui.Box.fill() }) { mut _v => () }
+                    v.on_input { move e =>
+                        if desktop.on_mac() { if e.kind is .Down { button: .Left, .. } { .Send(.Pin { screen: i, x: e.x, y: e.y }) } else { .Pass } }
+                        else if e.kind is .Move { .Send(.Ink { screen: i, x: e.x, y: e.y }) } else { .Pass }
+                    }
                 }
                 .Wheel(_) => v.scope("wheel", .Wheel) { mut v => mluva.wheel.draw(mut v, a.window.agent.wheel, a.window.look) }
                 .Main => v.scope("main", .Window) { mut v => mluva.window.draw(mut v, a.window) }
@@ -384,6 +427,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                             a.window.live = now.clone()
                             quit = now.quit
                         }
+                        a.pick(desktop.picked(), shared)
                         while shared.places.try_recv() is .Ok(c) { a.command(c) }
                         while shared.wishes.try_recv() is .Ok(w) { let _ = shared.wished.send(mluva.recipient.obey(mut a.window.agent, w, a.window.settings.config.incognito_mode)) }
                         // The clock below stands still while nothing moves; a message counts its time from now.
@@ -413,7 +457,11 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                     .End => if (try std.sys.Signals.try_recv(ends)) is .Ok(.Some(_)) { shared.order(.Quit) }
                     .Second => ()
                     .Ink { screen, x, y } => mluva.ink.draw(shared.paper, shared.camera, screen, x, y, std.sys.Clock.now())
-                    .Theme => a.follow_theme(mluva.theme.read())
+                    .Pin { screen, x, y } => mluva.ink.pin(shared.paper, shared.camera, screen, x, y, std.sys.Clock.now())
+                    .Theme => {
+                        a.follow_theme(mluva.theme.read())
+                        a.window.settings.allowed = mluva.mac.look()
+                    }
                     .Hide => a.visible = false
                     .Wheel(m) => mluva.window.update(mut a.window, .Agent(.Wheel(move m)))
                     .Window(m) => mluva.window.update(mut a.window, move m)
@@ -466,6 +514,11 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                         .Phone(next) => {
                             let _ = dials.send(next.clone())
                             if (try next.save(phone_file)) is .Err(_) { a.window.say("The phone recorder's settings could not be saved.") }
+                        }
+                        .Mac(wish) => {
+                            let trouble = mluva.mac.grant(wish)
+                            if !trouble.is_empty() { a.window.say(trouble) }
+                            a.window.settings.allowed = mluva.mac.look()
                         }
                         .StopDownload => shared.fetch_stop.store(true, .Relaxed)
                         .Tell(m) => mluva.window.update(mut a.window, .Agent(move m))
@@ -590,7 +643,7 @@ pub fn main() -> u8 {
             return 0
         }
         if args[0] == "agents" { return mluva.recipient.run(args[1..]) }
-        // A Mac's recorder, keys and paste are this program again.
+        // A Mac's recorder, player and keys are this program again.
         if desktop.helper(args) is .Some(code) { return code }
         if !mluva.control.known(args[0]) {
             std.sys.Stdio.eprintln("usage: mluva-blood [background|show|history|settings|commands|agent|agents|keep|latest|press|release|toggle|cancel|watch|quit]")

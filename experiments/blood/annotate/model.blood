@@ -18,7 +18,8 @@ pub const MAX_KEYFRAMES: u64 = 12
 @derive(Copy, Eq) pub struct Area { x0: f64, y0: f64, x1: f64, y1: f64 }
 
 /// One monitor: its place and size in the desktop's layout, in logical pixels.
-@derive(Eq) pub struct Screen { name: str, x: f64, y: f64, width: f64, height: f64, scale: f64 }
+/// `display` is a Mac's own number for it.
+@derive(Eq) pub struct Screen { name: str, x: f64, y: f64, width: f64, height: f64, scale: f64, display: u32 = 0 }
 
 /// Where the pointer was at a moment.
 @derive(Copy, Eq) pub struct StrokePoint { x: f64, y: f64, t: u64 }
@@ -48,6 +49,8 @@ pub struct Frame {
     t: u64, screen: str, path: str, width: u64, height: u64,
     /// The size of the file.
     bytes: u64 = 0,
+    /// The file's contents instead of a file, where no folder lives in memory.
+    held: Vec<u8> = [],
     /// A small grey copy, to tell whether the screen changed.
     grey: Vec<f64> = [],
     windows: Vec<WindowBox> = [],

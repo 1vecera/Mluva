@@ -1,11 +1,23 @@
-/// The Mac's side of this package that needs its own frameworks. `mac.m` does the work in short-lived processes of this
-/// same program, started with a hidden word; here are the words, the answers, and the keys' names on a Mac.
+/// The Mac's side of this package. `mac.m` tells facts and does single things; what they mean is decided here, so that a
+/// test needs no Mac. Sound and keys are words that this same program answers when it is started again.
 namespace desktop
 
-/// Provide it in the app's `main`. Elsewhere it knows no word.
-pub extern service Mac {
-    priv fn word(line: [u8]) -> i32 = "mluva_desktop_word"
-    priv fn screen(mut out: [f32]) -> i32 = "mluva_desktop_screen"
+/// Provide it in the app's `main`. Elsewhere it knows no word and nothing is there.
+pub shareable extern service Mac {
+    fn word(line: [u8]) -> i32 = "mluva_desktop_word"
+    fn screen(mut out: [f32]) -> i32 = "mluva_desktop_screen"
+    fn look(mut facts: [i64], mut text: [u8]) -> i64 = "mluva_desktop_look"
+    fn caret(place: i64) -> i64 = "mluva_desktop_caret"
+    fn same(a: i64, b: i64) -> i32 = "mluva_desktop_same"
+    fn press() -> i32 = "mluva_desktop_press"
+    fn hand(mut now: [f64], mut text: [u8]) -> i64 = "mluva_desktop_hand"
+    fn screens(mut text: [u8]) -> i64 = "mluva_desktop_screens"
+    fn windows(mut text: [u8]) -> i64 = "mluva_desktop_windows"
+    fn picture(display: u32, width: u32, height: u32, mut jpeg: [u8]) -> i64 = "mluva_desktop_picture"
+    fn allowed(what: i32, wish: i32) -> i32 = "mluva_desktop_allowed"
+    fn forward() -> i32 = "mluva_desktop_forward"
+    fn menu(lines: [u8], recording: i32, bell: i32) -> i32 = "mluva_desktop_menu"
+    fn picked(mut text: [u8]) -> i64 = "mluva_desktop_picked"
 }
 
 /// Does what a hidden word asks and returns the exit status, or `.None` when `args` are not for this package.
@@ -45,13 +57,132 @@ priv fn mac_devices(listing: str) -> (Vec<Device>, Vec<Device>) {
     (labelled(microphones), labelled(outputs))
 }
 
-/// The program in front, from what the word `front` printed.
-priv fn mac_front(answer: str) -> Option<Window> {
-    let parts = words.trim(answer).split("\t")
-    let pid: Option<u32> = try std.num.parse_u32(parts[0])
-    let .Some(number) = pid else { return .None }
-    if number == 0 || parts.len() != 2 { return .None }
-    .Some(Window { address: "front", pid: number, application: parts[1].clone() })
+/// The text a call has written into `block`.
+priv fn mac_text(block: [u8], length: i64) -> str { if length <= 0 { "" } else { std.text.from_utf8_lossy(block[0..length.to_u64()]) } }
+
+/// What had the keyboard when a recording began: the number `mac.m` keeps its field under, and what is known about it.
+@derive(Eq)
+pub struct Spot { priv number: i64, priv pid: i64, application: str, priv name: str, priv allowed: bool, priv secret: bool, priv field: bool }
+
+/// What has the keyboard now; nothing when that is Mluva itself.
+fn spot() -> Option<Spot> needs { Mac } {
+    let facts: [i64; 5] = [0; 5]
+    let block = Vec.filled(4096, 0u8)
+    let length = Mac.look(mut facts, mut block)
+    spot_from(facts, mac_text(block, length))
+}
+
+priv fn spot_from(facts: [i64], words: str) -> Option<Spot> {
+    let parts = words.split("\t")
+    if parts.len() != 2 || facts[1] <= 0 { return .None }
+    .Some(Spot { number: facts[0], pid: facts[1], application: parts[0].clone(), name: parts[1].clone(), allowed: facts[2] != 0, secret: facts[3] != 0, field: facts[4] != 0 })
+}
+
+/// Why nothing may be pasted for a recording that began at `then`, looking at `now` and at what `Mac.same` says of the two.
+priv fn mac_refusal(then: Spot, now: Option<Spot>, same: i32) -> Option<str> {
+    let trusted = if now is .Some(n) { n.allowed } else { then.allowed }
+    if !trusted { return .Some("Copied. Allow Accessibility to paste automatically.") }
+    let there = if now is .Some(n) { n.pid == then.pid && n.field && !n.secret && same == 3 } else { false }
+    if there && then.field && !then.secret { .None } else { .Some("Copied. The original field changed, so Mluva did not paste.") }
+}
+
+/// UTF-16 units, in which a Mac counts.
+priv fn mac_length(text: str) -> i64 { utf16_units(text).to_i64() }
+
+priv const LOOKS: u64 = 6
+priv const LOOK_AGAIN_NS: u64 = 100_000_000
+
+/// Copies `text` and pastes it once, only into the very field and window of `target`.
+fn insert_at(s: Session, target: Option<Spot>, text: str) -> Receipt needs { Mac, std.os.Libc, std.sys.Clock, std.sys.Process } {
+    let number = if target is .Some(t) { t.number } else { -1 }
+    paste_into(s, target, text, { => spot() }, { now => Mac.same(number, now) }, { => Mac.caret(number) }, { => Mac.press() == 1 })
+}
+
+/// `insert_at` with what it asks of a Mac: what has the keyboard now, `Mac.same` for the two, the caret of the target and
+/// the one press of Command+V, which is never repeated.
+priv fn paste_into(s: Session, target: Option<Spot>, text: str, look: () -> Option<Spot>, compare: i64 -> i32, caret: () -> i64, press: () -> bool) -> Receipt
+needs { std.os.Libc, std.sys.Clock, std.sys.Process } {
+    let receipt = deliver(s, text, false, "", 0, { => .None }, { => false }, { => .None })
+    if !receipt.copied { return receipt }
+    let .Some(then) = target else { return copied("Copied. Paste it where you need it.") }
+    let before = caret()
+    let now = look()
+    if mac_refusal(then, now, if now is .Some(n) { compare(n.number) } else { 0 }) is .Some(why) { return copied(why) }
+    if !press() { return copied("Copied. Paste it where you need it.") }
+    for _ in 0..LOOKS {
+        std.sys.Clock.sleep(std.time.nanos(LOOK_AGAIN_NS))
+        if before >= 0 && caret() == before + mac_length(text) { return attempted("Pasted into ${then.name}.", .Some(true)) }
+    }
+    attempted("Pasted into ${then.name}; Mluva could not confirm it. The text is also on the clipboard.", .None)
+}
+
+/// What the person may allow on a Mac.
+@derive(Copy, Eq) pub enum Permission { Microphone, Accessibility, ScreenRecording, Login }
+/// `Denied` is also an approval that only System Settings can give.
+@derive(Copy, Eq, Show) pub enum Answer { Unasked, Granted, Denied, Failed }
+
+priv fn Permission.number(p: Permission) -> i32 { match p { .Microphone => 0, .Accessibility => 1, .ScreenRecording => 2, .Login => 3 } }
+priv fn mac_answer(code: i32) -> Answer { match code { 0 => .Unasked, 1 => .Granted, 2 => .Denied, _ => .Failed } }
+
+pub fn allowed(p: Permission) -> Answer needs { Mac } { mac_answer(Mac.allowed(p.number(), 0)) }
+/// Asks for a permission, or opens its page in System Settings. Call it only for a click.
+pub fn allow(p: Permission) -> Answer needs { Mac } { mac_answer(Mac.allowed(p.number(), 1)) }
+/// Opens Mluva at login, or not any more.
+pub fn open_at_login(on: bool) -> Answer needs { Mac } { mac_answer(Mac.allowed(3, if on { 1 } else { 2 })) }
+
+/// Whether this is a Mac, whose app has a menu-bar item and asks for permissions.
+pub fn on_mac() -> bool { std.os.target() is .MacOs }
+
+/// The held modifiers as a Mac's event flags, the pointer from the top left, how often the Space changed, and the name of
+/// the program in front, which is empty for Mluva.
+pub struct Hand { pub flags: u64, pub x: f64, pub y: f64, pub spaces: u64, pub front: str }
+
+pub fn hand() -> Hand needs { Mac } {
+    let now: [f64; 4] = [0.0; 4]
+    let block: [u8; 512] = [0; 512]
+    let length = Mac.hand(mut now, mut block)
+    let front = mac_text(block, length)
+    Hand { flags: now[0].to_u64(), x: now[1], y: now[2], spaces: now[3].to_u64(), front }
+}
+
+/// The screens and the windows, as lines for `annotate`. Screens only from the main thread.
+pub fn screen_lines() -> str needs { Mac } { let block = Vec.filled(8192, 0u8); let length = Mac.screens(mut block); mac_text(block, length) }
+pub fn window_lines() -> str needs { Mac } { let block = Vec.filled(131_072, 0u8); let length = Mac.windows(mut block); mac_text(block, length) }
+
+priv const LARGEST_PICTURE: u64 = 33_554_432
+
+/// A JPEG of a screen without Mluva's own windows; empty when that did not work. It never reaches the disk.
+pub fn picture(display: u32, width: u32, height: u32) -> Vec<u8> needs { Mac } {
+    let block = Vec.filled(LARGEST_PICTURE, 0u8)
+    let length = Mac.picture(display, width, height, mut block)
+    if length <= 0 { [] } else { block[0..length.to_u64()].to_vec() }
+}
+
+/// Brings Mluva before the other programs: its menu-bar item is picked while another one is in front.
+pub fn come_forward() needs { Mac } { let _ = Mac.forward() }
+
+/// One entry of the menu-bar item. Without a word it only tells something, without a title it divides, and `inner` ones are
+/// in the menu of the entry before them.
+@derive(Eq)
+pub struct Entry { pub word: str = "", pub title: str = "", pub key: str = "", pub inner: bool = false }
+
+/// Shows the menu-bar item; a picked entry rings `bell`, and `picked` then says which.
+pub fn show_menu(entries: [Entry], recording: bool, bell: std.os.Fd) needs { Mac } {
+    let _ = Mac.menu(std.bytes.of_str(menu_lines(entries)), if recording { 1 } else { 0 }, bell.borrow().raw_fd())
+}
+
+pub fn picked() -> str needs { Mac } { let block: [u8; 256] = [0; 256]; let length = Mac.picked(mut block); mac_text(block, length) }
+
+priv fn menu_lines(entries: [Entry]) -> str {
+    let lines = ""
+    for e in entries { lines.push("${if e.inner { "1" } else { "0" }}\t${e.word}\t${function_key(e.key)}\t${std.text.join(e.title.split_whitespace(), " ")}\n") }
+    lines
+}
+
+/// 9 for `F9`, and 0 for what is no function key.
+priv fn function_key(key: str) -> u64 {
+    for i in 0..FUNCTION_KEYS.len() { if key == "F${i + 1}" { return i + 1 } }
+    0
 }
 
 /// F1 to F20 by their key numbers on a Mac, which has no others.

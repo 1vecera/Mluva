@@ -1,0 +1,26 @@
+/// The Mac's menu, which a test can read without a Mac.
+namespace mluva.mac
+
+priv fn words(f: Facts) -> str { std.text.join(entries(f).map({ e => if e.title.is_empty() { "-" } else { e.word.clone() } }), ",") }
+priv fn titled(f: Facts, title: str) -> bool { entries(f).any({ e => e.title == title }) }
+
+test "the menu has the old entries in their order" {
+    let f = Facts { record_key: "F9", agent_key: "F12", sessions: ["api", "web — draft only"], last: "Note to self", when: "yesterday" }
+    assert words(f) == ",-,toggle,agent,,session 0,session 1,-,,,copy,open,-,history,settings,quit"
+    assert titled(f, "mluva · ready") && titled(f, "Agent Wheel · 2 sessions") && titled(f, "Last · yesterday")
+    assert entries(f)[2].key == "F9" && entries(f)[5].inner
+    assert words(Facts {}) == ",-,toggle,agent,,,-,history,settings,quit" && titled(Facts {}, "No agent sessions found")
+}
+
+test "the menu tells the recording's state and stops it" {
+    let f = Facts { phase: .Recording, incognito: true }
+    assert titled(f, "mluva · recording · incognito") && titled(f, "Stop and Copy") && words(f).contains("toggle")
+    assert !words(Facts { phase: .Processing }).contains("toggle")
+}
+
+test "without a key or the microphone the menu leads to the setup instead" {
+    for f in [Facts { key_missing: true }, Facts { microphone: false }] {
+        assert titled(f, "mluva · setup") && words(f).starts_with(",,setup,-,,agent")
+    }
+    assert titled(Facts { microphone: false }, "Allow the microphone to start dictating.")
+}

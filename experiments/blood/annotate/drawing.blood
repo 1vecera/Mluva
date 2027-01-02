@@ -47,17 +47,22 @@ pub struct Drawing {
     priv frames: Vec<Frame> = [], priv events: Vec<ScreenEvent> = [], priv preview: Vec<Growth> = [],
     priv held: Option<Held> = .None, priv pointer: Option<Place> = .None,
     priv wanted: Vec<Shot> = [], priv busy: u64 = 0, priv numbered: u64 = 0, priv pins: u64 = 0, priv bytes: u64 = 0,
+    /// Pictures leave the ink out by themselves, so it need not hide from them.
+    priv apart: bool = false,
 }
 
 /// Starts with the screens there are and the folder `frames_folder` made for the pictures.
 pub fn Drawing.new(move screens: Vec<Screen>, folder: str) -> Drawing { Drawing { screens: move screens, folder: folder.clone() } }
+
+/// The same where pictures of the screen never show the ink.
+pub fn Drawing.apart(move screens: Vec<Screen>) -> Drawing { Drawing { screens: move screens, folder: "", apart: true } }
 
 /// The drawing key went down with the pointer at `cursor`, a place in the desktop's layout, or `.None`
 /// where the desktop does not tell. From now on the overlay must take the pointer.
 pub fn Drawing.key_down(mut d: Drawing, cursor: Option<Point>) {
     if d.held.is_some() { return }
     // The next picture must show the screen alone, so ink that still fades goes at once.
-    d.shown.retain({ s => s.released.is_none() })
+    if !d.apart { d.shown.retain({ s => s.released.is_none() }) }
     let origin = d.place_of(cursor)
     d.held = .Some(Held { origin, stroke: .None })
 }
@@ -101,7 +106,7 @@ priv fn Drawing.begin_stroke(mut d: Drawing, screen: str, p: StrokePoint) {
     d.held = .Some(held)
     points.push(p)
     d.strokes.push(Stroke { t0: p.t, t1: p.t, screen: screen.clone(), points })
-    d.shown.push(Shown { stroke: index, released: .None, hidden: true })
+    d.shown.push(Shown { stroke: index, released: .None, hidden: !d.apart })
     d.want(index)
 }
 
@@ -124,7 +129,7 @@ pub fn Drawing.pressed(mut d: Drawing, cursor: Option<Point>, t: u64) {
 }
 
 /// The screen under a place in the layout, and the place on it.
-priv fn Drawing.place_of(d: Drawing, cursor: Option<Point>) -> Option<Place> {
+fn Drawing.place_of(d: Drawing, cursor: Option<Point>) -> Option<Place> {
     let .Some(p) = cursor else { return .None }
     for s in d.screens {
         if p.x >= s.x && p.y >= s.y && p.x < s.x + s.width && p.y < s.y + s.height {
@@ -144,7 +149,9 @@ priv fn Drawing.want(mut d: Drawing, stroke: u64) {
         d.numbered += 1
         d.busy += 1
         d.wanted.push(Shot { screen: s.clone(), t, path: "${d.folder}/frame-${d.numbered}.jpg", stroke })
-    } else { d.reveal(stroke, t) }
+        if !d.apart { return }
+    }
+    d.reveal(stroke, t)
 }
 
 /// Whether a picture is wanted.
@@ -156,7 +163,7 @@ pub fn Drawing.next_shot(mut d: Drawing) -> Option<Shot> { if d.wanted.is_empty(
 /// The answer of `take` for a shot, at `t`: from now on its ink may show.
 pub fn Drawing.taken(mut d: Drawing, shot: Shot, move frame: Option<Frame>, t: u64) {
     d.busy = less(d.busy, 1)
-    d.reveal(shot.stroke, t)
+    if !d.apart { d.reveal(shot.stroke, t) }
     if move frame is .Some(f) { d.bytes += f.bytes; d.frames.push(move f) }
 }
 
