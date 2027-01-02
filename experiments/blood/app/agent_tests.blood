@@ -33,6 +33,13 @@ priv fn sent(s: State) -> u64 {
     n
 }
 
+/// The notices that were put on the desktop.
+priv fn notices(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in s.asks { if a is .Job(j) { if j is .Notify { title, body, .. } { out.push("$title: $body") } } }
+    out
+}
+
 /// Lets the window's clock run up to `until`.
 priv fn State.wait(mut s: State, until: u64) { while s.now + SECOND / 10 < until { s.tick(s.now + SECOND / 10) }; s.tick(until) }
 
@@ -77,9 +84,64 @@ test "keeping, editing or cancelling takes the permission back for good" {
 }
 
 test "after a sleep nobody saw the countdown, so nothing is sent" {
+    let day: u64 = 1_800_000_000 * SECOND
+    for (slept_for, still) in [(60 * SECOND, false), (SECOND / 2, true)] {
+        let s = ready()
+        s.wall = day
+        assert s.record() is .None
+        s.released()
+        s.recognized("Run the tests", "history-1")
+        s.wait(AT + SECOND)
+        s.wall = day + SECOND
+        s.tick(AT + SECOND)
+        s.wall = day + SECOND + slept_for
+        s.tick(AT + SECOND + SECOND / 10)
+        assert s.attempt.pending() == still
+        s.wait(AT + 2 * CANCEL_NS)
+        assert sent(s) == if still { 1 } else { 0 }
+        if !still { assert s.attempt.phase is .Draft(.Interrupted) && notices(s) == ["Not sent to Notes: Sending was interrupted. Your text is kept in Mluva."] }
+    }
+}
+
+test "a busy window gives the time to cancel back instead of dropping the message" {
     let s = spoken("Run the tests")
-    s.tick(AT + 60 * SECOND)
-    assert sent(s) == 0 && s.attempt.phase is .Draft(.Interrupted)
+    s.wait(AT + SECOND)
+    // Nothing was drawn for four seconds, which do not count: what was left of the countdown is still left.
+    s.tick(AT + 5 * SECOND)
+    assert s.attempt.pending() && sent(s) == 0
+    s.wait(AT + 5 * SECOND + 8 * SECOND / 10)
+    assert sent(s) == 0
+    s.wait(AT + 6 * SECOND)
+    assert sent(s) == 1 && notices(s).is_empty()
+}
+
+test "a message that did not go out is told once on the desktop, without its words" {
+    let s = spoken("Run the tests")
+    let other = session(.Idle)
+    other.session_id = "session-b"
+    s.wheel.entries.push(other)
+    update(mut s, .Wheel(.Choose(1)), "")
+    assert s.attempt.phase is .Draft(.RecipientChanged)
+    s.wait(AT + 2 * CANCEL_NS)
+    assert sent(s) == 0 && notices(s) == ["Not sent to Notes: The session is gone or cannot take a message. Your text is kept in Mluva."]
+    let kept = spoken("Run the tests")
+    assert kept.disarm(.Cancelled) && notices(kept).is_empty()
+    let busy = spoken("Run the tests")
+    assert busy.press() is .None
+    busy.hear(.Sent { id: busy.attempt.id.clone(), outcome: .Busy, message: "", history: "history-1", word: "busy" })
+    assert busy.attempt.phase is .Draft(.Busy) && notices(busy) == ["Not sent to Notes: The session was busy. Your text is kept in Mluva."]
+}
+
+test "a chosen session that is gone keeps its place on the open wheel" {
+    let s = ready()
+    assert s.press() is .None
+    s.hear(.Found(agents.Found { targets: [], herdr: true, guarded: true, machine: "here", errors: [] }))
+    assert s.press() is .Some(_)
+    assert s.wheel.open && s.wheel.entries.len() == 1 && mluva.wheel.caption(s.wheel.entries[0]) == "gone"
+    s.hear(.Found(seen(.Idle)))
+    assert s.wheel.entries.len() == 1 && mluva.wheel.caption(s.wheel.entries[0]) == "queue"
+    assert s.press() is .None
+    assert !s.wheel.open && s.attempt.phase is .Recording
 }
 
 test "silence and a message that is too long stay here" {
@@ -100,7 +162,7 @@ test "a send nobody could confirm is never repeated" {
     let s = spoken("Run the tests")
     assert s.press() is .None
     s.hear(.Sent { id: s.attempt.id.clone(), outcome: .Unconfirmed, message: "Unknown.", history: "history-1", word: "unconfirmed" })
-    assert s.attempt.phase is .Unconfirmed && s.reply == "Unknown."
+    assert s.attempt.phase is .Unconfirmed && s.reply.is_empty() && s.status().starts_with("Delivery unconfirmed.")
     s.wait(AT + 20 * SECOND)
     let _ = s.send_draft("Run the tests")
     let _ = s.press()
@@ -112,7 +174,7 @@ test "another dictation leaves a waiting message in the history" {
     let s = spoken("Run the tests")
     s.make_way()
     s.wait(AT + CANCEL_NS)
-    assert sent(s) == 0 && s.reply == "Sending stopped for a new dictation. The message is in History."
+    assert sent(s) == 0 && s.reply == "A new recording stopped the pending send. Nothing was sent; the text is in History."
 }
 
 test "a recording for an agent ends after five minutes and stays a draft" {
@@ -128,6 +190,7 @@ test "keys: the agent's own must differ from each other and from the recording k
     let s = Settings { enabled: true }
     assert s.trouble("F8") is .None
     assert s.trouble("F6") is .Some(_)
+    assert Settings { agent_key: "F25" }.trouble("F8") == Option.Some("Choose a function key from F1 through F24.")
     s.draft_key = s.agent_key.clone()
     assert s.trouble("F8") is .Some(_)
 }

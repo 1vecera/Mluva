@@ -197,6 +197,7 @@ pub fn State.tick(mut s: State) {
     if s.agent.attempt.phase is .Grace { .. } {
         if s.workspace.changed_ns > 0 { let _ = s.agent.disarm(.Edited) } else if !(s.page is .Workspace) || s.workspace.open.id != s.agent.attempt.history { let _ = s.agent.disarm(.Kept) }
     }
+    s.agent.secret = s.settings.config.incognito_mode
     s.agent.tick(s.now_ns)
     while (try s.agent.asks.remove(0)) is .Ok(ask) { s.asks.push(.Agent(move ask)) }
     s.meeting.dictating = !(s.live.phase is .Idle | .Failed)

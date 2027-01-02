@@ -265,6 +265,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
     let places = mluva.recipient.here()
     let jobs = std.sync.Channel.unbounded<mluva.agent.Job>()
     let words = std.sync.Channel.unbounded<mluva.agent.Word>()
+    let codex = agents.Codex.new()
     let stop = std.sync.Atomic.new(false)
     // A spoken status falls silent as soon as someone records.
     let hush = std.sync.Atomic.new(false)
@@ -314,7 +315,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         let syncer = fork { account.run(account_home, accounts, bell_out) }
         let listener_there = fork { account.listen(accounts, bell_out) }
         let desk = fork { mluva.desk.run(paths, shared.desk, news, shared.config, shared.fields, shared.sketches, bell_out) }
-        let couriers = (fork { mluva.agent.courier(jobs, words, places, session, shared.keys, stop, hush, bell_out) }, fork { mluva.agent.courier(jobs, words, places, session, shared.keys, stop, hush, bell_out) }, fork { mluva.agent.courier(jobs, words, places, session, shared.keys, stop, hush, bell_out) })
+        let couriers = (fork { mluva.agent.courier(jobs, words, places, codex, session, shared.keys, stop, hush, bell_out) }, fork { mluva.agent.courier(jobs, words, places, codex, session, shared.keys, stop, hush, bell_out) }, fork { mluva.agent.courier(jobs, words, places, codex, session, shared.keys, stop, hush, bell_out) })
         let r = ui.app.Runner.open<Win, Msg>()
         defer r.close()
         r.set_quit_policy(.Explicit)
@@ -454,6 +455,8 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                 let t = std.sys.Clock.now()
                 a.overlay.now_ns = t
                 a.window.now_ns = t
+                a.window.agent.wall = std.time.wall_ns().to_u64()
+                a.window.agent.watched = a.visible && a.window.page is .Workspace
                 if asked != a.window.settings.key_wanted() {
                     asked = a.window.settings.key_wanted()
                     shared.keys.with { mut k => a.window.settings.know_keys(k) }
@@ -514,6 +517,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                             .Outcome { id, outcome } => { let _ = shared.desk.send(.Outcome { id, outcome }) }
                             .Step { session, event, route, seconds } => { let _ = shared.desk.send(.Step { session, event, route, seconds }) }
                             .CopyText(text) => a.window.say(if mluva.platform.copy(text) { "Copied." } else { "Could not copy text to the desktop clipboard." })
+                            .Hush => hush.store(true, .Relaxed)
                             .Remember => if !a.window.settings.config.incognito_mode { let _ = try a.window.agent.save(agent_file) }
                             .Save => if a.window.agent.settings.trouble(a.window.settings.config.global_recording_key) is .None {
                                 if (try a.window.agent.save(agent_file)) is .Err(_) { a.window.say("Agent routing settings could not be saved.") }
@@ -610,6 +614,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
     std.sync.Shared.release_mutex(move hub)
     std.sync.Channel.release(move stock)
     std.sync.Channel.release(move news)
+    agents.Codex.close(move codex)
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move words)
     mluva.meeting.Shared.release(move talks)

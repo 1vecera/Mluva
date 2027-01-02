@@ -1,0 +1,285 @@
+/// Talks to a Codex app server: JSON messages over a WebSocket on a local socket. The shared daemon answers when it runs;
+/// else Mluva starts a server of its own in a private folder, used by nobody else and stopped after ten idle minutes.
+namespace agents
+
+/// Mluva's own app server. The couriers share it.
+pub struct Codex {
+    helper: std.sync.Mutex<Helper>
+    /// Messages that are on their way or being taken back; closing waits for them.
+    sending: std.sync.Atomic<u64>
+}
+
+linear struct Helper { child: Option<std.sys.IoChild>, socket: str, used: u64, closing: bool }
+
+/// Why a question has no result: the server said no, or its answer never came.
+@derive(Copy, Eq) enum NoResult { Refused, Lost }
+
+/// An open conversation with a server.
+linear struct Talk { fd: std.os.Fd, input: std.bytes.Bytes, questions: u64, never: std.sync.Atomic<bool> }
+
+priv const IDLE_NS: u64 = 600 * SECOND
+priv const START_NS: u64 = 15 * SECOND
+priv const MAX_FRAMES: u64 = 8_388_608
+/// The only questions Mluva asks; none starts, resumes or interrupts a turn.
+priv const ALLOWED: [str; 7] = ["initialize", "thread/loaded/list", "thread/read", "thread/queue/list", "thread/queue/add", "thread/queue/delete", "thread/turns/list"]
+
+pub fn Codex.new() -> Codex { Codex { helper: std.sync.Mutex.new(Helper { child: .None, socket: "", used: 0, closing: false }), sending: std.sync.Atomic.new(0u64) } }
+
+/// Waits at most five seconds until no message is on its way any more. The server dies with the thread that started it,
+/// so every thread that used it calls this at its end.
+pub fn Codex.settle(c: Codex) needs { std.sys.Clock } {
+    c.helper.with { mut h => h.closing = true }
+    let until = std.sys.Clock.now() + 5 * SECOND
+    while c.sending.load(.Acquire) > 0 && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(20)) }
+}
+
+pub fn Codex.close(move c: Codex) needs { std.sys.Fs, std.sys.Process } {
+    let Codex { helper, .. } = move c
+    let left = std.sync.Mutex.into_inner(move helper)
+    left.stop()
+    let Helper { child, .. } = move left
+    match move child { .Some(running) => std.sys.IoChild.abort(move running), .None => () }
+}
+
+/// The running server's process; 0 when there is none.
+fn Helper.lives(mut h: Helper) -> u64 needs { std.sys.Process } {
+    match std.mem.replace(mut h.child, Option.None<std.sys.IoChild>) {
+        .Some(running) => {
+            let child = move running
+            let pid = if (try child.try_wait()) is .Ok(.None) { child.pid().to_u64() } else { 0 }
+            h.keep(move child)
+            pid
+        }
+        .None => 0
+    }
+}
+
+fn Helper.keep(mut h: Helper, move child: std.sys.IoChild) needs { std.sys.Process } {
+    match std.mem.replace(mut h.child, .Some(move child)) { .Some(old) => std.sys.IoChild.abort(move old), .None => () }
+}
+
+/// Ends the server and what it started: politely, then for good.
+fn Helper.stop(mut h: Helper) needs { std.sys.Fs, std.sys.Process } {
+    match std.mem.replace(mut h.child, Option.None<std.sys.IoChild>) {
+        .Some(running) => {
+            let child = move running
+            let _ = try std.sys.Process.kill(child.pid().to_u64(), std.os.SIGTERM)
+            let _ = try child.wait_within(1_000_000_000)
+            std.sys.IoChild.abort(move child)
+        }
+        .None => ()
+    }
+    if !h.socket.is_empty() { let _ = try std.sys.Fs.remove(h.socket); h.socket = "" }
+}
+
+/// Stops the server when nobody has used it for a while.
+fn Codex.rest(c: Codex) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if c.sending.load(.Acquire) == 0 { c.helper.with { mut h => if h.used > 0 && now > h.used + IDLE_NS { h.stop(); h.used = 0 } } }
+}
+
+/// A conversation with the daemon or, when `helper` allows it, with Mluva's own server. The flag says it is the daemon.
+fn Codex.talk(c: Codex, places: Places, helper: bool) -> Option<(Talk, bool)> needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let pid = daemon_pid(places.codex)
+    if pid > 0 {
+        let socket = meeting_place("${places.codex}/app-server-control/app-server-control.sock")
+        if !socket.is_empty() { if (try Talk.open(socket, pid, false)) is .Ok(talk) { return .Some((move talk, true)) } }
+    }
+    if !helper { return .None }
+    let own: Option<Talk> = c.helper.with { mut h => h.talk(places) }
+    match move own { .Some(talk) => .Some((move talk, false)), .None => .None }
+}
+
+fn Helper.talk(mut h: Helper, places: Places) -> Option<Talk> needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let pid = h.lives()
+    if pid > 0 {
+        h.used = std.sys.Clock.now()
+        let socket = meeting_place(h.socket)
+        if !socket.is_empty() { if (try Talk.open(socket, pid, true)) is .Ok(talk) { return .Some(move talk) } }
+    }
+    h.stop()
+    if h.closing { return .None }
+    let program = codex_program(places)
+    let above = "${places.runtime}/mluva-blood"
+    let folder = "$above/codex"
+    for path in [above.clone(), folder.clone()] { let _ = try std.sys.Fs.create_dir_mode(path, 0o700) }
+    if !own_entry(folder, .Folder, 0o077) { return .None }
+    // A command in a terminal borrows the server of the app that runs.
+    for name in names_in(folder, 16, { name => name.starts_with("app-server-") && name.ends_with(".sock") }) {
+        let other = whole_number(name[11..name.len() - 5]) ?? 0
+        let socket = meeting_place("$folder/$name")
+        if other > 1 && other != std.sys.Process.pid().to_u64() && !socket.is_empty() { if (try Talk.open(socket, other, true)) is .Ok(talk) { return .Some(move talk) } }
+    }
+    if program.is_empty() { return .None }
+    h.socket = "$folder/app-server-${std.sys.Process.pid()}.sock"
+    let _ = try std.sys.Fs.remove(h.socket)
+    // `env` becomes the program it starts. The folder is empty, so no project's settings apply.
+    let command = std.sys.command("env")
+    command.args = ["CODEX_HOME=${places.codex}", program, "app-server", "--listen", "unix://${h.socket}"]
+    command.cwd = folder
+    let started = try std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })
+    let .Ok(child) = (move started) else { return .None }
+    h.keep(move child)
+    h.used = std.sys.Clock.now()
+    let until = h.used + START_NS
+    loop {
+        let pid = h.lives()
+        if pid == 0 || std.sys.Clock.now() > until { break }
+        let socket = meeting_place(h.socket)
+        if !socket.is_empty() { if (try Talk.open(socket, pid, true)) is .Ok(talk) { return .Some(move talk) } }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    h.stop()
+    .None
+}
+
+/// The first `codex` the person's shell would find, or the one in `~/.local/bin`.
+priv fn codex_program(places: Places) -> str needs { std.sys.Fs } {
+    let folders = places.path.split(":")
+    folders.push("${places.home}/.local/bin")
+    for folder in folders {
+        if folder.is_empty() { continue }
+        if (try std.sys.Fs.stat("$folder/codex")) is .Ok(file) { if file.mode & 0o170000 == 0o100000 && file.mode & 0o111 != 0 { return "$folder/codex" } }
+    }
+    ""
+}
+
+/// The daemon's process when its file names one that lives since this start of the computer; else 0.
+priv fn daemon_pid(home: str) -> u64 needs { std.os.Libc, std.sys.Fs } {
+    for name in ["daemon.pid", "app-server.pid"] {
+        let path = "$home/app-server-daemon/$name"
+        if !there(path) { continue }
+        let .Ok(stat) = (try std.sys.Fs.lstat(path)) else { return 0 }
+        if stat.len > 16_384 || !own_entry(path, .File, OTHERS_WRITE) { return 0 }
+        let .Ok(v) = (try std.json.Value.parse(system_text(path) ?? "")) else { return 0 }
+        let pid = number(v, "pid")
+        let ticks = number(v, "processIdentity.startTicks")
+        let now = process_start(pid)
+        let boot = (system_text("/proc/sys/kernel/random/boot_id") ?? "").trim()
+        let same = pid > 0 && !boot.is_empty() && field(v, "processIdentity.bootId") == boot && !now.is_empty() && now == "$ticks"
+        return if same { pid } else { 0 }
+    }
+    0
+}
+
+/// The socket a path leads to: itself, or the target of a link into `codex-daemon-<user>`. Only this account may reach it.
+priv fn meeting_place(path: str) -> str needs { std.os.Libc, std.sys.Fs } {
+    let socket = path.clone()
+    if (try std.sys.Fs.read_link(path)) is .Ok(target) {
+        socket = if std.path.is_abs(target) { target.clone() } else { std.path.join((try std.path.parent(path)).ok() ?? "", target) }
+        let folder = (try std.path.parent(socket)).ok() ?? ""
+        if ((try std.path.file_name(folder)).ok() ?? "") != "codex-daemon-${user()}" { return "" }
+    }
+    let folder = (try std.path.parent(socket)).ok() ?? ""
+    if own_entry(folder, .Folder, 0o077) && own_entry(socket, .Socket, 0) { socket } else { "" }
+}
+
+/// Opens a conversation with exactly this process or, `below`, with something it started.
+fn Talk.open(path: str, pid: u64, below: bool) -> Talk needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    let .Ok(fd) = (try connect_own(path, if below { 0 } else { pid })) else { fail Refused {} }
+    let talk = Talk { fd, input: std.bytes.Bytes.new(), questions: 0, never: std.sync.Atomic.new(false) }
+    errdefer talk.close()
+    if below {
+        let .Ok(peer) = (try std.os.unix_peer(talk.fd)) else { fail Refused {} }
+        if !descends((peer.pid() ?? 0).to_u64(), pid) { fail Refused {} }
+    }
+    let .Ok(key) = (try std.sys.Random.bytes(16)) else { fail Refused {} }
+    let until = std.sys.Clock.now() + 3 * SECOND
+    let hello = "GET /rpc HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${std.enc.base64_str(key, .Standard)}\r\n\r\n"
+    if write_once(talk.fd, std.bytes.of_str(hello), until, talk.never) < hello.len() { fail Refused {} }
+    let head = ""
+    while !head.ends_with("\r\n\r\n") {
+        let .Some(one) = talk.take(1, until) else { fail Refused {} }
+        if head.len() > 8_192 { fail Refused {} }
+        head.push((try one.to_str_ascii()).ok() ?? "?")
+    }
+    if !head.starts_with("HTTP/1.1 101") { fail Refused {} }
+    let params = std.json.object()
+    params.push("clientInfo", texts([("name", "mluva"), ("version", "2.5.5")]))
+    let able = std.json.object()
+    able.push("experimentalApi", .Bool { value: true })
+    params.push("capabilities", able.finish())
+    if (try talk.ask("initialize", params.finish())).is_err() { fail Refused {} }
+    if !talk.write(1, std.bytes.of_str("{\"method\":\"initialized\"}"), until) { fail Refused {} }
+    talk
+}
+
+fn Talk.close(move t: Talk) needs { std.os.Libc } {
+    let Talk { fd, .. } = move t
+    std.os.close_quiet(move fd)
+}
+
+/// The next `count` bytes; `.None` when they do not come in time.
+fn Talk.take(mut t: Talk, count: u64, until: u64) -> Option<std.bytes.Bytes> needs { std.os.Libc, std.sys.Clock } {
+    let block = Vec.filled(65_536, 0u8)
+    while t.input.len() < count {
+        if !ready(t.fd, std.os.POLLIN, until, t.never) { return .None }
+        match try std.os.recv(t.fd, mut block) {
+            .Ok(got) => { if got == 0 { return .None }; t.input.push_bytes(block[0..got]) }
+            .Err(e) => if !again(e) { return .None }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(t.input.view_range(0, count))
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(t.input.view_range(count, t.input.len()))
+    t.input = rest
+    .Some(out)
+}
+
+/// Writes one masked frame.
+fn Talk.write(mut t: Talk, kind: u8, body: [u8], until: u64) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Random } {
+    let .Ok(mask) = (try std.sys.Random.bytes(4)) else { return false }
+    let frame = std.bytes.Bytes.new()
+    frame.push_byte(0x80 | kind)
+    if body.len < 126 { frame.push_byte(0x80 | body.len.to_u8()) } else if body.len < 65_536 { frame.push_byte(0x80 | 126); frame.push_u16_be(body.len.to_u16()) } else { frame.push_byte(0x80 | 127); frame.push_u64_be(body.len) }
+    frame.push_bytes(mask)
+    for i in 0..body.len { frame.push_byte(body[i] ^ mask[i % 4]) }
+    write_once(t.fd, frame.view_of(), until, t.never) == frame.len()
+}
+
+/// The next whole message; `.None` when the conversation is over.
+fn Talk.read(mut t: Talk, until: u64) -> Option<str> needs { std.os.Libc, std.sys.Clock, std.sys.Random } {
+    let message = std.bytes.Bytes.new()
+    loop {
+        let head = t.take(2, until)?
+        let kind = head.byte(0) & 0x0f
+        let size = (head.byte(1) & 0x7f).to_u64()
+        if head.byte(1) & 0x80 != 0 { return .None }
+        if size >= 126 {
+            let long = t.take(if size == 126 { 2 } else { 8 }, until)?
+            size = 0
+            for i in 0..long.len() { size = size << 8 | long.byte(i).to_u64() }
+        }
+        if size > MAX_FRAMES || message.len() + size > MAX_FRAMES { return .None }
+        let body = t.take(size, until)?
+        match kind {
+            0 | 1 => {
+                message.push_bytes(body.view_of())
+                if head.byte(0) & 0x80 != 0 { return (try message.to_str()).ok() }
+            }
+            9 => if !t.write(10, body.view_of(), until) { return .None }
+            10 => ()
+            _ => return .None
+        }
+    }
+}
+
+/// Asks one question and waits for its answer. What the server says or asks on its own is passed over and never answered.
+fn Talk.ask(mut t: Talk, method: str, params: std.json.Value) -> std.json.Value needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { NoResult } {
+    if !ALLOWED.any({ m => m == method }) { fail NoResult.Refused }
+    t.questions += 1
+    let o = std.json.object()
+    o.push("id", std.json.Value.from_u64(t.questions))
+    o.push("method", .Str { value: method.clone() })
+    o.push("params", params)
+    let until = std.sys.Clock.now() + 5 * SECOND
+    if !t.write(1, std.bytes.of_str(o.finish().encode()), until) { fail NoResult.Lost }
+    loop {
+        let .Some(text) = t.read(until) else { fail NoResult.Lost }
+        let .Ok(v) = (try std.json.Value.parse(text)) else { fail NoResult.Lost }
+        if v.get_view("method").is_some() || number(v, "id") != t.questions { continue }
+        if v.get_view("result") is .Some(result) { return result.to_owned() }
+        fail NoResult.Refused
+    }
+}

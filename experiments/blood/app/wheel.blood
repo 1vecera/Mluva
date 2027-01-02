@@ -12,7 +12,7 @@ priv const CAPTION: u64 = 10
 priv const MACHINE: u64 = 12
 priv const SETTLE: f32 = 8.0
 
-pub enum Msg { Choose(u64), Page(bool), Record, Transcript, Close }
+pub enum Msg { Choose(u64), Page(bool), Record, Transcript, Close, Nothing }
 
 pub struct State {
     pub open: bool = false
@@ -80,6 +80,8 @@ pub fn State.hear(mut s: State, move entries: Vec<agents.Target>) {
     if at is .Some(i) { s.selected = .Some(s.entries[i].clone()) } else if s.selected is .Some(old) {
         let gone = old.clone()
         gone.missing = true
+        gone.status = .Unknown
+        s.entries.push(gone.clone())
         s.selected = .Some(gone)
     } else if s.open { s.choose_first() }
     s.page = std.num.min(s.page, s.pages() - 1)
@@ -108,7 +110,7 @@ pub fn update(mut s: State, move msg: Msg) {
             s.motion.page(forward)
         }
         .Close => s.open = false
-        .Record | .Transcript => ()
+        .Record | .Transcript | .Nothing => ()
     }
 }
 
@@ -241,10 +243,28 @@ priv fn hub(s: State) -> Hub {
     Hub { key: true, action: t.delivery().verb().lower(), hint: if elsewhere != s.page { "Chosen on page ${elsewhere + 1}" } else { t.hint() ?? "" } }
 }
 
-priv fn legend(mut v: ui.View<Msg>, l: mluva.look.Look, key: str, what: str, on: bool, move msg: Msg) {
+/// What recording does for this session.
+pub fn what_recording_does(t: agents.Target) -> str {
+    let name = t.display_name()
+    match t.delivery() {
+        .Send => "Record and send to $name"
+        .Queue => "Record and queue for $name"
+        .Prefill => "Record into $name's composer; you press Enter"
+        .DraftOnly => "Record a draft for $name · ${t.hint() ?? ""}"
+    }
+}
+
+/// Everything about one session in a line: product, place, computer and what recording does.
+priv fn about(s: State, t: agents.Target) -> str {
+    let mixed = s.entries.any({ e => !e.machine().is_empty() })
+    let on = if !mixed { "" } else if !t.machine().is_empty() { " · on ${t.machine()}" } else if s.local.is_empty() { " · on this computer" } else { " · on ${s.local}, this computer" }
+    "${t.display_name()} · ${t.whereabouts()}$on · ${what_recording_does(t)}"
+}
+
+priv fn legend(mut v: ui.View<Msg>, l: mluva.look.Look, key: str, what: str, on: bool, move msg: Msg, about: str = "") {
     v.row(what, ui.Box { w: .Hug, gap: 9.0, align: .Center }) { mut v =>
         if on { v.on_click(move msg) }
-        v.describe_label("$key $what")
+        v.describe_label(if about.is_empty() { "$key $what" } else { about.clone() })
         let hover = v.is_hovered(v.scope_id())
         let dim: f32 = if on { 1.0 } else { 0.4 }
         let strong = v.style(style((if hover && on { mluva.dial.lit(l.c, 0.0) } else { l.c.ink }).scale_alpha(dim), 13.0, mluva.look.BOLD))
@@ -276,7 +296,11 @@ pub fn draw(mut v: ui.View<Msg>, s: State, l: mluva.look.Look) {
     let (cx, cy) = (width / 2.0, std.num.max((height - 96.0) / 2.0, down))
     let shown = s.motion.wash()
     let ground = mluva.dial.wash(l.c)
-    for i in 0..KEYS.len() { v.key(.Char { ch: KEYS.byte(i).to_u32() }, ui.Mods {}, .Choose(i)) }
+    let pointed = ""
+    for i in 0..KEYS.len() {
+        v.key(.Char { ch: KEYS.byte(i).to_u32() }, ui.Mods {}, .Choose(i))
+        v.key(.Char { ch: KEYS.byte(i).to_u32() - 32 }, ui.Mods { shift: true }, .Choose(i))
+    }
     v.key(.Escape, ui.Mods {}, .Close)
     v.key(.Left, ui.Mods {}, .Page(false))
     v.key(.Right, ui.Mods {}, .Page(true))
@@ -298,9 +322,10 @@ pub fn draw(mut v: ui.View<Msg>, s: State, l: mluva.look.Look) {
                 let cell = v.style(ui.Style { bg: .Some(ground.with_alpha(0.6 * seen)), radius: 4.0, ..ui.Style.plain() })
                 v.row("room", ui.Box { w: if p.right { .Hug } else { .Fixed(p.w) }, justify: if p.right { .Start } else { .End } }) { mut v => v.row("body", ui.Box { style: cell, w: .Hug, gap: GAP }) { mut v =>
                     v.on_click(.Choose(i))
-                    v.describe_label("${KEYS[i..i + 1].upper()} · ${n.title} · ${t.whereabouts()} · ${n.caption}")
+                    v.describe_label("${KEYS[i..i + 1].upper()} · ${about(s, t)}${if n.caption.is_empty() { "" } else { " · ${n.caption}" }}")
                     v.describe_radio(chosen)
                     let hover = v.is_hovered(v.scope_id())
+                    if hover { pointed = about(s, t) }
                     lifts.push(v.spring("lift", if hover { 1.0 } else { 0.0 }, motion.DRIFT))
                     let strength: f32 = if hover || chosen { 1.0 } else if warns(t) { 0.55 } else { 0.85 }
                     let amber: f32 = if warns(t) { 1.0 } else { 0.0 }
@@ -321,7 +346,8 @@ pub fn draw(mut v: ui.View<Msg>, s: State, l: mluva.look.Look) {
         let half = dial + 16.0
         at(mut v, "dial", cx - half, cy - half) { mut v =>
             v.stack("face", ui.Box.fixed(2.0 * half, 2.0 * half)) { mut v =>
-                v.on_click(if s.ready() { .Record } else { .Close })
+                v.on_click(if s.ready() { .Record } else { .Nothing })
+                if s.selected is .Some(t) { v.describe_label(what_recording_does(t)) }
                 v.canvas("ring", ui.Size { w: 2.0 * half, h: 2.0 * half }) { mut c, _t => mluva.dial.paint(mut c, s.motion, dial, marks, lifts, l.c) }
                 for i in 0..names.len() {
                     let (x, y) = mluva.dial.point(places[i].angle, dial - 10.0)
@@ -343,15 +369,15 @@ pub fn draw(mut v: ui.View<Msg>, s: State, l: mluva.look.Look) {
         at(mut v, "footer", 0.0, std.num.min(cy + down + 16.0, height - 88.0)) { mut v =>
             v.col("lines", ui.Box { w: .Fixed(width), gap: 12.0, align: .Center }) { mut v =>
                 let st = v.style(style(l.c.ink.with_alpha(0.78 * shown), 13.0, mluva.look.REGULAR))
-                v.row("hint", ui.Box { w: .Hug, h: .Fixed(LINE) }) { mut v => v.text("words", hub(s).hint, st) }
+                v.row("hint", ui.Box { w: .Hug, h: .Fixed(LINE) }) { mut v => v.text("words", if pointed.is_empty() { hub(s).hint } else { pointed.clone() }, st) }
                 v.row("legend", ui.Box { w: .Hug, gap: 32.0, align: .Center }) { mut v =>
                     legend(mut v, l, s.agent_key.upper(), "record", s.ready(), .Record)
-                    legend(mut v, l, s.transcript_key.upper(), "transcript only", true, .Transcript)
+                    legend(mut v, l, s.transcript_key.upper(), "transcript only", true, .Transcript, "Keep an editable transcript in Mluva without copying or sending")
                     legend(mut v, l, "Esc", "cancel", true, .Close)
                     if s.pages() > 1 {
-                        legend(mut v, l, "←", "previous", s.page > 0, .Page(false))
+                        legend(mut v, l, "←", "previous", s.page > 0, .Page(false), "Previous sessions (Left)")
                         v.text("page", "${s.page + 1} / ${s.pages()}", st)
-                        legend(mut v, l, "→", "next", s.page + 1 < s.pages(), .Page(true))
+                        legend(mut v, l, "→", "next", s.page + 1 < s.pages(), .Page(true), "Next sessions (Right)")
                     }
                 }
             }

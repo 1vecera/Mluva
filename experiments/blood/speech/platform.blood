@@ -2,7 +2,7 @@
 namespace speech
 
 /// The release whose requests these are.
-priv const VERSION: str = "2.5.3"
+priv const VERSION: str = "2.5.5"
 
 /// How Mluva names itself to a service.
 pub fn user_agent() -> str {

@@ -97,6 +97,14 @@ pub fn button<Msg>(mut v: ui.View<Msg>, l: Look, key: str, label: str, kind: Kin
     v.button_box(key, label, .Hug, .Fixed(30.0), st, move msg)
 }
 
+/// A button that cannot be pressed just now stays in its place, pale.
+pub fn button_if<Msg>(mut v: ui.View<Msg>, l: Look, key: str, label: str, kind: Kind, on: bool, move msg: Msg) {
+    if on { button(mut v, l, key, label, kind, move msg); return }
+    let look = button_style(l, kind, false)
+    let st = v.style(ui.Style { hover_bg: .None, pressed_bg: .None, color: .Some(l.c.ink_secondary.with_alpha(0.45)), ..look })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed(30.0), align: .Center }) { mut v => v.text("words", label, st) }
+}
+
 /// A button with an icon before its words.
 pub fn icon_text_button<Msg>(mut v: ui.View<Msg>, l: Look, key: str, icon: str, label: str, kind: Kind, move msg: Msg) { sized_button(mut v, l, key, icon, label, kind, .Hug, move msg) }
 

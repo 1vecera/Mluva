@@ -1,0 +1,274 @@
+/// Codex threads, whatever runs them: a terminal, the shared daemon or Codex Desktop. A thread is live while some process
+/// holds the lock on its file. A message goes through Codex's own queue, and is taken back when the thread does not take it.
+namespace agents
+
+/// What a server said about a thread, which never changes. Codex's own helpers and sub-agents are not `kept`.
+struct Thread { kept: bool = false, name: str = "", folder: str = "" }
+
+/// How long to wait for a thread that the asked server has open, and for one open in another process, which looks at the
+/// queue every ten seconds.
+struct Patience { near_ms: u64 = 3_000, far_ms: u64 = 12_000 }
+
+priv const STEP_MS: u64 = 250
+
+/// The live threads that a person started, oldest first, and at most the 64 newest.
+priv fn codex_threads(mut known: Map<str, Thread>, places: Places, codex: Codex, titles: Titles) -> Vec<Target>
+needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let folder = "${places.codex}/thread-writer-locks"
+    let live: Vec<Target> = []
+    if own_entry(folder, .Folder, OTHERS_WRITE) {
+        let names = names_in(folder, 4_096, { name => name.ends_with(".lock") && name.len() == 41 && (try std.Uuid.parse(name[0..36])).is_ok() })
+        let holders = if names.is_empty() { [] } else { lock_holders() }
+        for name in names {
+            let lock = "$folder/$name"
+            if !own_entry(lock, .File, 0) { continue }
+            let .Some(pid) = lock_holder(holders, lock) else { continue }
+            let .Ok(stat) = (try std.sys.Fs.lstat(lock)) else { continue }
+            let id = name[0..36].clone()
+            // The first digits are the time and repeat in threads opened together; the last ones do not.
+            live.push(Target { kind: .CodexCli, name: "codex-${id[28..36]}", session_id: id, pid, started: process_start(pid), lock, active_ms: (stat.modified.ns / 1_000_000).to_u64() })
+        }
+    }
+    let remembered: Map<str, Thread> = Map.new<str, Thread>()
+    for t in live { if known.lookup(t.session_id) is .Some(k) { remembered.insert(t.session_id.clone(), k.clone()) } }
+    known = remembered
+    if live.is_empty() { codex.rest(); return [] }
+    live.sort_by({ (a: Target, b: Target) -> std.Ordering => a.active_ms.cmp(b.active_ms) })
+    let unread: Vec<str> = []
+    for i in 0..live.len() {
+        let id = live[live.len() - 1 - i].session_id.clone()
+        if unread.len() < 16 && known.lookup(id) is .None { unread.push(id) }
+    }
+    match codex.talk(places, !unread.is_empty()) {
+        .Some(pair) => {
+            let (talk, daemon) = move pair
+            defer talk.close()
+            // Only the daemon knows what the threads it has open are doing.
+            let open: Vec<str> = []
+            if daemon { if (try talk.ask("thread/loaded/list", std.json.object().finish())) is .Ok(v) { open = ids_in(v) } }
+            for target in mut live {
+                let id = target.session_id.clone()
+                let fresh = unread.contains(id)
+                let kept = known.lookup(id) is .Some(k) && k.kept
+                if !fresh && !(kept && open.contains(id)) { continue }
+                let params = std.json.object()
+                params.push("threadId", .Str { value: id.clone() })
+                params.push("includeTurns", .Bool { value: false })
+                let .Ok(answer) = (try talk.ask("thread/read", params.finish())) else { continue }
+                let .Some(thread) = answer.get_view("thread") else { continue }
+                if fresh { known.insert(id, classify(thread)) }
+                target.status = thread_status(thread)
+            }
+        }
+        .None => ()
+    }
+    codex.rest()
+    let daemon = daemon_pid(places.codex)
+    let out: Vec<Target> = []
+    for t in live {
+        let .Some(thread) = known.lookup(t.session_id) else { continue }
+        if !thread.kept { continue }
+        let named = titles.of(.CodexCli, t.session_id)
+        let app = in_codex_desktop(t.pid)
+        out.push(Target {
+            kind: if app { .CodexDesktop } else { .CodexCli }, host: if app { .App } else if t.pid == daemon { .Daemon } else { .Terminal },
+            title: if named.is_empty() { thread.name.clone() } else { named }, project: thread.folder.clone(), ..t.clone()
+        })
+    }
+    let skip = out.len() - std.num.min(out.len(), 64)
+    out.slice(skip, out.len())
+}
+
+/// Codex Desktop brings its own server, in its `resources` folder.
+priv fn in_codex_desktop(pid: u64) -> bool needs { std.sys.Fs } {
+    let .Ok(program) = (try std.sys.Fs.read_link("/proc/$pid/exe")) else { return false }
+    program.lower().ends_with("/resources/codex")
+}
+
+/// The IDs in a list such as `{"data":["…"]}`.
+priv fn ids_in(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items_in(v, "data") { if item.as_str() is .Some(id) { out.push(id) } }
+    out
+}
+
+priv fn items_in(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(list) = v.get_view(key) else { return out }
+    if list.is_array() { for i in 0..list.len() { if list.at_view(i) is .Some(item) { out.push(item.to_owned()) } } }
+    out
+}
+
+priv fn classify(thread: std.json.Value) -> Thread {
+    let lasting = thread.get_view("ephemeral") is .Some(flag) && flag.as_bool() == Option.Some(false)
+    let source = field(thread, "threadSource")
+    let person = source is "" | "user"
+    let top = if thread.get_view("parentThreadId") is .Some(parent) { parent.is_null() } else { true }
+    if !lasting || !person || !top { return Thread {} }
+    Thread { kept: true, name: label(field(thread, "name").trim(), MAX_TITLE), folder: label(field(thread, "cwd").trim(), MAX_TITLE) }
+}
+
+priv fn thread_status(thread: std.json.Value) -> Status {
+    match field(thread, "status.type") {
+        "idle" => .Idle
+        "active" => {
+            let .Some(status) = thread.get_view("status") else { return .Working }
+            for flag in items_in(status, "activeFlags") { if flag.as_str() is .Some(word) { if word is "waitingOnApproval" | "waitingOnUserInput" { return .Blocked } } }
+            .Working
+        }
+        _ => .Unknown
+    }
+}
+
+/// Adds the threads to the list, joining the Codex panes that Herdr already shows by their thread.
+priv fn merge_codex(mut targets: Vec<Target>, threads: [Target]) {
+    for thread in threads {
+        let at = targets.find_index({ t => t.kind is .CodexCli | .CodexDesktop && !t.session_id.is_empty() && t.session_id == thread.session_id })
+        let .Some(i) = at else { targets.push(thread.clone()); continue }
+        let pane = targets[i].clone()
+        pane.pid = thread.pid
+        pane.started = thread.started.clone()
+        pane.kind = thread.kind
+        pane.lock = thread.lock.clone()
+        if thread.status != .Unknown { pane.status = thread.status }
+        if pane.title.is_empty() { pane.title = thread.title.clone() }
+        if pane.project.is_empty() { pane.project = thread.project.clone() }
+        targets[i] = pane
+    }
+}
+
+/// One message in a thread's queue and the conversation that watches it.
+linear struct Errand { talk: Option<Talk>, thread: str, mine: str, item: str }
+
+/// Where the message is. `Unasked` means no server could say.
+enum Place { Queued(str), Turn, Nowhere, Unasked }
+
+/// Sends once if the thread is idle; else the message is taken back and the draft stays. It is never queued twice.
+priv fn send_codex(codex: Codex, places: Places, target: Target, text: str, stop: std.sync.Atomic<bool>, patience: Patience) -> Outcome
+needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if !own_entry(target.lock, .File, 0) || lock_holder(lock_holders(), target.lock) != Option.Some(target.pid) { return .Rejected }
+    let .Ok(uuid) = (try std.Uuid.v7()) else { return .Rejected }
+    let _ = codex.sending.fetch_add(1, .AcqRel)
+    defer { let _ = codex.sending.fetch_sub(1, .AcqRel) }
+    let first: Option<Talk> = match codex.talk(places, true) { .Some(pair) => { let (talk, _) = move pair; .Some(move talk) }, .None => .None }
+    let errand = Errand { talk: move first, thread: target.session_id.clone(), mine: uuid.text(), item: "" }
+    defer errand.close()
+    errand.run(codex, places, text, stop, patience)
+}
+
+fn Errand.close(move e: Errand) needs { std.os.Libc } {
+    let Errand { talk, .. } = move e
+    match move talk { .Some(open) => Talk.close(move open), .None => () }
+}
+
+/// Questions about this thread; `limit` is left out when it is 0.
+fn Errand.params(e: Errand, limit: u64) -> std.json.ObjectBuilder {
+    let o = std.json.object()
+    o.push("threadId", .Str { value: e.thread.clone() })
+    if limit > 0 { o.push("limit", std.json.Value.from_u64(limit)) }
+    o
+}
+
+fn Errand.keep(mut e: Errand, move talk: Talk) needs { std.os.Libc } {
+    match std.mem.replace(mut e.talk, .Some(move talk)) { .Some(old) => Talk.close(move old), .None => () }
+}
+
+fn Errand.put(mut e: Errand, method: str, params: std.json.Value) -> std.json.Value needs { std.os.Libc, std.sys.Clock, std.sys.Random } fails { NoResult } {
+    match std.mem.replace(mut e.talk, Option.None<Talk>) {
+        .Some(open) => {
+            let talk = move open
+            let answer = try talk.ask(method, params)
+            e.keep(move talk)
+            answer?
+        }
+        .None => fail NoResult.Lost
+    }
+}
+
+/// Asks, and once more over a new conversation when the first one broke.
+fn Errand.ask(mut e: Errand, codex: Codex, places: Places, method: str, params: std.json.Value) -> Option<std.json.Value>
+needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    match try e.put(method, params) { .Ok(v) => return .Some(v), .Err(why) => if why is .Refused { return .None } }
+    match std.mem.replace(mut e.talk, Option.None<Talk>) { .Some(old) => Talk.close(move old), .None => () }
+    match codex.talk(places, true) { .Some(pair) => { let (talk, _) = move pair; e.keep(move talk) }, .None => () }
+    (try e.put(method, params)).ok()
+}
+
+fn Errand.run(mut e: Errand, codex: Codex, places: Places, text: str, stop: std.sync.Atomic<bool>, patience: Patience) -> Outcome
+needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    // Older servers have no queue.
+    if (try e.put("thread/queue/list", e.params(1).finish())).is_err() { return .Rejected }
+    let open = if (try e.put("thread/loaded/list", std.json.object().finish())) is .Ok(v) { ids_in(v).contains(e.thread) } else { false }
+    let params = e.params(0)
+    params.push("clientUserMessageId", .Str { value: e.mine.clone() })
+    params.push("input", input_of(text))
+    match try e.put("thread/queue/add", params.finish()) {
+        .Ok(v) => e.item = field(v, "queuedSubmission.id")
+        .Err(.Refused) => return .Rejected
+        .Err(.Lost) => ()
+    }
+    if e.item.is_empty() {
+        // The answer was lost: the message is looked for before anything is decided.
+        match e.find(codex, places) { .Queued(id) => e.item = id.clone(), .Turn => return .Accepted, _ => return .Unconfirmed }
+    }
+    let until = std.sys.Clock.now() + (if open { patience.near_ms } else { patience.far_ms }) * 1_000_000
+    while std.sys.Clock.now() < until && !stop.load(.Relaxed) {
+        std.sys.Clock.sleep(std.time.millis(STEP_MS.to_i64()))
+        match e.find(codex, places) { .Queued(_) => (), .Turn => return .Accepted, .Nowhere => return e.confirm(codex, places), .Unasked => break }
+    }
+    e.withdraw(codex, places)
+}
+
+priv fn list_of(items: [std.json.Value]) -> std.json.Value {
+    let parts: Vec<str> = []
+    for item in items { parts.push(item.encode()) }
+    std.json.Value.parse("[${std.text.join(parts, ",")}]") ?? .Null
+}
+
+/// The text as the one thing a turn is given.
+priv fn input_of(text: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", .Str { value: "text" })
+    o.push("text", .Str { value: text.clone() })
+    o.push("text_elements", list_of([]))
+    list_of([o.finish()])
+}
+
+fn Errand.find(mut e: Errand, codex: Codex, places: Places) -> Place needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let .Some(queue) = e.ask(codex, places, "thread/queue/list", e.params(100).finish()) else { return .Unasked }
+    for item in items_in(queue, "data") {
+        let id = field(item, "id")
+        if !id.is_empty() && (field(item, "clientUserMessageId") == e.mine || id == e.item) { return .Queued(id) }
+    }
+    match e.in_a_turn(codex, places) { .Some(true) => .Turn, .Some(false) => .Nowhere, .None => .Unasked }
+}
+
+/// Whether the thread's latest turns hold a person's message with this message's ID.
+fn Errand.in_a_turn(mut e: Errand, codex: Codex, places: Places) -> Option<bool> needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let params = e.params(10)
+    params.push("itemsView", .Str { value: "summary" })
+    let turns = e.ask(codex, places, "thread/turns/list", params.finish())?
+    for turn in items_in(turns, "data") {
+        for item in items_in(turn, "items") { if field(item, "type") == "userMessage" && field(item, "clientId") == e.mine { return .Some(true) } }
+    }
+    .Some(false)
+}
+
+/// Gone from the queue: sent if its turn shows up.
+fn Errand.confirm(mut e: Errand, codex: Codex, places: Places) -> Outcome needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    for _ in 0..6u64 {
+        if e.in_a_turn(codex, places) == Option.Some(true) { return .Accepted }
+        std.sys.Clock.sleep(std.time.millis(STEP_MS.to_i64()))
+    }
+    .Unconfirmed
+}
+
+/// Takes the message back. One that is already gone was taken meanwhile, so its turn decides.
+fn Errand.withdraw(mut e: Errand, codex: Codex, places: Places) -> Outcome needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let params = e.params(0)
+    params.push("queuedSubmissionId", .Str { value: e.item.clone() })
+    let answer = e.ask(codex, places, "thread/queue/delete", params.finish())
+    let deleted = if answer is .Some(v) { if v.get_view("deleted") is .Some(flag) { flag.as_bool() } else { Option.None<bool> } } else { Option.None<bool> }
+    // Without an answer it may still be queued and run later; that is never called kept.
+    match deleted { .Some(true) => .Busy, .Some(false) => e.confirm(codex, places), .None => .Unconfirmed }
+}

@@ -179,7 +179,8 @@ priv fn merge_claude(mut targets: Vec<Target>, sessions: [Session]) needs { std.
         name_in_herdr(mut target, found)
     }
     for session in sessions {
-        if joined.contains(session.session_id) { continue }
+        // What an agent in a pane of this computer starts for itself belongs to that pane.
+        if joined.contains(session.session_id) || targets.any({ t => t.kind is .ClaudeCode && in_core(t) && runs_in(t, session.pid) }) { continue }
         targets.push(Target {
             kind: if session.desktop { .ClaudeDesktop } else { .ClaudeCode },
             name: if session.handle.is_empty() { "claude-${session.pid}" } else { session.handle.clone() },
@@ -188,6 +189,8 @@ priv fn merge_claude(mut targets: Vec<Target>, sessions: [Session]) needs { std.
         })
     }
 }
+
+priv fn in_core(t: Target) -> bool { if t.herdr is .Some(pane) { pane.epoch.starts_with("core:") } else { false } }
 
 /// Which of the sessions runs in this pane. Its process is the one Herdr sees in front or, when a
 /// launcher started it, one below that.

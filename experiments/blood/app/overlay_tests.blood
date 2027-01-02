@@ -35,9 +35,3 @@ test "the bar's word copies and the keys' word may also insert" {
     assert mluva.control.parse("record") == .Some(.Record(.Record))
     assert mluva.control.parse("global-record") == mluva.control.parse("toggle")
 }
-
-test "only what the person did not decide is reported as not sent" {
-    assert mluva.agent.undelivered(.Draft(.Cancelled)) is .None
-    assert mluva.agent.undelivered(.Delivered) is .None
-    assert mluva.agent.undelivered(.Draft(.Rejected)) == .Some("The session is gone or cannot take a message. Your text is kept in Mluva.")
-}

@@ -70,28 +70,29 @@ pub fn Delivery.outcome(d: Delivery) -> str {
 }
 
 /// What carries a dictation to a session: Herdr, Claude Code's inbox for messages between sessions,
-/// a new Claude desktop chat opened by link, or Antigravity's message queue.
-@derive(Copy, Eq) pub enum Route { DraftOnly, Herdr, ClaudeInbox, ClaudeNewChat, AntigravityQueue }
+/// Codex's message queue, a new Claude desktop chat opened by link, or Antigravity's message queue.
+@derive(Copy, Eq) pub enum Route { DraftOnly, Herdr, ClaudeInbox, CodexQueue, ClaudeNewChat, AntigravityQueue }
 
 pub fn Route.id(r: Route) -> str {
     match r {
         .DraftOnly => "none", .Herdr => "herdr", .ClaudeInbox => "claude_inbox", .ClaudeNewChat => "claude_new_chat",
-        .AntigravityQueue => "antigravity_queue",
+        .CodexQueue => "codex_queue", .AntigravityQueue => "antigravity_queue",
     }
 }
 
 priv fn Route.delivery(r: Route) -> Delivery {
-    match r { .DraftOnly => .DraftOnly, .Herdr => .Send, .ClaudeInbox | .AntigravityQueue => .Queue, .ClaudeNewChat => .Prefill }
+    match r { .DraftOnly => .DraftOnly, .Herdr | .CodexQueue => .Send, .ClaudeInbox | .AntigravityQueue => .Queue, .ClaudeNewChat => .Prefill }
 }
 
 /// Herdr writes into a working agent's composer but never answers a waiting prompt. The two queues
-/// also wait behind a prompt, which the message never answers.
+/// also wait behind a prompt, which the message never answers. Codex takes a message only when it is idle and
+/// says so itself.
 priv fn Route.accepts(r: Route, status: Status) -> bool {
     match r {
         .DraftOnly => false,
         .Herdr => status is .Idle | .Done | .Working,
         .ClaudeInbox | .AntigravityQueue => status != .Unknown,
-        .ClaudeNewChat => true,
+        .CodexQueue | .ClaudeNewChat => true,
     }
 }
 
@@ -117,7 +118,7 @@ priv fn Pane.same_place(a: Pane, b: Pane) -> bool { a.socket == b.socket && a.ep
 @derive(Eq) pub struct Inbox { entry: str = "", socket: str = "" }
 
 /// Where a session outside Herdr runs.
-@derive(Eq) pub enum Host { Terminal, Tmux(str), Background, App }
+@derive(Eq) pub enum Host { Terminal, Tmux(str), Background, App, Daemon }
 
 /// A running agent session, wherever it runs.
 @derive(Eq) pub struct Target {
@@ -138,6 +139,8 @@ priv fn Pane.same_place(a: Pane, b: Pane) -> bool { a.socket == b.socket && a.ep
     inbox: Option<Inbox> = .None,
     /// The file whose lock an Antigravity session holds while it lives.
     presence: str = "",
+    /// The file whose lock the process that runs a Codex thread holds.
+    lock: str = "",
     host: Host = .Terminal,
     /// A new chat in the Claude desktop app rather than a running session.
     new_chat: bool = false,
@@ -153,6 +156,7 @@ priv fn Pane.same_place(a: Pane, b: Pane) -> bool { a.socket == b.socket && a.ep
 pub fn Target.route(t: Target) -> Route {
     if t.guarded() { return .Herdr }
     if t.inbox.is_some() && t.kind.runs_claude_code() { return .ClaudeInbox }
+    if !t.lock.is_empty() && t.kind is .CodexCli | .CodexDesktop { return .CodexQueue }
     if !t.presence.is_empty() && t.kind is .Antigravity { return .AntigravityQueue }
     if t.new_chat && t.kind is .ClaudeDesktop { return .ClaudeNewChat }
     .DraftOnly
@@ -173,6 +177,7 @@ pub fn Target.hint(t: Target) -> Option<str> {
         .Herdr => .None,
         .ClaudeInbox if blocked => .Some("Waits behind its prompt, as a message from another Claude session"),
         .ClaudeInbox => .Some("Arrives as a message from another Claude session"),
+        .CodexQueue => .Some("Sends if the thread is idle; otherwise your draft is kept"),
         .ClaudeNewChat => .Some("Opens Claude with it in a new chat; you send it there"),
         .AntigravityQueue if blocked => .Some("Waits behind its prompt, as a message in Antigravity's queue"),
         .AntigravityQueue => .Some("Arrives as a message in Antigravity's queue"),
@@ -187,9 +192,11 @@ fn Target.guarded(t: Target) -> bool { if t.herdr is .Some(pane) { !pane.guard.i
 
 /// True when both are the same running session, whichever way reaches it now. Its product, session
 /// ID and process decide, so a restarted session or a new one in the same pane never takes over a
-/// choice. Without session IDs Herdr decides: by its guard, else by the pane.
+/// choice. The new Herdr does not tell sessions apart inside one agent, so there its guard, which is the running agent,
+/// keeps the choice. Without session IDs Herdr decides: by its guard, else by the pane.
 pub fn Target.same_instance(a: Target, b: Target) -> bool {
     if a.new_chat || b.new_chat { return a.new_chat == b.new_chat && a.kind == b.kind }
+    if a.same_agent_in_core(b) { return true }
     if !a.session_id.is_empty() && !b.session_id.is_empty() {
         let same_start = a.started.is_empty() || b.started.is_empty() || a.started == b.started
         return a.kind == b.kind && a.session_id == b.session_id && a.pid == b.pid && same_start
@@ -198,6 +205,12 @@ pub fn Target.same_instance(a: Target, b: Target) -> bool {
     let .Some(right) = b.herdr else { return false }
     if !left.same_place(right) || left.guard != right.guard { return false }
     a.guarded() || (a.session_id.is_empty() && b.session_id.is_empty())
+}
+
+priv fn Target.same_agent_in_core(a: Target, b: Target) -> bool {
+    let .Some(left) = a.herdr else { return false }
+    let .Some(right) = b.herdr else { return false }
+    a.kind == b.kind && left.epoch.starts_with("core:") && left.same_place(right) && !left.guard.is_empty() && left.guard == right.guard
 }
 
 /// The name a person recognizes: the session's title, else its handle.
@@ -218,12 +231,12 @@ pub fn Target.machine(t: Target) -> str { if t.herdr is .Some(pane) { pane.addre
 pub fn Target.place(t: Target) -> str {
     if t.herdr is .Some(pane) { return "Herdr ${pane.id}" }
     if t.new_chat { return "app" }
-    match t.host { .Terminal => "terminal", .Tmux(pane) => "tmux $pane", .Background => "background", .App => "app" }
+    match t.host { .Terminal => "terminal", .Tmux(pane) => "tmux $pane", .Background => "background", .App => "app", .Daemon => "Codex daemon" }
 }
 
 /// Where to look after a delivery that could not be confirmed.
 fn Target.place_to_check(t: Target) -> str {
-    match t.route() { .Herdr => "Herdr", .ClaudeNewChat => "Claude", _ => "the session" }
+    match t.route() { .Herdr => "Herdr", .CodexQueue => "the Codex thread", .ClaudeNewChat => "Claude", _ => "the session" }
 }
 
 /// The folder's own name.

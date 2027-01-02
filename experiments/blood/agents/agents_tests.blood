@@ -56,6 +56,19 @@ priv fn places(root: str) -> Places {
     }
 }
 
+/// A look around and a send with a Codex server of their own.
+priv fn Finder.look(mut f: Finder) -> Found needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let codex = Codex.new()
+    defer codex.close()
+    f.discover(codex, never())
+}
+
+priv fn Finder.post(f: Finder, target: Target, text: str, stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)) -> Sent needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let codex = Codex.new()
+    defer codex.close()
+    f.send(codex, target, text, stop)
+}
+
 priv fn never() -> std.sync.Atomic<bool> { std.sync.Atomic.new(false) }
 
 priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
@@ -89,7 +102,7 @@ test "the new Herdr's agents are listed with their machine, state and last messa
         let peer = Peer.start(["herdr", "$root/runtime/herdr-core/default.sock", "{\"server.status\":[$STATUS],\"terminal.list\":[$TERMINALS]}"])?
         defer peer.stop()
         let finder = Finder.new(places(root), "")
-        let found = finder.discover(never())
+        let found = finder.look()
         assert found.herdr && found.guarded && found.machine == "this-box" && found.errors.is_empty()
         assert found.summary() == "Local agents · press to start and again to stop and deliver"
         assert found.targets.len() == 3
@@ -112,7 +125,7 @@ fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
     let peer = Peer.start(["herdr", socket.clone(), "{\"terminal.get\":[$get],\"terminal.send\":[$sent]}"])?
     defer peer.stop()
     let target = Target { kind: .ClaudeCode, name: "Chief", status: .Idle, herdr: .Some(Pane { socket, epoch: "core:fixture", id: "t1", guard: "core:1000:70" }) }
-    let result = Finder.new(places(folder), "").send(target, "spusť testy", never())
+    let result = Finder.new(places(folder), "").post(target, "spusť testy")
     let received: u64 = 0
     while !peer.quiet() {
         let message = peer.message()?
@@ -163,13 +176,13 @@ test "the old Herdr sends only to the sessions it guards" {
         let peer = Peer.start(["herdr", "$root/config/herdr/herdr.sock", answers])?
         defer peer.stop()
         let finder = Finder.new(places(root), "")
-        let found = finder.discover(never())
+        let found = finder.look()
         assert found.targets.len() == 2 && found.targets[0].draft_only() && found.targets[0].name == "w1:p1" && found.targets[0].title == ""
         let codex = found.targets[1].clone()
         assert codex.title == "Fix the build" && codex.status == .Idle && codex.can_receive() && codex.session_id == "thread-1"
         for _ in 0..2 { let _ = peer.message()? }
         // The answer is lost, so only the receipt is asked for; the prompt is never repeated.
-        let sent = finder.send(codex, "spusť testy", never())
+        let sent = finder.post(codex, "spusť testy")
         assert sent.outcome == .Accepted
         let prompt = peer.message()?
         assert field(prompt, "method") == "agent.prompt_guarded" && field(prompt, "params.guard") == GUARD && field(prompt, "params.target") == "w1:p2"
@@ -186,14 +199,14 @@ test "a Herdr without guards is shown but cannot send" {
         let peer = Peer.start(["herdr", "$root/chosen.sock", answers])?
         defer peer.stop()
         let finder = Finder.new(places(root), "$root/chosen.sock")
-        let found = finder.discover(never())
+        let found = finder.look()
         assert found.targets.len() == 2 && !found.guarded
         assert found.summary() == "Herdr needs the guarded prompt integration. Sending is unavailable."
         let elsewhere = Finder.new(places(root), "$root/absent.sock")
-        let nothing = elsewhere.discover(never())
+        let nothing = elsewhere.look()
         assert nothing.targets.is_empty() && nothing.summary() == NOT_OURS
         let anywhere = Finder.new(places(root), "")
-        assert anywhere.discover(never()).summary().starts_with("No sessions found.")
+        assert anywhere.look().summary().starts_with("No sessions found.")
     }
 }
 
@@ -215,7 +228,7 @@ fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad } {
     assert target.title == "Synthetic notes" && target.name == "notes-3f" && target.route() == .ClaudeInbox && target.active_ms > 0
     if !session.is_empty() { target.session_id = session.clone() }
     if !started.is_empty() { target.started = started.clone() }
-    let sent = Finder.new(places(root), "").send(target, "spusť testy", never())
+    let sent = Finder.new(places(root), "").post(target, "spusť testy")
     if sent.watch is .Some(w) {
         let watch = w.clone()
         let taken = false
@@ -341,13 +354,13 @@ test "an Antigravity session takes a message from its folder" {
         bsqlite.Database.close(move db)
         assert made.is_ok() && filled.is_ok()
         let finder = Finder.new(places(root), "")
-        let found = finder.discover(never())
+        let found = finder.look()
         assert found.targets.len() == 1
         let target = found.targets[0].clone()
         assert target.title == "Add support" && target.status == .Working && target.project == "/synthetic/my app" && target.can_receive()
         assert finder.titles.of(.Antigravity, id) == "Add support"
-        assert finder.send(Target { started: "1", ..target.clone() }, "spusť testy", never()).outcome == .Rejected
-        let sent = finder.send(target, "spusť testy", never())
+        assert finder.post(Target { started: "1", ..target.clone() }, "spusť testy").outcome == .Rejected
+        let sent = finder.post(target, "spusť testy")
         assert sent.outcome == .Accepted && sent.history == "queued"
         let message = peer.message()?
         assert field(message, "content") == "spusť testy" && field(message, "recipient") == id && field(message, "sender") == "mluva"
@@ -369,9 +382,9 @@ test "a new Claude chat is opened once by link, and refused when it would be cut
         assert send_new_chat([opener(log, 3)], "x") == .Unconfirmed
         assert send_new_chat([["absent-program"]], "x") == .Rejected
         let finder = Finder.new(places(folder.path()), "")
-        assert finder.send(new_chat(), "a".repeat(14_337), never()).message.starts_with("Message is too long.")
-        assert finder.send(new_chat(), "  ", never()).message == "No words recognized. Nothing was sent."
-        assert finder.send(new_chat(), "x", std.sync.Atomic.new(true)).message == "Cancelled. Nothing was sent."
+        assert finder.post(new_chat(), "a".repeat(14_337)).message.starts_with("Message is too long.")
+        assert finder.post(new_chat(), "  ").message == "No words recognized. Nothing was sent."
+        assert finder.post(new_chat(), "x", std.sync.Atomic.new(true)).message == "Cancelled. Nothing was sent."
     }
 }
 
@@ -385,4 +398,108 @@ test "places follow the environment and skip an account switcher's private folde
     assert Places.from_environ(environ).claude == "/other"
     let locks = "1: POSIX  ADVISORY  WRITE 5 00:2a:9 0 EOF\n2: FLOCK  ADVISORY  WRITE 4242 00:2a:917 0 EOF\n3: FLOCK  ADVISORY  READ 7 00:2a:918 0 EOF\n"
     assert parse_locks(locks) == [(917, 4242)]
+}
+
+priv const THREAD: str = "01900000-0000-7000-8000-00000000a001"
+
+/// Places where a stand-in answers to `codex app-server --listen unix://SOCKET`, started by a launcher as npm's is.
+priv fn codex_places(root: str) -> Places needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound, std.sys.Nonzero } {
+    std.sys.Fs.create_dir_mode("$root/runtime", 0o700)?
+    write("$root/bin/codex", "#!/bin/sh\necho $$$$ >> $root/started\npython3 ${stand_in()?} codex-server \"$${3#unix://}\" \"$$CODEX_HOME\" >> $root/asked &\necho $$! >> $root/below\nwait\n")?
+    let allow = std.sys.command("chmod")
+    allow.args = ["755", "$root/bin/codex"]
+    let _ = std.sys.Process.run(allow)?
+    let usual = places(root)
+    usual.path = "/absent:$root/bin"
+    usual
+}
+
+test "a Codex thread in a terminal is read and sent to through a server of Mluva's own" {
+    if !(std.os.target() is .Linux) { std.test.skip("processes and locks are read from /proc"); return }
+    provide { std.sys.Host, std.os.Libc } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let root = folder.path().clone()
+        let at = codex_places(root)?
+        let codex = Codex.new()
+        defer codex.close()
+        let finder = Finder.new(at, "")
+        // Nothing runs Codex, so nothing is started.
+        assert finder.discover(codex, never()).targets.is_empty() && !there("$root/started")
+        let peer = Peer.start(["codex", "$root/codex", "idle"])?
+        defer peer.stop()
+        write("$root/codex/session_index.jsonl", "{\"id\":\"$THREAD\",\"thread_name\":\"Mend the build\"}\n")?
+        let found = finder.discover(codex, never())
+        assert found.targets.len() == 1
+        let t = found.targets[0].clone()
+        assert t.kind == .CodexCli && t.name == "codex-0000a001" && t.title == "Mend the build" && t.project == "/synthetic/project" && t.status == .Idle
+        assert t.route() is .CodexQueue && t.delivery() is .Send && t.can_receive() && t.place() == "terminal"
+        let asked = std.sys.Fs.read_text("$root/asked")?.len()
+        // Known threads need no server, and their state is not known without the daemon.
+        assert finder.discover(codex, never()).targets[0].status == .Unknown
+        assert std.sys.Fs.read_text("$root/asked")?.len() == asked
+        let sent = finder.send(codex, t, "spusť testy", never())
+        assert sent.outcome == .Accepted && sent.history == "sent" && sent.message == "Sent to Mend the build · agent completion is separate"
+        let text = std.sys.Fs.read_text("$root/asked")?
+        assert text.split("spusť testy").len() == 2 && !text.contains("\"id\": 0") && !text.contains("\"id\":0")
+        assert std.sys.Fs.read_text("$root/started")?.lines().len() == 1
+        assert finder.send(codex, Target { pid: t.pid + 1, ..t.clone() }, "x", never()).outcome == .Rejected
+        let below = std.num.parse_u64(std.sys.Fs.read_text("$root/below")?.trim()) catch { _ => 0 }
+        assert below > 0 && !process_start(below).is_empty()
+        codex.helper.with { mut h => h.stop() }
+        std.sys.Clock.sleep(std.time.millis(300))
+        assert (process_fields(below).get_cloned(0) ?? "Z") == "Z"
+    }
+}
+
+test "a Codex message is taken back when the thread is busy, and never doubled when an answer is lost" {
+    if !(std.os.target() is .Linux) { std.test.skip("processes and locks are read from /proc"); return }
+    for (mode, wanted) in [("busy", Outcome.Busy), ("taken", Outcome.Accepted), ("old", Outcome.Rejected), ("lost", Outcome.Accepted)] {
+        provide { std.sys.Host, std.os.Libc } {
+            let folder = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close(move folder)?
+            let root = folder.path().clone()
+            let at = codex_places(root)?
+            let codex = Codex.new()
+            defer codex.close()
+            let peer = Peer.start(["codex", "$root/codex", mode.clone()])?
+            defer peer.stop()
+            let finder = Finder.new(at, "")
+            let t = finder.discover(codex, never()).targets[0].clone()
+            let outcome = send_codex(codex, at, t, "spusť testy", never(), Patience { near_ms: 600, far_ms: 600 })
+            assert outcome == wanted
+            assert std.sys.Fs.read_text("$root/asked")?.split("thread/queue/add").len() == if mode == "old" { 1 } else { 2 }
+            // Nothing is left behind that could run later.
+            assert std.sys.Fs.read_text("$root/codex/synthetic-store.json")?.contains("\"queue\": []")
+        }
+    }
+    assert sent_sentence(Target { name: "codex-1" }, .Busy) == "codex-1 was busy or not open, so nothing was sent. Your draft is here; send it when the session is idle."
+}
+
+test "the Codex daemon says what its threads are doing" {
+    if !(std.os.target() is .Linux) { std.test.skip("processes and locks are read from /proc"); return }
+    provide { std.sys.Host, std.os.Libc } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let root = folder.path().clone()
+        let at = codex_places(root)?
+        let codex = Codex.new()
+        defer codex.close()
+        let peer = Peer.start(["codex", "$root/codex", "daemon", "asks"])?
+        defer peer.stop()
+        let finder = Finder.new(at, "")
+        for _ in 0..2u64 {
+            let t = finder.discover(codex, never()).targets[0].clone()
+            assert t.status == .Blocked && t.place() == "Codex daemon" && t.can_receive()
+        }
+        assert !there("$root/started")
+    }
+}
+
+test "a thread that Herdr shows keeps its pane and gains Codex's queue" {
+    let pane = Target { kind: .CodexCli, name: "two", session_id: THREAD.clone(), status: .Working, project: "/here", herdr: .Some(Pane { socket: "/s", epoch: "e", id: "p1" }) }
+    let list: Vec<Target> = [pane]
+    merge_codex(mut list, [Target { kind: .CodexCli, name: "codex-0000a001", title: "Fix", session_id: THREAD.clone(), pid: 9, started: "1", lock: "/l" }])
+    assert list.len() == 1 && list[0].name == "two" && list[0].title == "Fix" && list[0].status == .Working && list[0].project == "/here"
+    assert list[0].route() is .CodexQueue && list[0].herdr.is_some()
 }

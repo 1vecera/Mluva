@@ -8,11 +8,13 @@ namespace agents
     home: str = "", config_home: str = "", data_home: str = "", runtime: str = "",
     /// `HC_SOCKET`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `ANTIGRAVITY_APP_DATA_DIR`, empty when unset.
     herdr_socket: str = "", claude: str = "", codex: str = "", antigravity: str = "",
+    /// Where programs are looked for.
+    path: str = "",
 }
 
 /// The names `Places.from_environ` reads.
-pub const ENVIRONMENT: [str; 8] = [
-    "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "HC_SOCKET", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTIGRAVITY_APP_DATA_DIR",
+pub const ENVIRONMENT: [str; 9] = [
+    "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "HC_SOCKET", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTIGRAVITY_APP_DATA_DIR", "PATH",
 ]
 
 /// Builds the places from environment values, with the usual folder for each one that is unset.
@@ -25,7 +27,7 @@ pub fn Places.from_environ(environ: Map<str, str>) -> Places {
         home: home.clone(), config_home: given(environ, "XDG_CONFIG_HOME", "$home/.config"), data_home: given(environ, "XDG_DATA_HOME", "$home/.local/share"),
         runtime: given(environ, "XDG_RUNTIME_DIR", "/run/user/${user()}"), herdr_socket: given(environ, "HC_SOCKET", ""),
         claude: if own_claude { claude } else { "$home/.claude" }, codex: given(environ, "CODEX_HOME", "$home/.codex"),
-        antigravity: given(environ, "ANTIGRAVITY_APP_DATA_DIR", "$home/.gemini/antigravity-cli"),
+        antigravity: given(environ, "ANTIGRAVITY_APP_DATA_DIR", "$home/.gemini/antigravity-cli"), path: given(environ, "PATH", ""),
     }
 }
 

@@ -10,8 +10,8 @@ priv const MAX_AGENTS: u64 = 128
 priv struct Listing { targets: Vec<Target>, guarded: bool, machine: str }
 
 /// How a message fared. `Taken` means the agent already took it into a turn, `Held` that the session
-/// waits for the person to approve it, `Unconfirmed` that it may or may not have arrived.
-@derive(Copy, Eq) pub enum Outcome { Accepted, Taken, Held, Rejected, Unconfirmed }
+/// waits for the person to approve it, `Busy` that it was taken back because the agent was not free, `Unconfirmed` that it may or may not have arrived.
+@derive(Copy, Eq) pub enum Outcome { Accepted, Taken, Held, Busy, Rejected, Unconfirmed }
 
 /// Every socket a Herdr server of this account may answer at, or only the `chosen` one.
 priv fn herdr_sockets(places: Places, chosen: str) -> Vec<str> needs { std.sys.Fs } {

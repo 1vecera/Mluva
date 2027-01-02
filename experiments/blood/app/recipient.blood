@@ -22,6 +22,7 @@ Shortcuts and the speech provider are unchanged. Incognito selections are not sa
 /// What the running app is asked. `Choose` carries a session as it is saved.
 priv const TELL: str = "agents tell"
 priv const CHOOSE: str = "agents choose "
+priv const SWITCH: str = "agents switch"
 priv const CLEAR: str = "agents clear"
 priv const RECORD: str = "agents record"
 
@@ -102,7 +103,10 @@ priv fn ask(word: str) -> std.json.Value needs { std.sys.Env, std.os.Libc } fail
 priv fn discover(places: agents.Places, socket: str) -> agents.Found needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let finder = agents.Finder.new(places, socket)
     let never = std.sync.Atomic.new(false)
-    finder.discover(never)
+    let codex = agents.Codex.new()
+    let found = finder.discover(codex, never)
+    agents.Codex.close(move codex)
+    found
 }
 
 priv fn list(items: [std.json.Value]) -> std.json.Value {
@@ -139,6 +143,8 @@ priv fn answer(r: Request, places: agents.Places) -> std.json.Value needs { std.
             o.push("errors", errors(found))
         }
         .Select { query, socket } => {
+            // The wish to switch stops a message that waits, before the search takes its time.
+            let _ = ask(SWITCH)?
             let found = discover(places, if socket.is_empty() { text(state, "socket") } else { socket })
             let t = pick(found.targets, query)?
             let _ = ask("$CHOOSE${t.saved()}")?
@@ -194,7 +200,7 @@ pub fn obey(mut s: mluva.agent.State, word: str, incognito: bool) -> str {
     let trouble = ""
     if word.starts_with(CHOOSE) {
         if agents.Target.from_saved(word[CHOOSE.len()..]) is .Some(t) { s.choose(.Some(t.clone())) } else { trouble = "Mluva could not read that recipient." }
-    } else if word == CLEAR { s.choose(.None) } else if word == RECORD {
+    } else if word == SWITCH { s.switching() } else if word == CLEAR { s.choose(.None) } else if word == RECORD {
         // A second one ends the recording, like the key.
         if s.busy && !(s.attempt.phase is .Recording) { trouble = "Capture is not ready. Check Mluva's speech settings or finish active work." }
         else if s.record() is .Some(why) { trouble = why }
