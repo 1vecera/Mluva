@@ -28,6 +28,8 @@ pub struct OwnWords {
     pub replacements: Vec<words.DictionaryReplacement> = []
     pub snippets: Vec<words.Snippet> = []
     pub suggestions: Vec<words.VocabularySuggestion> = []
+    /// Why the saved file cannot be read, or "".
+    pub trouble: str = ""
 }
 
 /// A saved conversation with the text the user works on.
@@ -71,9 +73,9 @@ pub enum Ask {
     ExportTimings
     Configure(store.Config)
     OwnWords
-    AddReplacement { spoken: str, written: str }
+    AddReplacement { spoken: str, written: str, application: Option<str>, fixed: bool, suggested: bool }
     DropReplacement(str)
-    AddSnippet { trigger: str, expansion: str }
+    AddSnippet { trigger: str, expansion: str, typed: Option<str>, application: Option<str> }
     DropSnippet(str)
     DropSuggestion(str)
 }
@@ -102,6 +104,8 @@ pub enum News {
     /// The kept sound of a recording, for the recorder to recognise again.
     Retry { id: str, file: str }
     OwnWords(OwnWords)
+    /// A new word or snippet was taken, so its form can be emptied.
+    WordKept { snippet: bool }
 }
 
 /// What the desk holds open while it works.
@@ -207,6 +211,7 @@ priv fn Desk.tell_words(mut d: Desk, news: std.sync.Channel<News>) needs { std.s
     let _ = news.send(.OwnWords(OwnWords {
         replacements: known.dictionary.clone(), snippets: known.snippets.clone()
         suggestions: words.suggestions(corrected, known.dictionary, known.dismissed)
+        trouble: if d.words.persistence_error is .Some(why) { why.clone() } else { "" }
     }))
 }
 
@@ -581,31 +586,38 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
             let _ = news.send(.Said("Exported to $file"))
         }
         .OwnWords => d.tell_words(news)?
-        .AddReplacement { spoken, written } => {
-            let _ = d.words.save_dictionary_replacement(spoken, written, .None, .Fixed) catch {
-                words.Error { message } => fail store.Error.Invalid { message: message.clone() }
+        .AddReplacement { spoken, written, application, fixed, suggested } => {
+            let _ = d.words.save_dictionary_replacement(spoken, written, application, if fixed { .Fixed } else { .MatchSpoken }) catch {
+                words.Error { message } => fail store.Error.Invalid { message: "Dictionary entry could not be saved: $message" }
                 std.os.Errno { .. } => fail store.Error.Io { message: "The system gave no random numbers" }
             }
             d.tell_words(news)?
+            if !suggested { let _ = news.send(.WordKept { snippet: false }) }
+            let _ = news.send(.Said(if suggested { "Reviewed vocabulary suggestion added locally." } else { "Dictionary entry saved locally." }))
         }
         .DropReplacement(id) => {
             d.words.delete_dictionary_replacement(id) catch { e => fail words_error(e) }
             d.tell_words(news)?
+            let _ = news.send(.Said("Dictionary entry deleted."))
         }
-        .AddSnippet { trigger, expansion } => {
-            let _ = d.words.save_snippet(trigger, expansion, .None, .None) catch {
-                words.Error { message } => fail store.Error.Invalid { message: message.clone() }
+        .AddSnippet { trigger, expansion, typed, application } => {
+            let _ = d.words.save_snippet(trigger, expansion, typed, application) catch {
+                words.Error { message } => fail store.Error.Invalid { message: "Snippet could not be saved: $message" }
                 std.os.Errno { .. } => fail store.Error.Io { message: "The system gave no random numbers" }
             }
             d.tell_words(news)?
+            let _ = news.send(.WordKept { snippet: true })
+            let _ = news.send(.Said("Snippet saved locally."))
         }
         .DropSnippet(id) => {
             d.words.delete_snippet(id) catch { e => fail words_error(e) }
             d.tell_words(news)?
+            let _ = news.send(.Said("Snippet deleted."))
         }
         .DropSuggestion(id) => {
             d.words.dismiss_vocabulary_suggestion(id) catch { e => fail words_error(e) }
             d.tell_words(news)?
+            let _ = news.send(.Said("Vocabulary suggestion dismissed."))
         }
         .Configure(next) => {
             let kept: Result<(), store.Error> = try {

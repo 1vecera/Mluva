@@ -106,11 +106,4 @@ priv fn worker_library(data: str, device: str) -> str {
     if device == "cuda" { "$data/gpu-runtime/lib/libonnxruntime.so.1.26.0" } else { "$data/onnx-runtime/cpu/lib/libonnxruntime.so.1.30.0" }
 }
 
-/// What the present app writes once its GPU libraries for the worker are complete.
-priv const GPU_LIBRARY_STAMP: str = "9855f15fcc043ddf71fb9d7e4a9883a7f1fabc6ec57d08dab7b908687b117fdd"
-
-priv fn gpu_library_ready(data: str) -> bool needs { std.sys.Fs } {
-    stamp("$data/gpu-runtime/.native-ready") == GPU_LIBRARY_STAMP
-}
-
 priv fn failure(message: str) -> speech.Error { speech.Error { message: message.clone() } }

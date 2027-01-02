@@ -181,6 +181,13 @@ pub fn choice<Msg>(mut v: ui.View<Msg>, l: Look, key: str, label: str, names: [s
     }
 }
 
+/// A button as wide as its place, for tables of choices.
+pub fn wide_button<Msg>(mut v: ui.View<Msg>, l: Look, key: str, label: str, on: bool, move msg: Msg) {
+    let st = v.style(button_style(l, .Plain, on))
+    v.button_box(key, label, .Fill, .Fixed(30.0), st, move msg)
+    v.describe_radio(on)
+}
+
 /// Choices too many or too long for one line: one row each.
 pub fn choice_list<Msg>(mut v: ui.View<Msg>, l: Look, key: str, names: [str], details: [str], chosen: Option<u64>, pick: u64 -> Msg) {
     v.col(key, ui.Box { gap: 4.0 }) { mut v =>

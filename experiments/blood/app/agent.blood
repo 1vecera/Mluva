@@ -43,7 +43,7 @@ pub struct Settings {
 }
 
 /// Work for the couriers, who may wait on other programs.
-pub enum Job { Look { socket: str }, Send { id: str, target: agents.Target, text: str, history: str }, Speak { text: str, voice: str }, SaveKey { provider: str, key: str }, Devices }
+pub enum Job { Look { socket: str }, Send { id: str, target: agents.Target, text: str, history: str }, Speak { text: str, voice: str }, SaveKey { provider: str, key: str }, Devices { told: bool }, Models { place: str, address: str, variable: str, chosen: Option<str> } }
 
 pub enum Word {
     Found(agents.Found)
@@ -52,7 +52,12 @@ pub enum Word {
     /// A spoken status did not come out.
     Mute(str)
     Said(str)
-    Devices(desktop.Devices)
+    /// What is plugged in, or why nobody could look; `told` when the person asked.
+    Devices { found: Option<desktop.Devices>, trouble: str, told: bool }
+    /// What the keyring said to a new key, "" when it took it.
+    KeyKept(str)
+    /// The models of the person's own server, `.None` when it did not answer.
+    Served { place: str, found: Option<Vec<speech.Model>> }
 }
 
 pub enum Msg {
@@ -312,7 +317,7 @@ pub fn State.hear(mut s: State, move w: Word) {
         }
         .Mute(why) => s.reply = why
         // For the window, which takes them before they come here.
-        .Said(_) | .Devices(_) => ()
+        .Said(_) | .Devices { .. } | .KeyKept(_) | .Served { .. } => ()
     }
 }
 
@@ -591,11 +596,18 @@ needs { speech.Socket, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, s
                 }
             }
             .SaveKey { provider, key } => {
-                let _ = words.send(.Said(match try speech.save_key(provider, key) { .Ok(_) => "Key saved. You can continue.", .Err(e) => e.message.clone() }))
+                let kept = try speech.save_key(provider, key)
+                // The next recording uses the key as soon as the keyring has it.
+                if kept is .Ok(_) { keys.with { mut k => k.remember(provider, key) } }
+                let _ = words.send(.KeyKept(if kept is .Err(e) { e.message.clone() } else { "" }))
             }
-            .Devices => match try session.devices() {
-                .Ok(list) => { let _ = words.send(.Devices(list)) }
-                .Err(e) => { let _ = words.send(.Said(e.message.clone())) }
+            .Devices { told } => match try session.devices() {
+                .Ok(list) => { let _ = words.send(.Devices { found: .Some(list), trouble: "", told }) }
+                .Err(e) => { let _ = words.send(.Devices { found: .None, trouble: e.message.clone(), told }) }
+            }
+            .Models { place, address, variable, chosen } => {
+                let key = keys.with { mut k => k.for_server(variable).ok() ?? "" }
+                let _ = words.send(.Served { place, found: (try speech.server_models(address, key, chosen)).ok() })
             }
             .Speak { text, voice } => {
                 let key = keys.with { mut k => k.for_provider("elevenlabs") }

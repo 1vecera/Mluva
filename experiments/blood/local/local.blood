@@ -53,7 +53,9 @@ pub fn state(o: Options, loading: std.sync.Atomic<bool>) -> State needs { std.sy
     let runtime = if o.model == QWEN {
         runtime_ready(o.data, o.device)
     } else if o.device == "cuda" {
-        gpu_library_ready(o.data)
+        onnx_ready(o.data, "cuda")
+    } else if o.library.is_empty() {
+        onnx_ready(o.data, "cpu")
     } else {
         (try std.sys.Fs.exists(library(o))).ok() ?? false
     }

@@ -65,6 +65,8 @@ pub struct State {
     pub focus: Option<ui.Id> = .None
     pub command_query: str = ""
     pub command_at: u64 = 0
+    /// The command that the list was scrolled for last.
+    command_seen: u64 = 0
     pub rows: Vec<mluva.desk.Row> = []
     pub more: bool = false
     pub limit: i64 = 80
@@ -111,13 +113,15 @@ pub fn State.hear(mut s: State, move n: mluva.desk.News) {
         .Dropped => s.agent.abandon(.Interrupted)
         .Changed => { s.refresh(); s.settings.account.look() }
         .Configured(c) => {
-            if s.settings.unsaved == 0 { s.settings.config = move c }
+            let said = s.settings.configured(c)
+            if !said.is_empty() { s.say(said) }
             s.refresh()
         }
         .Targets(rows) => if s.workspace.merging is .Some(_) { s.workspace.targets = move rows }
         .Details(d) => s.history.show(move d)
         .Retry { id, file } => s.asks.push(.Retry { id, file })
         .OwnWords(w) => s.settings.words = move w
+        .WordKept { snippet } => s.settings.word_kept(snippet)
         .Said(what) => s.say(what)
         .Trouble(what) => s.warn(what)
         .Phoned { .. } | .PhoneRows(_) => ()
@@ -160,11 +164,19 @@ fn command(s: State, i: u64) -> Command {
         4 => Command { title: "Toggle history sidebar", words: "navigation show hide", keys: "Ctrl B", icon: mluva.icon.SIDEBAR }
         5 => Command { title: "Meeting recording", words: "capture microphone computer sound speakers", keys: "", icon: mluva.icon.PEOPLE }
         6 => Command { title: "Settings", words: "speech models appearance preferences", keys: "Ctrl ,", icon: mluva.icon.SETTINGS }
-        _ => Command { title: "Workspace", words: "home conversation", keys: "", icon: mluva.icon.HOME }
+        7 => Command { title: "Workspace", words: "home conversation", keys: "", icon: mluva.icon.HOME }
+        _ => {
+            let quick = mluva.settings.QUICK
+            let n = i - COMMANDS
+            if n < quick.len() { return Command { title: "Settings · ${quick[n]}", words: "preferences configure", keys: "", icon: mluva.icon.SETTINGS } }
+            let places = s.settings.places()
+            let one = places[n - quick.len()]
+            Command { title: "Settings · ${one.title}", words: "preferences configure ${one.words}", keys: "", icon: mluva.icon.SETTINGS }
+        }
     }
 }
 
-fn run(i: u64) -> Msg {
+fn run(s: State, i: u64) -> Msg {
     match i {
         0 => .Record
         1 => .Copy
@@ -173,14 +185,15 @@ fn run(i: u64) -> Msg {
         4 => .Sidebar
         5 => .Show(.Meeting)
         6 => .Show(.Settings)
-        _ => .Show(.Workspace)
+        7 => .Show(.Workspace)
+        _ => .Settings(if i - COMMANDS < mluva.settings.QUICK.len() { mluva.settings.quick(s.settings, i - COMMANDS) } else { .Find(i - COMMANDS - mluva.settings.QUICK.len()) })
     }
 }
 
 /// The commands whose name or keywords hold every word typed.
 pub fn matching(s: State) -> Vec<u64> {
     let found: Vec<u64> = []
-    for i in 0..COMMANDS {
+    for i in 0..COMMANDS + mluva.settings.QUICK.len() + s.settings.places().len() {
         let c = command(s, i)
         let hay = "${c.title} ${c.words}".lower()
         let all = true
@@ -247,19 +260,24 @@ priv fn dock(mut v: ui.View<Msg>, s: State) {
     }
 }
 
+/// The height of one command.
+pub const ROW: f32 = 32.0
+
 priv fn commands(mut v: ui.View<Msg>, s: State) {
     let l = s.look
     let found = matching(s)
     mluva.look.sheet(mut v, l, "commands", .Commands(false), .CommandStep(0)) { mut v =>
             mluva.look.field(mut v, l, "query", "Search commands", s.command_query, .Fill, { move t => .CommandQuery(move t) })
-            for n in 0..found.len() {
-                let c = command(s, found[n])
-                let row_st = v.style(ui.Style { bg: .Some(if n == s.command_at { l.wash(0.065) } else { ui.Color.clear() }), hover_bg: .Some(l.wash(0.065)), pad: ui.Insets.xy(10.0, 6.0), radius: mluva.look.RADIUS, ..ui.Style.plain() })
-                v.row_ix(found[n], ui.Box { style: row_st, gap: 10.0, align: .Center }) { mut v =>
-                    v.on_click(.CommandRun(.Some(n)))
-                    mluva.icon.draw(mut v, "icon", c.icon, 16.0, l.c.ink_secondary)
-                    mluva.look.text(mut v, l, "title", c.title, .Body)
-                    mluva.look.line(mut v, l, "keys", c.keys, .Small)
+            v.scroll("list", ui.Box { h: .Fixed(std.num.min(found.len(), 10).to_f32() * ROW) }) { mut v =>
+                for n in 0..found.len() {
+                    let c = command(s, found[n])
+                    let row_st = v.style(ui.Style { bg: .Some(if n == s.command_at { l.wash(0.065) } else { ui.Color.clear() }), hover_bg: .Some(l.wash(0.065)), pad: ui.Insets.xy(10.0, 0.0), radius: mluva.look.RADIUS, ..ui.Style.plain() })
+                    v.row_ix(found[n], ui.Box { style: row_st, h: .Fixed(ROW), gap: 10.0, align: .Center }) { mut v =>
+                        v.on_click(.CommandRun(.Some(n)))
+                        mluva.icon.draw(mut v, "icon", c.icon, 16.0, l.c.ink_secondary)
+                        mluva.look.clipped(mut v, l, "title", c.title, .Body)
+                        mluva.look.line(mut v, l, "keys", c.keys, .Small)
+                    }
                 }
             }
             if found.len() == 0 { mluva.look.text(mut v, l, "none", "No matching command", .Quiet) }
@@ -298,7 +316,7 @@ pub fn draw(mut v: ui.View<Msg>, s: State) {
             v.row("body", ui.Box { h: .Fill }) { mut v =>
                 if s.sidebar { sidebar(mut v, s) }
                 v.col("page", ui.Box.fill()) { mut v =>
-                    if !s.settings.config.welcome_completed {
+                    if !s.settings.config.welcome_completed || s.settings.again {
                         v.scope("welcome", .Settings) { mut v => mluva.settings.welcome(mut v, l, s.settings) }
                         return
                     }
@@ -325,6 +343,8 @@ pub fn update(mut s: State, move m: Msg) {
         .Show(p) => {
             s.page = p
             s.commands_open = false
+            s.settings.again = false
+            if p is .Settings { s.settings.look(mut s.asks) }
         }
         .Sidebar => s.sidebar = !s.sidebar
         .Commands(open) => {
@@ -345,7 +365,7 @@ pub fn update(mut s: State, move m: Msg) {
             let found = matching(s)
             let i = at ?? s.command_at
             s.commands_open = false
-            if i < found.len() { update(mut s, run(found[i])) }
+            if i < found.len() { let what = run(s, found[i]); update(mut s, move what) }
         }
         .Record => s.asks.push(.Toggle)
         .New => {
@@ -371,11 +391,37 @@ pub fn update(mut s: State, move m: Msg) {
             other => mluva.history.update(mut s.history, move other, mut s.asks)
         }
         .Meeting(m) => mluva.meeting.update(mut s.meeting, move m)
-        .Escape => if !s.meeting.cancel() && s.live.phase is .Preparing | .Recording | .Processing { s.asks.push(.Agent(.Drop)) }
+        .Escape => {
+            if s.meeting.cancel() { return }
+            if s.live.phase is .Preparing | .Recording | .Processing { s.asks.push(.Agent(.Drop)) } else if s.page is .Settings { s.page = .Workspace }
+        }
         .Agent(m) => mluva.agent.update(mut s.agent, move m, s.workspace.editor.words())
         .Settings(m) => {
             if m is .Set(.Sidebar(on)) { s.sidebar = on }
+            if m is .Close { s.page = .Workspace }
+            if m is .Find(_) { update(mut s, .Show(.Settings)) }
+            if m is .Set(.RecordingKey(key)) {
+                let agent = s.agent.settings
+                let busy = !(s.live.phase is .Idle | .Failed)
+                if busy { s.say("Stop the active capture before changing the global recording key."); return }
+                if agent.enabled && (key == agent.agent_key || key == agent.draft_key) { s.say("Choose a different key: this key is already assigned to agent dictation or Keep draft."); return }
+            }
             mluva.settings.update(mut s.settings, move m, s.now_ns, mut s.asks)
         }
     }
+}
+
+/// Keeps the highlighted command in view while the arrow keys walk through a list longer than its place.
+pub fn tend<Win: std.Eq, M>(mut r: ui.app.Runner<Win, M>, win: Win, list: ui.Id, mut s: State) needs { ui.WindowHost, std.sys.Clock } {
+    if !s.commands_open || s.command_seen == s.command_at { return }
+    s.command_seen = s.command_at
+    let .Some(slot) = r.find_slot(win) else { return }
+    let .Some(w) = r.take_slot(slot) else { return }
+    if w.session.scene.rect_of(list) is .Some(view) {
+        let top = s.command_at.to_f32() * ROW - w.session.scene.scroll_of(list)
+        let by = if top < 0.0 { top } else { std.f32.max(0.0, top + ROW - view.h) }
+        let _ = w.session.scene.eph.scroll_by(list, by, std.f32.max(0.0, matching(s).len().to_f32() * ROW - view.h), std.sys.Clock.now())
+    }
+    r.restore_slot(slot, move w)
+    r.invalidate(win)
 }

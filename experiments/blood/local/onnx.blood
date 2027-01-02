@@ -1,0 +1,215 @@
+/// The ONNX libraries that run Whisper and Parakeet: pinned Python wheels, of which only the named native files are taken.
+namespace local
+
+/// One file of a wheel and where it goes below the runtime's folder.
+priv struct Member { member: str, path: str, size: u64, sha256: str }
+
+priv struct Wheel { address: str, size: u64, sha256: str, members: Vec<Member> }
+
+priv const PACKAGES: str = "https://files.pythonhosted.org/packages/"
+
+priv fn cpu_wheels() -> Vec<Wheel> {
+    [
+        Wheel {
+            address: "f1/38/8138eed225c5bc6ddfc05879ecac7dacc63c34b9b6f99be72839c1f6dc49/onnxruntime-1.30.0-cp314-cp314-manylinux_2_28_x86_64.whl"
+            size: 23_586_333, sha256: "8b611d24db2954545ce6bd9acd4670183cb368e4642450de7a9ab6474eb374ec"
+            members: [
+                Member { member: "onnxruntime/LICENSE", path: "notices/onnxruntime/LICENSE", size: 1_073, sha256: "2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c" },
+                Member { member: "onnxruntime/ThirdPartyNotices.txt", path: "notices/onnxruntime/ThirdPartyNotices.txt", size: 338_088, sha256: "143764b952fdb1a7c69ce653bfba74a7744d6a8a573bfb73e235fba356c83de3" },
+                Member { member: "onnxruntime/capi/libonnxruntime.so.1.30.0", path: "lib/libonnxruntime.so.1.30.0", size: 28_985_152, sha256: "c902c70b3003c0e99fada202f37478c515ae9bba7944c2b2abd0017bae0c82ed" },
+                Member { member: "onnxruntime/capi/libonnxruntime_providers_shared.so", path: "lib/libonnxruntime_providers_shared.so", size: 14_632, sha256: "086ec1d5388f64153d9c63470d126693db9a182c8ce236d3a1119068471b8a0d" },
+            ]
+        },
+    ]
+}
+
+priv fn gpu_wheels() -> Vec<Wheel> {
+    [
+        Wheel {
+            address: "fd/c8/aa2dc0e79bba577f37d5448bcb32fea79977e07506684d8138c19a0f1077/onnxruntime_gpu-1.26.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
+            size: 276_978_254, sha256: "9e6e4fb1ec9ae1cf456534d9115f106ab2a1ae96fa513b4ed0f4795302b4a2c6"
+            members: [
+                Member { member: "onnxruntime/LICENSE", path: "notices/onnxruntime-gpu/LICENSE", size: 1_073, sha256: "2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c" },
+                Member { member: "onnxruntime/ThirdPartyNotices.txt", path: "notices/onnxruntime-gpu/ThirdPartyNotices.txt", size: 325_054, sha256: "0e07b95f3a8d6230037707c5c4a2b554d12c4cb67369669ac255635528ffcee2" },
+                Member { member: "onnxruntime/capi/libonnxruntime.so.1.26.0", path: "lib/libonnxruntime.so.1.26.0", size: 23_101_400, sha256: "7fe6f3306ea455b3d1493ea8b95bf442b48a216e459c47564152e5f7d5ded2c6" },
+                Member { member: "onnxruntime/capi/libonnxruntime_providers_cuda.so", path: "lib/libonnxruntime_providers_cuda.so", size: 400_831_992, sha256: "b3d419caf0b6ecc3883d0f6d97190a325199fb72815e13c3d0668e590e2cc53f" },
+                Member { member: "onnxruntime/capi/libonnxruntime_providers_shared.so", path: "lib/libonnxruntime_providers_shared.so", size: 14_632, sha256: "086ec1d5388f64153d9c63470d126693db9a182c8ce236d3a1119068471b8a0d" },
+            ]
+        },
+        Wheel {
+            address: "cb/c0/0a517bfe63ccd3b92eb254d264e28fca3c7cab75d07daea315250fb1bf73/nvidia_cublas_cu12-12.9.2.10-py3-none-manylinux_2_27_x86_64.whl"
+            size: 581_240_110, sha256: "e4f53a8ca8c5d6e8c492d0d0a3d565ecb59a751b19cfdaa4f6da0ab2104c1702"
+            members: [
+                Member { member: "nvidia/cublas/lib/libcublas.so.12", path: "lib/libcublas.so.12", size: 105_140_976, sha256: "5757ab5839fb4f203ca47ecb336110d10f4a5606b1e097f195fbca89774569e2" },
+                Member { member: "nvidia/cublas/lib/libcublasLt.so.12", path: "lib/libcublasLt.so.12", size: 749_210_000, sha256: "2c9006a75c74b3bea2dc7ae2ec38ab038b0e45ea02cb4b717a915e8a5796acb1" },
+                Member { member: "nvidia/cublas/lib/libnvblas.so.12", path: "lib/libnvblas.so.12", size: 753_824, sha256: "188c9ff9a2814220ef99ae8d2ebc2b77614c1e5fb527f93bae66d011ad518fc8" },
+                Member { member: "nvidia_cublas_cu12-12.9.2.10.dist-info/licenses/License.txt", path: "notices/nvidia-cublas-cu12/License.txt", size: 59_262, sha256: "ad6f5853fba0ca0d159d0f58d49ae49830c2f8c93f7a92648b9ce90adb4c6ccd" },
+            ]
+        },
+        Wheel {
+            address: "b8/85/e4af82cc9202023862090bfca4ea827d533329e925c758f0cde964cb54b7/nvidia_cuda_nvrtc_cu12-12.9.86-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl"
+            size: 89_568_129, sha256: "210cf05005a447e29214e9ce50851e83fc5f4358df8b453155d5e1918094dcb4"
+            members: [
+                Member { member: "nvidia/cuda_nvrtc/lib/libnvrtc-builtins.alt.so.12.9", path: "lib/libnvrtc-builtins.alt.so.12.9", size: 7_169_992, sha256: "5246bbfb25da49f7107b6a3ae9bb337fb45bce0178f97a431ce8a88113b2283c" },
+                Member { member: "nvidia/cuda_nvrtc/lib/libnvrtc-builtins.so.12.9", path: "lib/libnvrtc-builtins.so.12.9", size: 7_202_760, sha256: "6507cf33450cfb22970c2c1e7aa8e7c0a33e39d864720277b05f61a92791e2e8" },
+                Member { member: "nvidia/cuda_nvrtc/lib/libnvrtc.alt.so.12", path: "lib/libnvrtc.alt.so.12", size: 106_723_760, sha256: "0da838ec1266d7d12409927a8b5f00aecea29bf97b359f4462877bf6ecb5997e" },
+                Member { member: "nvidia/cuda_nvrtc/lib/libnvrtc.so.12", path: "lib/libnvrtc.so.12", size: 106_244_480, sha256: "7c67c6b51ea0e0279634cebd676ff7efda1674806444520c84430ad5c35fe625" },
+                Member { member: "nvidia_cuda_nvrtc_cu12-12.9.86.dist-info/licenses/License.txt", path: "notices/nvidia-cuda-nvrtc-cu12/License.txt", size: 59_262, sha256: "ad6f5853fba0ca0d159d0f58d49ae49830c2f8c93f7a92648b9ce90adb4c6ccd" },
+            ]
+        },
+        Wheel {
+            address: "bc/46/a92db19b8309581092a3add7e6fceb4c301a3fd233969856a8cbf042cd3c/nvidia_cuda_runtime_cu12-12.9.79-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"
+            size: 3_493_179, sha256: "25bba2dfb01d48a9b59ca474a1ac43c6ebf7011f1b0b8cc44f54eb6ac48a96c3"
+            members: [
+                Member { member: "nvidia/cuda_runtime/lib/libcudart.so.12", path: "lib/libcudart.so.12", size: 741_088, sha256: "256e6409e4f06f618e1fb53d4844a6b81cdded1013afa8ade40c22f99eb133b7" },
+                Member { member: "nvidia_cuda_runtime_cu12-12.9.79.dist-info/licenses/License.txt", path: "notices/nvidia-cuda-runtime-cu12/License.txt", size: 59_262, sha256: "ad6f5853fba0ca0d159d0f58d49ae49830c2f8c93f7a92648b9ce90adb4c6ccd" },
+            ]
+        },
+        Wheel {
+            address: "74/27/450c690b2ed878fd323dce0fcc6ed1746013210bc9c395f30eaf6fb03b09/nvidia_cudnn_cu12-9.25.1.1-py3-none-manylinux_2_27_x86_64.whl"
+            size: 751_246_851, sha256: "515df94e4060bb58c88588e46fb39a5df310659d2d98733d1697ed667b4895d1"
+            members: [
+                Member { member: "nvidia/cudnn/lib/libcudnn.so.9", path: "lib/libcudnn.so.9", size: 129_240, sha256: "762d68d8f8e74230a1398b0e0919ef0ccfc5d1b268ca6671855ccb147f7a5028" },
+                Member { member: "nvidia/cudnn/lib/libcudnn_adv.so.9", path: "lib/libcudnn_adv.so.9", size: 272_749_720, sha256: "9bfe95c0be7181a7fd463a5ebd6f1bb94d6c7440f219dd9344d5d859833e900f" },
+                Member { member: "nvidia/cudnn/lib/libcudnn_cnn.so.9", path: "lib/libcudnn_cnn.so.9", size: 4_203_840, sha256: "50628884aa7f3837694d968f5dfbc0bb48548b516c8860cdcf06d41818d5e93a" },
+                Member { member: "nvidia/cudnn/lib/libcudnn_engines_precompiled.so.9", path: "lib/libcudnn_engines_precompiled.so.9", size: 576_741_624, sha256: "f697ce7f71143d106218c9e1dce238512be4874530bffdd84c68707e6bc82984" },
+                Member { member: "nvidia/cudnn/lib/libcudnn_engines_runtime_compiled.so.9", path: "lib/libcudnn_engines_runtime_compiled.so.9", size: 41_975_128, sha256: "1d6f5778f4b8f46549737763c3342139e3e3e9ac66aee3b387de60e91045bd4e" },
+                Member { member: "nvidia/cudnn/lib/libcudnn_engines_tensor_ir.so.9", path: "lib/libcudnn_engines_tensor_ir.so.9", size: 2_099_032, sha256: "2026f396d39218b1bebcfb0d1429b88ea0e080212d8c8db7a510cd3d4c30e070" },
+                Member { member: "nvidia/cudnn/lib/libcudnn_ext.so.9", path: "lib/libcudnn_ext.so.9", size: 2_109_544, sha256: "697dfdf8516864e68f900e83d7c725bacb1756ae64ad18e28d965e3db72d3cbc" },
+                Member { member: "nvidia/cudnn/lib/libcudnn_graph.so.9", path: "lib/libcudnn_graph.so.9", size: 115_558_928, sha256: "3e3bfe79f427166c97e4d5807be6a1f3e13a2455d6e79a6582764cd73e8009bd" },
+                Member { member: "nvidia/cudnn/lib/libcudnn_heuristic.so.9", path: "lib/libcudnn_heuristic.so.9", size: 60_822_200, sha256: "1cab6f11afe1ecab1daad9097b3f18f5d93b13c44f16090bd6adf200fc043055" },
+                Member { member: "nvidia/cudnn/lib/libcudnn_ops.so.9", path: "lib/libcudnn_ops.so.9", size: 106_964_632, sha256: "55a86983cb587e34e84c605ceed0f753cb52fed87f9a33387a9de804dab6eb9f" },
+                Member { member: "nvidia_cudnn_cu12-9.25.1.1.dist-info/licenses/License.txt", path: "notices/nvidia-cudnn-cu12/License.txt", size: 18_174, sha256: "49cf79bdb35734b52fe6203013b3bd759f81e998cd32aa2c65c51db9a88c61d2" },
+            ]
+        },
+        Wheel {
+            address: "95/f4/61e6996dd20481ee834f57a8e9dca28b1869366a135e0d42e2aa8493bdd4/nvidia_cufft_cu12-11.4.1.4-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"
+            size: 200_877_592, sha256: "c67884f2a7d276b4b80eb56a79322a95df592ae5e765cf1243693365ccab4e28"
+            members: [
+                Member { member: "nvidia/cufft/lib/libcufft.so.11", path: "lib/libcufft.so.11", size: 291_507_928, sha256: "e1d65ebd08895f9d9883f848f3974f89e0130416252477b18835ba7f15d159bc" },
+                Member { member: "nvidia/cufft/lib/libcufftw.so.11", path: "lib/libcufftw.so.11", size: 2_101_488, sha256: "09db2c93073d233f0bb1730dd10c4d3b5c4ec949da8e9e7db86d6ed97fcb6c3e" },
+                Member { member: "nvidia_cufft_cu12-11.4.1.4.dist-info/licenses/License.txt", path: "notices/nvidia-cufft-cu12/License.txt", size: 59_262, sha256: "ad6f5853fba0ca0d159d0f58d49ae49830c2f8c93f7a92648b9ce90adb4c6ccd" },
+            ]
+        },
+        Wheel {
+            address: "31/44/193a0e171750ca9f8320626e8a1f2381e4077a65e69e2fb9708bd479e34a/nvidia_curand_cu12-10.3.10.19-py3-none-manylinux_2_27_x86_64.whl"
+            size: 68_295_626, sha256: "49b274db4780d421bd2ccd362e1415c13887c53c214f0d4b761752b8f9f6aa1e"
+            members: [
+                Member { member: "nvidia/curand/lib/libcurand.so.10", path: "lib/libcurand.so.10", size: 166_965_432, sha256: "ab8c07338fa663c018b16df5b3f3878c84aaae98bda930e9e8bad340427b0faa" },
+                Member { member: "nvidia_curand_cu12-10.3.10.19.dist-info/License.txt", path: "notices/nvidia-curand-cu12/License.txt", size: 59_262, sha256: "ad6f5853fba0ca0d159d0f58d49ae49830c2f8c93f7a92648b9ce90adb4c6ccd" },
+            ]
+        },
+        Wheel {
+            address: "46/0c/c75bbfb967457a0b7670b8ad267bfc4fffdf341c074e0a80db06c24ccfd4/nvidia_nvjitlink_cu12-12.9.86-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl"
+            size: 39_748_338, sha256: "e3f1171dbdc83c5932a45f0f4c99180a70de9bd2718c1ab77d14104f6d7147f9"
+            members: [
+                Member { member: "nvidia/nvjitlink/lib/libnvJitLink.so.12", path: "lib/libnvJitLink.so.12", size: 95_935_344, sha256: "02d3acb5fe598dd20f0fca3cc03734ad164037a22747a01900561a42d0b8448f" },
+                Member { member: "nvidia_nvjitlink_cu12-12.9.86.dist-info/licenses/License.txt", path: "notices/nvidia-nvjitlink-cu12/License.txt", size: 59_262, sha256: "ad6f5853fba0ca0d159d0f58d49ae49830c2f8c93f7a92648b9ce90adb4c6ccd" },
+            ]
+        },
+    ]
+}
+
+/// What the present app writes once all files of a runtime are checked; ours has to match, so that either app can use them.
+priv fn onnx_stamp(device: str) -> str {
+    if device == "cuda" { "9855f15fcc043ddf71fb9d7e4a9883a7f1fabc6ec57d08dab7b908687b117fdd" } else { "0e5fc3e4a9d7636c54b19d3c7751b841aa6b21ccc235d91570b81cc5f1c3ee6e" }
+}
+
+priv fn onnx_folder(data: str, device: str) -> str { if device == "cuda" { "$data/gpu-runtime" } else { "$data/onnx-runtime/cpu" } }
+
+priv fn onnx_wheels(device: str) -> Vec<Wheel> fails { speech.Error } {
+    match device { "cpu" => cpu_wheels(), "cuda" => gpu_wheels(), _ => fail failure("Unknown local runtime device.") }
+}
+
+/// Whether every file is there in its full size.
+priv fn onnx_ready(data: str, device: str) -> bool needs { std.sys.Fs } {
+    let folder = onnx_folder(data, device)
+    if stamp("$folder/.native-ready") != onnx_stamp(device) { return false }
+    let .Ok(wheels) = (try onnx_wheels(device)) else { return false }
+    for wheel in wheels {
+        for m in wheel.members {
+            let .Ok(found) = (try std.sys.Fs.stat("$folder/${m.path}")) else { return false }
+            if !(found.kind is .File) || found.len != m.size { return false }
+        }
+    }
+    true
+}
+
+priv const CPU_BUDGET: u64 = 50_000_000
+priv const GPU_BUDGET: u64 = 3_500_000_000
+priv const GPU_FREE: u64 = 6_000_000_000
+
+/// Whether there is room for the libraries. `used` counts Mluva's other local files.
+priv fn check_onnx_storage(device: str, used: u64, free: u64) fails { speech.Error } {
+    if device == "cuda" {
+        if used + GPU_BUDGET > STORAGE_LIMIT { fail failure("GPU support needs 3.5 GB of the 5 GB local storage budget. Remove unused models first.") }
+        if free < GPU_FREE { fail failure("GPU installation needs 6 GB free temporarily to unpack its wheels.") }
+    } else if used + CPU_BUDGET > STORAGE_LIMIT || free < CPU_BUDGET {
+        fail failure("Not enough local model storage. Remove unused downloads before continuing.")
+    }
+}
+
+/// The name of this computer's first NVIDIA card; empty without one.
+pub fn gpu_name(environ: Vec<str>) -> str needs { std.sys.Process } {
+    if !available() { return "" }
+    let command = std.sys.command("nvidia-smi")
+    command.args = ["--query-gpu=name", "--format=csv,noheader", "--id=0"]
+    command.env = .Some(environ.clone())
+    std.sys.timeout(mut command, 2_000_000_000)
+    let output = std.sys.run_bytes(command, 4_096) catch { _ => return "" }
+    if output.timed_out || output.status != .Code(0) { return "" }
+    for line in std.text.from_utf8_lossy(output.stdout).lines() { return line.trim() }
+    ""
+}
+
+priv fn install_onnx(address: str, data: str, device: str, environ: Vec<str>, stop: std.sync.Atomic<bool>)
+    needs { Fetch, std.sys.Fs, std.sys.Process } fails { speech.Error } {
+    if onnx_ready(data, device) { return }
+    if !intel() { fail failure("This native ONNX runtime requires Linux x86-64.") }
+    if device == "cuda" && gpu_name(environ).is_empty() { fail failure("No supported NVIDIA GPU found. Use CPU on this computer.") }
+    let folder = onnx_folder(data, device)
+    private_folder(std.path.parent(folder) catch { _ => fail failure(IO_FAILURE) })?
+    let old = if device == "cuda" { disk_usage(folder) } else { 0 }
+    check_onnx_storage(device, owned_bytes(data) - old, free_space(data)?)?
+    let stage = "$folder.partial"
+    let _ = try std.sys.Fs.remove_tree(stage)
+    private_folder(stage)?
+    errdefer { let _ = try std.sys.Fs.remove_tree(stage) }
+    for wheel in onnx_wheels(device)? {
+        let packed = "$stage/native-runtime.whl"
+        fetch("$address${wheel.address}", packed, File { name: "", size: wheel.size, sha256: wheel.sha256.clone() }, .Runtime, stop, { _ => {} })?
+        for m in wheel.members { take(packed, stage, m, stop)? }
+        std.sys.Fs.remove(packed) catch { _ => fail failure(IO_FAILURE) }
+    }
+    if stop.load(.Acquire) { fail failure(DOWNLOAD_CANCELLED) }
+    let moved: Result<(), std.sys.IoError> = try {
+        std.sys.write_text("$stage/.native-ready", onnx_stamp(device))?
+        let _ = try std.sys.Fs.remove_tree(folder)
+        std.sys.Fs.rename(stage, folder)?
+    }
+    if moved is .Err(_) { fail failure(IO_FAILURE) }
+}
+
+/// Unpacks one named file with the system's `bsdtar` or `unzip` and checks it.
+priv fn take(packed: str, stage: str, m: Member, stop: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Process } fails { speech.Error } {
+    if stop.load(.Acquire) { fail failure(DOWNLOAD_CANCELLED) }
+    let out = "$stage/unpacked"
+    let _ = try std.sys.Fs.remove_tree(out)
+    private_folder(out)?
+    let first = std.sys.command("bsdtar")
+    first.args = ["-xf", packed.clone(), "-C", out.clone(), "--no-same-permissions", m.member.clone()]
+    let second = std.sys.command("unzip")
+    second.args = ["-q", packed.clone(), m.member.clone(), "-d", out.clone()]
+    let done = false
+    for command in [first, second] {
+        if done { break }
+        if (try std.sys.run_bytes(command, 65_536)) is .Ok(r) { done = r.status == .Code(0) }
+    }
+    if !done { fail failure("The model's runtime could not be unpacked. Install bsdtar or unzip and try again.") }
+    let path = "$out/${m.member}"
+    if checksum(path, stop)? != "${m.size} ${m.sha256}" { fail failure("Runtime verification failed. Download again.") }
+    let target = "$stage/${m.path}"
+    private_folder(std.path.parent(target) catch { _ => fail failure(IO_FAILURE) })?
+    std.sys.Fs.rename(path, target) catch { _ => fail failure(IO_FAILURE) }
+    let _ = try std.sys.Fs.remove_tree(out)
+}
