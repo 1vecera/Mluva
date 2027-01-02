@@ -127,7 +127,7 @@ test "typing replaces the selection, and copy, cut and paste move text" {
     assert s.words() == " two three" && s.take_copy() == .Some("one")
     s.do(.Go { step: .End, extend: false })
     s.do(.Paste)
-    assert s.take_paste() && !s.take_paste()
+    assert s.take_paste() == .Some(.Clipboard) && s.take_paste() is .None
     s.paste(" kůň\r\nx")
     assert s.words() == " two three kůň\nx" && s.caret == s.doc.len()
     s.do(.All)
@@ -292,4 +292,24 @@ test "words in a joined script are painted whole, and those from the right toget
     assert joined_run(hindi, 0, hindi.len()).0 == "कल".len()
     let arabic = "في غد: لا, 12"
     assert joined_run(arabic, 0, arabic.len()).0 == "في غد: لا".len()
+}
+
+test "live words keep the end in sight until somebody scrolls up, and cannot be typed into" {
+    let s = listening()
+    let _ = s.fit(ui.Rect { x: 0.0, y: 0.0, w: 400.0, h: 200.0 }, 8.0)
+    let said = ""
+    for n in 0..40 { said = "$said$n line\n" }
+    s.hear(said, 1.0)
+    assert s.top == s.lowest() && s.top > 0.0
+    s.do(.Cut)
+    s.do(.Undo)
+    assert s.words() == said && !s.wants(event(.Text { text: "x" }, ui.Mods {}))
+    s.scroll(0.0)
+    s.tail = s.at_end()
+    s.hear("${said}and more\n\n\n", 1.0)
+    assert s.top == 0.0
+    s.scroll(s.lowest())
+    s.tail = s.at_end()
+    s.hear("${said}and more\n\n\n\n\n\nstill", 1.0)
+    assert s.top == s.lowest()
 }

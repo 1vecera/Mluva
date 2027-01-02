@@ -57,8 +57,13 @@ pub fn copy(text: str) -> bool needs { std.sys.Process } {
     }
 }
 
-/// The text on the clipboard; empty when there is none.
-pub fn clipboard() -> str needs { std.sys.Process } {
+/// Offers marked text to the middle mouse button, as Linux programs do.
+pub fn mark(text: str) needs { std.sys.Process } {
+    if std.os.target() is .Linux { let _ = feed("wl-copy", ["--primary", "--type", "text/plain;charset=utf-8"], text) }
+}
+
+/// The text on the clipboard, or the text marked anywhere; empty when there is none.
+pub fn clipboard(marked: bool) -> str needs { std.sys.Process } {
     let cmd = match std.os.target() {
         .MacOs => std.sys.command("env")
         _ => std.sys.command("wl-paste")
@@ -66,6 +71,7 @@ pub fn clipboard() -> str needs { std.sys.Process } {
     // Without a language `pbcopy` and `pbpaste` spoil every letter with an accent.
     if std.os.target() is .MacOs { cmd.args = ["LC_ALL=en_US.UTF-8", "pbpaste"] }
     if std.os.target() is .Linux { cmd.args = ["--no-newline", "--type", "text/plain;charset=utf-8"] }
+    if marked && std.os.target() is .Linux { cmd.args.push("--primary") }
     std.sys.timeout(mut cmd, 1_000_000_000)
     let out = std.sys.run_bytes(cmd, 4_194_304) catch { std.sys.IoError { .. } => return "" }
     if out.status != .Code(0) { return "" }

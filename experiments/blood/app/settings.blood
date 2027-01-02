@@ -6,7 +6,7 @@ pub enum Section { Account, Workspace, Speech, Recording, Audio, Words, Privacy,
 
 const SECTIONS: [Section; 8] = [.Account, .Workspace, .Speech, .Recording, .Audio, .Words, .Privacy, .Advanced]
 
-fn Section.name(s: Section) -> str {
+pub fn Section.name(s: Section) -> str {
     match s {
         .Account => "Account & devices"
         .Workspace => "Workspace"

@@ -155,7 +155,8 @@ priv struct Hit { entry: Entry, newest: str }
 /// `merge_target_for`, only those that conversation could be merged with.
 pub fn History.search(mut h: History, wanted: str, limit: i64, merge_target_for: Option<str>) -> Vec<Entry> needs { std.sys.Fs } fails { Error } {
     let needle = words.fold(words.trim(wanted))
-    let edited = edits_containing(mut h.db, needle)?
+    // Every conversation holds nothing, so nothing has to be looked through.
+    let edited = if needle.is_empty() { Set.new<str>() } else { edits_containing(mut h.db, needle)? }
     let hits: Vec<Hit> = []
     for group in move conversations(mut h)? {
         let .Some(entry) = group.entries.find({ entry => entry.identifier == group.owner }) else { continue }

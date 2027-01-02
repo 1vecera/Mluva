@@ -466,3 +466,27 @@ priv fn store_one(path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.R
     let entry = h.add(dictation("Spoken on a worker", "Done"))?
     h.find(entry.identifier)?.raw_text
 }
+
+test "old screenshots and drawings are in the exported note, and go with their conversation" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let root = folder.path().clone()
+        let h = History.open("$root/history.sqlite3")?
+        defer History.close(move h)
+        let entry = h.add(dictation("Look at this", "Look at this"))?
+        let shot = "11111111-1111-4111-8111-111111111111"
+        let drawing = "0a0b0c0d"
+        std.sys.Fs.make_dir_all("$root/screenshots")?
+        std.sys.write_text("$root/screenshots/$shot.png", "picture")?
+        std.sys.Fs.make_dir_all("$root/annotations/$drawing")?
+        for name in ["summary.md", "01.png", "00.png", "sheet.png"] { std.sys.write_text("$root/annotations/$drawing/$name", "Two rings")? }
+        let _ = run(mut h.db, "INSERT INTO conversation_screenshots (identifier, history_identifier, created_at, captured_after_seconds) VALUES (?, ?, '2026-09-01T10:00:00+00:00', 2.5)", [text(shot), text(entry.identifier)])?
+        let _ = run(mut h.db, "INSERT INTO conversation_annotations (identifier, history_identifier, created_at) VALUES (?, ?, '2026-09-01T10:00:00+00:00')", [text(drawing), text(entry.identifier)])?
+        let note = std.sys.Fs.read_text(h.write_note(entry.identifier)?)?
+        assert note.contains("## Screenshots and narration") && note.contains(shot) && note.contains("2.5")
+        assert note.contains("## Screen annotations") && note.contains("Two rings") && note.contains("00.png") && !note.contains("sheet.png")
+        h.delete(entry.identifier)?
+        assert std.sys.Fs.list("$root/screenshots")?.is_empty()
+    }
+}

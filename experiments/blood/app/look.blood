@@ -98,11 +98,14 @@ pub fn button<Msg>(mut v: ui.View<Msg>, l: Look, key: str, label: str, kind: Kin
 }
 
 /// A button with an icon before its words.
-pub fn icon_text_button<Msg>(mut v: ui.View<Msg>, l: Look, key: str, icon: str, label: str, kind: Kind, move msg: Msg) {
+pub fn icon_text_button<Msg>(mut v: ui.View<Msg>, l: Look, key: str, icon: str, label: str, kind: Kind, move msg: Msg) { sized_button(mut v, l, key, icon, label, kind, .Hug, move msg) }
+
+/// The same as wide as `w` says.
+pub fn sized_button<Msg>(mut v: ui.View<Msg>, l: Look, key: str, icon: str, label: str, kind: Kind, w: ui.Sizing, move msg: Msg) {
     let st = v.style(button_style(l, kind, false))
     let ink = if kind is .Plain { l.c.ink_secondary } else if kind is .Danger { l.c.danger } else { l.c.action }
     let words = v.style(ui.Style { color: .Some(ink), font: font(14.0, MEDIUM), ..ui.Style.plain() })
-    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed(30.0), gap: 8.0, align: .Center }) { mut v =>
+    v.row(key, ui.Box { style: st, w, h: .Fixed(30.0), gap: 8.0, align: .Center, justify: .Center }) { mut v =>
         v.on_click(move msg)
         v.describe_label(label)
         mluva.icon.draw(mut v, "icon", icon, 16.0, ink)
@@ -250,7 +253,7 @@ pub fn field<Msg>(mut v: ui.View<Msg>, l: Look, key: str, label: str, value: str
 /// A page's own column: at most as wide as reads well, and centred.
 pub fn page<Msg>(mut v: ui.View<Msg>, key: str, width: f32, body: |mut ui.View<Msg>| -> ()) {
     v.scroll(key, ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
-        v.col("column", ui.Box { max_w: width, gap: 14.0 }, body)
+        v.row("middle", ui.Box { justify: .Center }) { mut v => v.col("column", ui.Box { max_w: width, gap: 14.0 }, body) }
     }
 }
 

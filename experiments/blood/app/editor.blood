@@ -80,8 +80,20 @@ pub struct State {
     fades: Vec<Mark> = []
     fade_round: u64 = 0
     copied: Option<str> = .None
-    paste_wanted: bool = false
+    /// Whether paste was pressed, and whether it was the middle button, which takes the marked text of any window.
+    paste_wanted: Option<Board> = .None
+    /// Text that was marked with the mouse, for the middle button.
+    chosen: Option<str> = .None
+    /// Shows words as they come: nothing can be typed, and the end stays in sight until the person scrolls away.
+    live: bool = false
+    tail: bool = true
+    /// Rows kept free under the last word of a live text, so that it does not jump with every new row.
+    spare: f32 = 0.0
 }
+
+/// Where a paste comes from.
+@derive(Copy, Eq, Show)
+pub enum Board { Clipboard, Marked }
 
 pub enum Msg {
     Input { event: ui.InputEvent, cell: f32 }
@@ -93,6 +105,19 @@ pub fn State.of(text: str) -> State {
     let s = State {}
     s.open(text)
     s
+}
+
+/// Takes in what has been heard so far. `spare` rows stay free below it once it fills the view.
+pub fn State.hear(mut s: State, text: str, spare: f32) {
+    s.follow(text)
+    s.spare = if s.rows.len().to_f32() * LINE + ABOVE + LINE > s.place.h { spare } else { 0.0 }
+    if s.tail { s.scroll(s.lowest()) }
+}
+
+/// Goes to the end of the text, where the newest words are.
+pub fn State.to_end(mut s: State) {
+    s.put(s.doc.len(), false)
+    s.scroll(s.lowest())
 }
 
 /// Shows another text from its start, with an empty history, in the same place of the window.
@@ -113,17 +138,20 @@ pub fn State.revision(s: State) -> u64 { s.doc.rev() }
 pub fn State.take_copy(mut s: State) -> Option<str> { std.mem.replace(mut s.copied, .None) }
 
 /// Whether paste was pressed since the last call. Answer with `State.paste`.
-pub fn State.take_paste(mut s: State) -> bool { std.mem.replace(mut s.paste_wanted, false) }
+pub fn State.take_paste(mut s: State) -> Option<Board> { std.mem.replace(mut s.paste_wanted, .None) }
+
+/// Text that was just marked with the mouse; it is handed out once.
+pub fn State.take_chosen(mut s: State) -> Option<str> { std.mem.replace(mut s.chosen, .None) }
 
 /// Whether typing goes here now.
-fn State.live(s: State) -> bool { s.focused && s.awake }
+fn State.active(s: State) -> bool { s.focused && s.awake }
 
 /// Whether the caret needs `Msg.Blink` every half second.
-pub fn State.blinks(s: State) -> bool { s.live() && s.beats < MAX_BEATS }
+pub fn State.blinks(s: State) -> bool { s.active() && !s.live && s.beats < MAX_BEATS }
 
 /// Where the caret is in the window while typing goes here; an input method opens its own window there.
 priv fn State.caret_area(s: State) -> Option<ui.Rect> {
-    if !s.live() { return .None }
+    if !s.active() || s.live { return .None }
     let at = s.caret + s.pending_caret
     let row = s.row_of(at)
     .Some(ui.Rect { x: s.place.x + LEFT + s.column(row, at).to_f32() * s.cell, y: s.place.y + s.row_y(row), w: 1.5, h: LINE })
@@ -158,6 +186,7 @@ fn State.fit(mut s: State, place: ui.Rect, cell: f32) -> bool {
     s.cell = cell
     if s.columns() != columns { s.rows = wrap(s.source(), 0, s.columns()) }
     s.scroll_back(seen)
+    if s.live && s.tail { s.scroll(s.lowest()) }
     changed
 }
 
@@ -218,6 +247,15 @@ fn wrap(text: str, from: u64, columns: u64) -> Vec<u64> {
         if at < text.len() || ends_line(text, at) { rows.push(at) }
     }
     rows
+}
+
+/// An empty text that only shows what is heard.
+pub fn listening() -> State { State { live: true } }
+
+/// How full the last row is, from 0 to 1.
+pub fn State.fill(s: State) -> f64 {
+    let row = s.rows.len() - 1
+    s.column(row, s.source().len()).to_f64() / s.columns().to_f64()
 }
 
 fn State.columns(s: State) -> u64 { std.num.max(((s.place.w - LEFT - RIGHT) / s.cell).to_u64(), 4) }
@@ -299,9 +337,12 @@ fn State.nearest(s: State, row: u64, column: f32) -> u64 {
 
 fn State.row_y(s: State, row: u64) -> f32 { ABOVE + row.to_f32() * LINE - s.top }
 
-fn State.height(s: State) -> f32 { ABOVE + s.rows.len().to_f32() * LINE + BELOW }
+fn State.height(s: State) -> f32 { ABOVE + (s.rows.len().to_f32() + s.spare) * LINE + BELOW }
 
 fn State.lowest(s: State) -> f32 { std.num.max(s.height() - s.place.h, 0.0) }
+
+/// Close enough to the end to go on following it.
+fn State.at_end(s: State) -> bool { s.top >= s.lowest() - 24.0 }
 
 fn State.scroll(mut s: State, top: f32) { s.top = std.num.clamp(top, 0.0, s.lowest()) }
 
@@ -584,6 +625,7 @@ priv fn letter(ch: u32, mods: ui.Mods) -> Option<Act> {
 
 fn State.do(mut s: State, a: Act) {
     s.compose("", 0)
+    if s.live && !(a is .Go { .. } | .All | .Copy) { return }
     match a {
         .Go { step, extend } => s.go(step, extend)
         .Erase(step) => {
@@ -603,7 +645,7 @@ fn State.do(mut s: State, a: Act) {
             s.copied = .Some(s.doc.text()[s.from()..s.to()].clone())
             if a is .Cut { s.replace(s.from(), s.to(), "", .Other) }
         }
-        .Paste => s.paste_wanted = true
+        .Paste => s.paste_wanted = .Some(.Clipboard)
         .Undo => s.travel(true)
         .Redo => s.travel(false)
     }
@@ -721,12 +763,13 @@ fn State.drag(mut s: State, x: f32, y: f32) {
 /// Whether the editor takes this event; the window gets the others, such as its own shortcuts.
 fn State.wants(s: State, e: ui.InputEvent) -> bool {
     match e.kind {
-        .Down { button, .. } => button is .Left
+        .Down { button, .. } => button is .Left || (button is .Middle && !s.live)
         .Move | .Up { .. } | .Cancel => !(s.hold is .Nothing)
         .Wheel { dy, .. } => dy != 0.0 && s.lowest() > 0.0
         .Key { key, .. } => act(key, e.mods).is_some()
-        .Text { text } => !text.is_empty()
-        .Composing { .. } | .Focus | .Blur => true
+        .Text { text } => !s.live && !text.is_empty()
+        .Composing { .. } => !s.live
+        .Focus | .Blur => true
         _ => false
     }
 }
@@ -750,15 +793,27 @@ fn State.take(mut s: State, e: ui.InputEvent) {
     s.fades.clear()
     if e.kind is .Wheel { dy, .. } {
         s.scroll(s.top + dy)
+        s.tail = s.at_end()
         return
     }
     s.lit = true
     s.still = true
     s.beats = 0
     match e.kind {
-        .Down { clicks, .. } => s.press(e.x, e.y, clicks, e.mods.shift)
+        .Down { button, clicks } => if button is .Middle {
+            s.press(e.x, e.y, 1, false)
+            s.hold = .Nothing
+            s.paste_wanted = .Some(.Marked)
+        } else {
+            s.press(e.x, e.y, clicks, e.mods.shift)
+            s.tail = s.tail && !(s.hold is .Thumb { .. })
+        }
         .Move => s.drag(e.x, e.y)
-        .Up { .. } | .Cancel => s.hold = .Nothing
+        .Up { .. } | .Cancel => {
+            if s.hold is .Text { .. } && s.anchor != s.caret { s.chosen = .Some(s.doc.text()[s.from()..s.to()].clone()) }
+            if s.hold is .Thumb { .. } { s.tail = s.at_end() }
+            s.hold = .Nothing
+        }
         .Key { key, .. } => if act(key, e.mods) is .Some(a) { s.do(a) }
         .Text { text } => s.insert(text, .Typing)
         .Composing { text, caret } => {
@@ -796,6 +851,16 @@ pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, hint: str) {
     v.on_input { move e => if s.wants(e) { .Send(.Input { event: move e, cell }) } else { .Pass } }
 }
 
+/// Draws a live text, which glides to its end instead of jumping there.
+pub fn draw_live(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, take: u64, hint: str) {
+    v.col("take-$take", ui.Box { h: .Fill }) { mut v =>
+        let top = v.spring("scroll", s.top, motion.DRIFT)
+        let shown = s.clone()
+        if s.tail { shown.top = std.num.min(top, s.top) }
+        draw(mut v, l, shown, hint)
+    }
+}
+
 /// The look of every byte in the rows `first..end`.
 fn State.looks(s: State, first: u64, end: u64) -> Vec<u32> {
     let from = s.rows[first]
@@ -829,7 +894,7 @@ priv fn paint_marks(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, cell: f32
             // A selected line end shows as half a cell.
             let more: f32 = if s.to() > stop && row + 1 < s.rows.len() && !s.wrapped(row + 1) { cell / 2.0 } else { 0.0 }
             let at = s.stretch(cell, row, std.num.max(s.from(), start), std.num.min(s.to(), stop))
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { w: at.w + more, ..at }, fill: l.c.action.with_alpha(if s.live() { 0.3 } else { 0.16 }) })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { w: at.w + more, ..at }, fill: l.c.action.with_alpha(if s.active() { 0.3 } else { 0.16 }) })
         }
         let from = std.num.max(s.caret, start)
         let to = std.num.min(s.caret + s.pending.len(), stop)
@@ -838,7 +903,7 @@ priv fn paint_marks(mut v: ui.View<Msg>, l: mluva.look.Look, s: State, cell: f32
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { y: at.y + LINE - 2.0, h: 1.0, ..at }, fill: l.c.ink })
         }
     }
-    if s.live() && s.lit {
+    if s.active() && s.lit && !s.live {
         let at = s.caret + s.pending_caret
         let row = s.row_of(at)
         let x = std.num.min(LEFT + s.column(row, at).to_f32() * cell, s.place.w - RIGHT + 2.0)
