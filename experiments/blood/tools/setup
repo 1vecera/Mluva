@@ -43,11 +43,16 @@ for p in $(cat "$here/vendored"); do
   mkdir -p "$here/../vendor/$(dirname "$p")"
   cp -r "$root-src/pkg/$p" "$here/../vendor/$p"
 done
+# The recorder can be dragged, which `ui` has no word for.
+patch -s -p1 -d "$here/../vendor" < "$here/vendor.patch"
+scan() { # protocol file, name of the C files
+  wayland-scanner client-header "$1" "$here/../vendor/ui/linux/third_party/$2-client-protocol.h"
+  wayland-scanner private-code "$1" "$here/../vendor/ui/linux/third_party/$2-protocol.c"
+}
+[ "$system" != linux-x86_64 ] || scan /usr/share/wayland-protocols/unstable/xdg-output/xdg-output-unstable-v1.xml xdg-output-unstable-v1
 # Blood compiles its input method support only when these two generated files are there.
 ime=/usr/share/wayland-protocols/unstable/text-input/text-input-unstable-v3.xml
 if [ -f "$ime" ] && command -v wayland-scanner >/dev/null; then
-  to="$here/../vendor/ui/linux/third_party/text-input-unstable-v3"
-  wayland-scanner client-header "$ime" "$to-client-protocol.h"
-  wayland-scanner private-code "$ime" "$to-protocol.c"
+  scan "$ime" text-input-unstable-v3
 fi
 echo "ready: $("$root/$ver/blood" --version)"

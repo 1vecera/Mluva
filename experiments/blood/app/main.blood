@@ -17,7 +17,7 @@ priv enum Win {
 /// Where the text editor is in the main window.
 fn editor_place() -> ui.Id { ui.key("main").child("window").child("frame").child("body").child("page").child("content").child("workspace").child("workspace").child("editor").child("text") }
 
-priv enum Msg { Bell, Second, Ink { screen: u64, x: f32, y: f32 }, Theme, Hide, Window(mluva.window.Msg), Wheel(mluva.wheel.Msg) }
+priv enum Msg { Bell, Second, Ink { screen: u64, x: f32, y: f32 }, Theme, Turn(f32), Hide, Window(mluva.window.Msg), Wheel(mluva.wheel.Msg) }
 
 priv struct App { window: mluva.window.State, overlay: mluva.overlay.State, theme: str, visible: bool, place: str, places: u64 = 0, layers: Vec<Win> = [], pending: bool = false, phoning: bool = false, ink: Ink = Ink {} }
 
@@ -52,6 +52,8 @@ fn wheel_layer() -> Layer { Layer { layer: 3, anchors: 15, top: 0, right: 0, bot
 
 priv extern service LayerHost {
     fn stage(request: [Layer]) = "blood_linux_stage_layer"
+    /// The next one can be dragged, until it is hidden.
+    fn stage_movable() = "blood_linux_stage_movable"
 }
 
 /// Every face of the interface is JetBrains Mono: Mluva's own file beside the program, or the installed family.
@@ -70,6 +72,7 @@ priv fn App.follow_theme(mut a: App, now: str) {
     a.theme = now.clone()
     let colors = mluva.theme.colors(now)
     a.overlay.colors = colors
+    a.overlay.popup = mluva.theme.popup(now)
     a.window.look = mluva.look.Look { c: colors, ..a.window.look }
 }
 
@@ -95,6 +98,7 @@ priv fn App.open_layers(mut a: App) needs { LayerHost } {
         if a.layers.contains(win) { continue }
         if missing == 0 {
             LayerHost.stage([request])
+            if win is .Overlay(_) { LayerHost.stage_movable() }
             a.layers.push(win)
         }
         missing += 1
@@ -155,6 +159,11 @@ priv fn App.command(mut a: App, place: mluva.control.Place) needs { std.sys.Cloc
         if a.window.agent.disarm(.Interrupted) && a.window.agent.attempt.phase is .Recording { a.window.asks.push(.Agent(.Stop)) }
         return
     }
+    if place is .Calm(calm) {
+        a.overlay.calm = calm
+        a.window.look = mluva.look.Look { calm, ..a.window.look }
+        return
+    }
     if place is .Keep { mluva.window.update(mut a.window, .Agent(.Keep)); return }
     a.visible = true
     match place {
@@ -162,7 +171,7 @@ priv fn App.command(mut a: App, place: mluva.control.Place) needs { std.sys.Cloc
         .Settings => mluva.window.update(mut a.window, .Show(.Settings))
         .Commands => mluva.window.update(mut a.window, .Commands(true))
         .Latest => a.window.open_latest()
-        .Left | .Transcript | .Cancelled => ()
+        .Left | .Transcript | .Cancelled | .Calm(_) => ()
         .Window | .Agent | .Keep => ()
     }
 }
@@ -265,7 +274,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
     let theme = mluva.theme.read()
     let colors = mluva.theme.colors(theme)
     let app = App {
-        overlay: mluva.overlay.State { colors, lines: config.widget_lines.to_u64(), opacity: config.widget_opacity.to_f32() / 100.0 }
+        overlay: mluva.overlay.State { colors, popup: mluva.theme.popup(theme), radius: session.rounding(), lines: config.widget_lines.to_u64(), opacity: config.widget_opacity.to_f32() / 100.0 }
         place: config.widget_position.clone()
         theme
         window: mluva.window.State {
@@ -316,11 +325,12 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
             r.next(
             mut app,
             { a, mut sh =>
+                let motion: ui.MotionPref = if a.window.look.calm { .Reduced } else { .Full }
                 sh.window_with(.Overlay(a.places), "Mluva Blood recorder", ui.app.WindowSpec { kind: .OverlayHud {
                     size: ui.Size { w: mluva.overlay.WIDTH, h: mluva.overlay.height(a.overlay.lines) }
                     origin: if spot is .Some(at) { .Some(ui.app.Point { x: at.0, y: at.1 }) } else { .None }
                     visible: !(a.overlay.phase is .Idle)
-                } })
+                }, motion })
                 for i in 0..a.ink.screens.len() {
                     let size = ui.Size { w: a.ink.screens[i].width.to_f32(), h: a.ink.screens[i].height.to_f32() }
                     if a.layers.contains(.Ink(i)) { sh.window_with(.Ink(i), "Mluva Blood drawing", ui.app.WindowSpec { kind: .OverlayHud { size, ignores_mouse: true }, capacity: 64 }) }
@@ -332,6 +342,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                     sh.window_with(.Wheel(a.window.agent.wheel.opens), "Choose a session", ui.app.WindowSpec {
                         kind: .FloatingPanel { size: ui.Size { w: 1920.0, h: 1080.0 }, focus: .Activating, close: .Close }
                         theme: if a.window.look.c.dark { .Dark } else { .Light }
+                        motion
                         capacity: 1024
                     })
                     sh.every("wheel", std.time.millis(8), .Second)
@@ -339,6 +350,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                 sh.window_with(.Main, "Mluva Blood", ui.app.WindowSpec {
                     kind: .Standard { initial_size: ui.Size { w: 1050.0, h: 770.0 }, min: .Some(ui.Size { w: 420.0, h: 480.0 }), close: .Hide, visible: a.visible }
                     theme: if a.window.look.c.dark { .Dark } else { .Light }
+                    motion
                     capacity: 2048
                 })
                 sh.on_close(.Hide)
@@ -351,7 +363,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                 if a.window.agent.enabled() { sh.every("agents", std.time.millis(if a.window.agent.ticks() { 100 } else { 2_000 }), .Second) }
             },
             { w, a, mut v => match w {
-                .Overlay(_) => mluva.overlay.draw(a.overlay, mut v)
+                .Overlay(_) => mluva.overlay.draw(a.overlay, mut v, { dy => Msg.Turn(dy) })
                 .Ink(i) => if i < a.ink.shapes.len() {
                     let shapes = a.ink.shapes[i]
                     v.canvas("ink", ui.Size { w: a.ink.screens[i].width.to_f32(), h: a.ink.screens[i].height.to_f32() }) { mut c, _t => mluva.ink.paint(mut c, shapes) }
@@ -387,6 +399,10 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                             match n {
                                 .Phoned { id, answer } => std.sync.Shared.with_mutex(hub, { mut h => h.answers.push((id.clone(), answer.clone())) })
                                 .PhoneRows(rows) => std.sync.Shared.with_mutex(hub, { mut h => h.kept = rows.clone() })
+                                .Delivered(said) => shared.shown.with { mut s =>
+                                    s.told = said.clone()
+                                    s.told_ns = std.sys.Clock.now()
+                                }
                                 _ => ()
                             }
                             a.window.hear(n)
@@ -407,7 +423,11 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                     }
                     .Second => ()
                     .Ink { screen, x, y } => mluva.ink.draw(shared.paper, shared.camera, screen, x, y, std.sys.Clock.now())
-                    .Theme => a.follow_theme(mluva.theme.read())
+                    .Turn(dy) => a.overlay.turn(dy)
+                    .Theme => {
+                        a.follow_theme(mluva.theme.read())
+                        a.overlay.radius = session.rounding()
+                    }
                     .Hide => a.visible = false
                     .Wheel(m) => mluva.window.update(mut a.window, .Agent(.Wheel(move m)))
                     .Window(m) => mluva.window.update(mut a.window, move m)
@@ -580,14 +600,18 @@ pub fn main() -> u8 {
             return 0
         }
         if args[0] == "watch" {
-            mluva.control.watch()
+            mluva.control.watch(args.len() > 1 && args[1] == "--overlay")
+            return 0
+        }
+        if args[0] == "status" {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(mluva.control.ask("status") catch { _ => mluva.control.STOPPED }))
             return 0
         }
         if args[0] == "agents" { return mluva.recipient.run(args[1..]) }
         // A Mac's recorder, keys and paste are this program again.
         if desktop.helper(args) is .Some(code) { return code }
         if !mluva.control.known(args[0]) {
-            std.sys.Stdio.eprintln("usage: mluva-blood [background|show|history|settings|commands|agent|agents|keep|latest|press|release|toggle|cancel|watch|quit]")
+            std.sys.Stdio.eprintln("usage: mluva-blood [background|show|history|settings|commands|agent|agents|keep|latest|press|release|toggle|record|global-record|cancel|status|watch [--overlay]|quit]")
             return 2
         }
         if (try mluva.control.send(args[0])).is_ok() { return 0 }

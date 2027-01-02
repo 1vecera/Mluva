@@ -18,7 +18,7 @@ pub enum Kind { Plain, Primary, Danger }
 
 /// What a page needs to know to draw itself.
 @derive(Copy)
-pub struct Look { pub c: mluva.theme.Colors }
+pub struct Look { pub calm: bool = false, pub c: mluva.theme.Colors }
 
 pub fn font(size: f32, face: u8) -> ui.Font { ui.Font { face, explicit_face: true, size_pt: size, line_height: std.f32.round(size * 1.4), trim_line_height: false } }
 

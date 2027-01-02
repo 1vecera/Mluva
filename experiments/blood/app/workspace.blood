@@ -155,7 +155,7 @@ priv fn welcome(mut v: ui.View<Msg>, l: mluva.look.Look) {
 /// The words as they are recognised, with the light and the time above them.
 priv fn listening(mut v: ui.View<Msg>, l: mluva.look.Look, live: mluva.engine.Shown, now_ns: u64) {
     v.row("live-head", ui.Box { gap: 8.0, align: .Center, h: .Fixed(32.0) }) { mut v =>
-        mluva.overlay.light(mut v, live.phase, if live.phase is .Recording || live.phase is .Failed { l.c.danger } else { l.c.action })
+        mluva.overlay.light(mut v, live.phase, l.calm, if live.phase is .Recording || live.phase is .Failed { l.c.danger } else { l.c.action })
         mluva.look.line(mut v, l, "status", mluva.overlay.status(live.phase), .Quiet)
         v.space()
         if live.phase is .Recording { mluva.look.line(mut v, l, "time", mluva.overlay.clock(now_ns - std.num.min(live.started_ns, now_ns)), .Small) }
