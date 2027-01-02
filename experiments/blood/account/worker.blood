@@ -9,11 +9,14 @@ pub struct Home {
     /// Whether the app starts in Incognito.
     pub secret: bool = false
     pub programs: Programs = Programs {}
+    /// This program, which the sign-in window starts with the address it returned to, and the search path.
+    pub program: str = ""
+    pub path: str = ""
 }
 
 /// The home of the running app. `MLUVA_ACCOUNT_ORIGIN` names another server.
-pub fn Home.of(p: store.Paths, secret: bool) -> Home needs { std.sys.Env } {
-    let h = Home { history: p.history_file(), secret }
+pub fn Home.of(p: store.Paths, secret: bool, program: str) -> Home needs { std.sys.Env } {
+    let h = Home { history: p.history_file(), secret, program: program.clone(), path: std.sys.Env.var("PATH") ?? "" }
     if std.sys.Env.var("MLUVA_ACCOUNT_ORIGIN") is .Some(other) { h.origin = other.clone() }
     h
 }
@@ -52,6 +55,8 @@ pub enum Word {
     Status(str)
     /// The sign-in could begin or failed; the button works again.
     Ready
+    /// The sign-in is in the person's own browser, from which the address may have to be pasted; or that is over.
+    ByHand(bool)
     Connected(store.SyncChoices)
     /// `clean` is false when downloaded notes could not be removed and signing out has to be tried again.
     SignedOut { clean: bool }
@@ -115,8 +120,10 @@ priv const PAUSE_NS: u64 = 3_000_000_000
 priv const KEYRING_NS: u64 = 60_000_000_000
 
 /// What the worker knows between two orders.
-priv struct Worker {
+linear struct Worker {
     home: Home
+    /// The window in which the person signs in.
+    window: Option<std.sys.IoChild> = .None
     /// The last interruption it has dealt with.
     at: u64 = 0
     secret: bool
@@ -144,22 +151,29 @@ pub fn run(home: Home, a: Shared, bell: std.os.Fd) needs { std.os.Libc, speech.S
         }
     }
     let w = Worker { secret: home.secret, home: home.clone() }
+    // A window of a run that crashed is gone, but its folder is not.
+    forget_folder(home.window_folder())
     w.restore(mut h, a, bell)
     loop {
         let now = std.sys.Clock.now()
-        let wait = if !w.connected || w.secret { 60_000_000_000 } else if w.due > now { w.due - now } else { 1 }
+        let wait: u64 = if !w.connected || w.secret { 60_000_000_000 } else if w.due > now { w.due - now } else { 1 }
+        if w.window.is_some() { wait = std.num.min(wait, 300_000_000) }
         let next = a.orders.recv_timeout(wait)
         match next {
             .Ok(order) => { w.obey(mut h, a, bell, order.clone()); if a.orders.len() > 0 { continue } }
             .Err(.Timeout) => ()
             .Err(.Closed) => break
         }
+        w.watch_window(a, bell)
         if w.connected && !w.secret && std.sys.Clock.now() >= w.due {
             if (try w.sync(mut h, a, bell)) is .Err(e) && !w.halt(a).on() { say(a, bell, .Status(e.message.clone())) }
             let _ = w.remember(a)
             w.due = std.sys.Clock.now() + PAUSE_NS
         }
     }
+    w.close_window(a, bell)
+    let Worker { window, .. } = move w
+    if move window is .Some(left) { std.sys.IoChild.abort(move left) }
     store.History.close(move h)
 }
 
@@ -236,14 +250,19 @@ needs { std.os.Libc, speech.Socket, Wire, std.sys.Clock, std.sys.Fs, std.sys.Pro
 /// An identifier that can stand in an address.
 priv fn plain_id(id: str) -> bool { (try std.Uuid.parse(id)).is_ok() }
 
-priv fn Worker.sign_in(mut w: Worker, a: Shared, bell: std.os.Fd) needs { std.os.Libc, speech.Socket, Wire, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Trouble } {
+priv fn Worker.sign_in(mut w: Worker, a: Shared, bell: std.os.Fd) needs { std.os.Libc, speech.Socket, Wire, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Trouble } {
     if w.secret { return }
     say(a, bell, .Status("Opening secure sign-in in your browser…"))
     defer say(a, bell, .Ready)
     let login = Login.new(Config.load(w.home.origin, w.halt(a))?)?
-    let opened = show(w.home.programs.browser_command(login.url))
+    w.close_window(a, bell)
+    let command = (try w.home.window_command(login.url)).ok() ?? .None
+    if command is .Some(c) { if open_window(c) is .Some(child) { w.hold(move child) } }
+    let opened = w.window.is_some() || show(w.home.programs.browser_command(login.url))
     w.login = .Some(login)
-    say(a, bell, .Status(if opened { "Finish signing in in your browser, then allow it to open Mluva." } else { "Could not open the sign-in browser. Check your default browser." }))
+    let by_hand = opened && w.window.is_none()
+    say(a, bell, .ByHand(by_hand))
+    say(a, bell, .Status(if by_hand { "Finish signing in in your browser, then paste the address it returns to." } else if opened { "Finish signing in in your browser, then allow it to open Mluva." } else { "Could not open the sign-in browser. Check your default browser." }))
 }
 
 /// Starts the browser. A command that still runs after two seconds is one that stays open.
@@ -263,6 +282,7 @@ priv fn show(command: std.sys.Command) -> bool needs { std.sys.Process } {
 priv fn Worker.come_back(mut w: Worker, mut h: store.History, a: Shared, bell: std.os.Fd, uri: str, name: str)
 needs { std.os.Libc, speech.Socket, Wire, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Trouble } {
     let .Some(login) = std.mem.take(mut w.login) else { fail Trouble { status: 0, message: "Start sign-in from Mluva before returning from the browser." } }
+    w.close_window(a, bell)
     if w.secret { return }
     let session = login.finish(uri, w.halt(a))?
     a.session.with { mut s => s = .Some(session.clone()) }
@@ -319,6 +339,7 @@ needs { std.os.Libc, speech.Socket, Wire, std.sys.Clock, std.sys.Fs, std.sys.Pro
     if w.secret == on { return }
     w.secret = on
     w.login = .None
+    w.close_window(a, bell)
     if on { return }
     let session = a.session.with { mut s => s.clone() }
     if session is .Some(s) && w.connected {
@@ -331,6 +352,7 @@ needs { std.os.Libc, speech.Socket, Wire, std.sys.Clock, std.sys.Fs, std.sys.Pro
 priv fn Worker.disconnect(mut w: Worker, mut h: store.History, a: Shared, bell: std.os.Fd)
 needs { std.os.Libc, speech.Socket, Wire, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     w.login = .None
+    w.close_window(a, bell)
     w.connected = false
     w.remembered = ""
     w.choices = store.SyncChoices {}

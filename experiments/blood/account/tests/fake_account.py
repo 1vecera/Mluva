@@ -101,6 +101,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def page(self, status: int, html: str, to: str = "") -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(html)))
+        if to:
+            self.send_header("Location", to)
+        self.end_headers()
+        self.wfile.write(html.encode())
+
     def handle_any(self) -> None:
         a, (path, _, query) = self.account, self.path.partition("?")
         size = int(self.headers.get("Content-Length") or 0)
@@ -113,6 +122,12 @@ class Handler(BaseHTTPRequestHandler):
             if a.offline:
                 self.close_connection = True
                 return None
+            if path == "/oauth2/authorize":
+                # The sign-in page, for a real browser: a press on the button returns to the app as the service does.
+                self.server.back = a.control({"do": "authorize", "url": self.path})["callback"]
+                return self.page(200, "<title>Stand-in sign-in</title><body style='font:24px sans-serif;padding:60px'><a href='/go'>Sign in</a>")
+            if path == "/go":
+                return self.page(302, "", self.server.back)
             a.requests.append({"method": self.command, "path": path, "query": query, "body": raw})
             if path in a.faults:
                 return self.answer(a.faults[path], {})

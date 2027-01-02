@@ -10,6 +10,9 @@ pub enum Msg {
     Name(str)
     SaveName
     SignIn
+    /// The address the browser returned to, typed or pasted by hand.
+    Address(str)
+    Finish
     SignOut
     SyncNew
     /// Asks first.
@@ -38,6 +41,9 @@ pub struct State {
     unclean: bool = false
     /// The browser is being opened.
     opening: bool = false
+    /// The sign-in is in the person's own browser, and the address that is pasted here.
+    by_hand: bool = false
+    address: str = ""
     secret: bool = false
     choices: store.SyncChoices = store.SyncChoices {}
     devices: Vec<account.Device> = []
@@ -78,6 +84,7 @@ pub fn State.hear(mut s: State, move w: account.Word) {
     match move w {
         .Status(text) => if !s.secret { s.said = text }
         .Ready => s.opening = false
+        .ByHand(on) => { s.by_hand = on; s.address = "" }
         .Connected(choices) => {
             s.signed_in = true
             s.unclean = false
@@ -115,6 +122,11 @@ pub fn update(mut s: State, move m: Msg) {
             s.opening = true
             s.said = "Opening secure sign-in in your browser…"
             s.orders.push(.SignIn)
+        }
+        .Address(t) => s.address = move t
+        .Finish => if !s.address.trim().is_empty() {
+            s.come_back(s.address.trim())
+            s.address = ""
         }
         .SignOut => s.leaving = true
         .SyncNew => if !s.secret {
@@ -226,8 +238,22 @@ pub fn draw(mut v: ui.View<Msg>, l: mluva.look.Look, s: State) {
         if !s.signed_in && !s.unclean && !s.secret && !s.opening { mluva.look.button(mut v, l, "in", "Sign in with browser", .Primary, .SignIn) }
         if s.signed_in || s.unclean { mluva.look.button(mut v, l, "out", "Sign out & disconnect this device", .Plain, .SignOut) }
     }
+    if s.by_hand && !s.signed_in {
+        mluva.look.text(mut v, l, "by-hand", "No Chromium browser was found, so the sign-in is in your default browser. The mluva:// address it returns to may open another Mluva or nothing. Copy that address and paste it here to finish.", .Small)
+        v.row("address", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            mluva.look.field(mut v, l, "field", "mluva://account?…", s.address, .Fill, { move t => .Address(move t) })
+            v.key(.Enter, ui.Mods {}, .Finish)
+            mluva.look.button(mut v, l, "finish", "Finish sign-in", .Plain, .Finish)
+        }
+    }
     if s.signed_in || s.unclean { mluva.look.text(mut v, l, "leaving", "Sync or export unfinished changes first. Downloaded account notes are removed from this PC; original local recordings stay.", .Small) }
-    mluva.look.switch_row(mut v, l, "new", "Sync new recordings automatically", "Shared conversations sync their saved edits. Existing private history stays local until you share it.", s.choices.sync_new, .SyncNew)
+    if s.secret {
+        // Old: the switch rests. Nothing syncs until Incognito ends.
+        mluva.look.text(mut v, l, "new", "Sync new recordings automatically", .Body)
+        mluva.look.text(mut v, l, "rests", "Paused while Incognito is on.", .Small)
+    } else {
+        mluva.look.switch_row(mut v, l, "new", "Sync new recordings automatically", "Shared conversations sync their saved edits. Existing private history stays local until you share it.", s.choices.sync_new, .SyncNew)
+    }
     if s.sharing.is_empty() {
         v.row("more", ui.Box { gap: 6.0, align: .Center }) { mut v =>
             mluva.look.button(mut v, l, "share", "Share the open conversation…", .Plain, .Share)

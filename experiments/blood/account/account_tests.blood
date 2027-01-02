@@ -27,7 +27,7 @@ priv fn Stage.shut(move s: Stage) needs { std.sys.Fs, std.sys.Process } {
 priv fn Stage.home(s: Stage) -> Home {
     Home {
         history: std.path.join(s.dir.path(), "history.sqlite3"), origin: s.address.clone()
-        programs: Programs { keyring: ["sh", "${s.scripts}/keyring.sh", s.dir.path().clone()], browser: ["sh", "${s.scripts}/browser.sh", "${s.dir.path()}/opened"] }
+        programs: Programs { windows: [], keyring: ["sh", "${s.scripts}/keyring.sh", s.dir.path().clone()], browser: ["sh", "${s.scripts}/browser.sh", "${s.dir.path()}/opened"] }
     }
 }
 
@@ -47,6 +47,7 @@ priv fn told(w: Word) -> str {
     match w {
         .Status(t) => "status $t"
         .Ready => "ready"
+        .ByHand(on) => "by hand $on"
         .Connected(c) => "connected ${c.sync_new} ${c.selected.len()}"
         .SignedOut { clean } => "out $clean"
         .Devices { name, others } => "devices $name ${std.text.join(others.map({ d => d.name.clone() }), ",")}"
@@ -378,6 +379,55 @@ test "only encrypted addresses and this computer are talked to, and a foreign ca
             ("mluva://account?state=x&code=y", "Sign-in could not be verified. Try again."), ("mluva://account?state=${login.state}", "Sign-in was cancelled.")] {
             let answer = try login.finish(uri, Halt { now: calm, at: 0 })
             assert answer is .Err(e) && e.message == said
+        }
+    }
+}
+
+test "the sign-in has a window of its own, whose return address leads here and which leaves nothing behind" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, speech.Socket, Wire } {
+        let s = Stage.open()?
+        defer Stage.shut(move s)
+        let bin = std.path.join(s.dir.path(), "bin")
+        std.sys.Fs.make_dir_all(bin)?
+        for (name, script) in [("window", "opener.sh"), ("it's Mluva", "program.sh")] {
+            let file = std.path.join(bin, name)
+            std.sys.Fs.write(file, std.bytes.of_str("#!/bin/sh\nexec sh ${s.scripts}/$script ${s.dir.path()} \"$$@\"\n"))?
+            let fd = std.sys.Fs.open(file, .Read)?
+            defer std.sys.close_quiet(move fd)
+            std.sys.set_file_mode(fd, 0o700)?
+        }
+        let home = Home { program: std.path.join(bin, "it's Mluva"), path: "$bin:/usr/bin:/bin", ..s.home() }
+        home.programs.windows = ["nothing-here", "window"]
+        let folder = std.path.join(s.dir.path(), "sign-in")
+        let (ear, bell) = std.os.unix_pair_nonblocking()?
+        defer { std.sys.close_quiet(move ear); std.sys.close_quiet(move bell) }
+        let a = Shared.new()
+        defer Shared.release(move a)
+        scope {
+            let worker = fork { run(home, a, bell) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer a.close()
+            let _ = a.orders.send(.SignIn)
+            let _ = hear(a, "status Finish signing in")
+            assert std.sys.Fs.exists("$folder/profile")? && std.sys.Fs.stat(folder)?.mode & 0o077 == 0
+            for _ in 0..100 { if s.file("opened").is_empty() { std.sys.Clock.sleep(std.time.millis(50)) } }
+            let answer = s.control("{\"do\":\"authorize\",\"url\":${std.json.encode(s.file("opened"))}}")?
+            // The stand-in follows the redirect as a browser does, with the first `xdg-open` on its path.
+            std.sys.Fs.write(std.path.join(s.dir.path(), "redirect"), std.bytes.of_str(word(answer, "callback")))?
+            for _ in 0..100 { if s.file("returned").is_empty() { std.sys.Clock.sleep(std.time.millis(50)) } }
+            assert s.file("returned") == word(answer, "callback")
+            let _ = a.orders.send(.Callback { uri: s.file("returned"), name: "Desk" })
+            let _ = hear(a, "by hand false")
+            let _ = hear(a, "connected false 0")
+            assert !std.sys.Fs.exists(folder)?
+            let _ = a.orders.send(.SignOut { at: a.interrupt() })
+            let _ = hear(a, "out true")
+            // One that the person closes says so, and can be opened again.
+            std.sys.Fs.write(std.path.join(s.dir.path(), "close"), [])?
+            let _ = a.orders.send(.SignIn)
+            let _ = hear(a, "status Finish signing in")
+            let _ = hear(a, "status The sign-in window was closed.")
+            assert !std.sys.Fs.exists(folder)?
         }
     }
 }

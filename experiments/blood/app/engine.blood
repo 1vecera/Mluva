@@ -29,7 +29,7 @@ pub enum Order {
     /// A phone began to record; its sound comes through `Shared.phone_sound`.
     PhoneBegins(str)
     /// Recognises what a phone recorded.
-    Phone { id: str, pcm: Vec<u8>, incognito: bool }
+    Phone { id: str, pcm: Vec<u8>, incognito: bool, inbox: bool }
     Quit
 }
 
@@ -56,6 +56,8 @@ pub struct Take {
     pub sketched: bool = false
     /// What went wrong while it was recorded, as a full sentence.
     pub note: str = ""
+    /// The words are delivered as they were recognised.
+    pub plain: bool = false
     /// Set when this answers `Order.Retry`.
     pub retry: str = ""
 }
@@ -94,8 +96,8 @@ pub struct Shared {
     /// What a command line asks about agents, and the window's answers.
     pub wishes: std.sync.Channel<str>
     pub wished: std.sync.Channel<str>
-    /// What a phone records, as it comes. An empty piece is the end.
-    pub phone_sound: std.sync.Channel<Vec<u8>>
+    /// What a phone records, as it comes, with the name of its recording. An empty piece is the end.
+    pub phone_sound: std.sync.Channel<(str, Vec<u8>)>
 }
 
 pub fn Shared.release(move a: Shared) needs { std.os.Libc } {
@@ -121,6 +123,8 @@ pub const MEETING: u64 = 1
 pub const PHONE: u64 = 2
 /// The recording key was pressed while the phone recorded.
 pub const PHONE_ENDS: u64 = 3
+/// The phone's recording was cancelled here.
+pub const PHONE_DROPS: u64 = 4
 /// The program name in the history of a phone's recording begins with this.
 pub const FROM_PHONE: str = "mluva-web:"
 
@@ -395,7 +399,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, st
     }
     if other == MEETING {
         let _ = a.desk.send(.Dropped)
-        fail failed("Finish the meeting before starting a dictation.")
+        fail failed("Finish the explicit Meeting capture or retry before starting dictation.")
     }
     show(a, bell) { mut s =>
         s.phase = .Preparing
@@ -491,7 +495,7 @@ priv const GLANCE_NS: u64 = 100_000_000
 priv const ARRIVES_NS: u64 = 3_000_000_000
 
 /// A phone's finished recording, or `.None` when it was thrown away. Until then its sound goes to `pieces` as it comes.
-priv fn phone_ears(a: Shared, id: str, pieces: std.sync.Channel<Vec<u8>>, dropped: std.sync.Atomic<bool>) -> Option<(Vec<u8>, bool)> needs { std.sys.Clock } {
+priv fn phone_ears(a: Shared, bell: std.os.Fd, id: str, pieces: std.sync.Channel<Vec<u8>>, dropped: std.sync.Atomic<bool>) -> Option<(Vec<u8>, bool)> needs { std.os.Libc, std.sys.Clock } {
     defer pieces.close()
     let sent: u64 = 0
     let until: Option<u64> = .None
@@ -500,19 +504,23 @@ priv fn phone_ears(a: Shared, id: str, pieces: std.sync.Channel<Vec<u8>>, droppe
     while whole.is_none() {
         if until is .Some(end) && std.sys.Clock.now() > end { break }
         match a.phone_sound.recv_timeout(GLANCE_NS) {
-            .Ok(piece) => if piece.is_empty() { until = .Some(std.sys.Clock.now() + ARRIVES_NS) } else {
+            // What an earlier recording left behind is not this one's.
+            .Ok((from, piece)) => if from != id { continue } else if piece.is_empty() { until = .Some(std.sys.Clock.now() + ARRIVES_NS) } else {
                 sent += piece.len()
                 let _ = pieces.send(piece.clone())
+                let loud = level(piece)
+                show(a, bell) { mut s => s.level = loud }
             }
             .Err(.Closed) => break
             .Err(_) => ()
         }
         while a.orders.try_recv() is .Ok(o) {
             match o {
-                .Phone { id: this, pcm, incognito } => if this == id { whole = .Some((pcm.clone(), incognito)) } else { others.push(o.clone()) }
+                .Phone { id: this, pcm, incognito, .. } => if this == id { whole = .Some((pcm.clone(), incognito)) } else { others.push(o.clone()) }
                 // Either device may end the phone's recording.
                 .Toggle(_) | .Continue(_) => { a.talking.store(PHONE_ENDS, .Relaxed); let _ = a.desk.send(.Dropped) }
-                .Release | .Cancel => ()
+                .Release => ()
+                .Cancel => { a.talking.store(PHONE_DROPS, .Relaxed); let _ = a.desk.send(.Dropped); until = .Some(0) }
                 .Quit => { others.push(.Quit); until = .Some(0) }
                 _ => others.push(o.clone())
             }
@@ -528,28 +536,39 @@ priv fn with_phone(a: Shared, mut brain: Brain, bell: std.os.Fd, id: str)
 needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, speech.Socket } {
     let config = a.config.with { mut c => c.clone() }
     let setup = a.keys.with { mut k => mluva.setup.speech_setup(config, k) }
+    let now = std.sys.Clock.now()
+    show(a, bell) { mut s =>
+        s.phase = .Recording
+        s.started_ns = now
+        s.preview = ""
+        s.level = 0.0
+        s.conversation = ""
+    }
     let pieces = std.sync.Channel.unbounded<Vec<u8>>()
     let dropped = std.sync.Atomic.new(false)
     let live = Live {}
     let whole: Option<(Vec<u8>, bool)> = scope {
-        let ears = fork { phone_ears(a, id, pieces, dropped) }
+        let ears = fork { phone_ears(a, bell, id, pieces, dropped) }
         if setup.live() && !config.prefers_batch() { live = follow(a, setup, bell, pieces, dropped) } else if setup.provider is "local" | "litellm" { glimpse(a, mut brain, setup, config, bell, pieces, dropped) }
         while (try pieces.recv()) is .Ok(_) {}
         std.tasks.Task.join_ok(move ears)
     }
     std.sync.Channel.release(move pieces)
-    if whole is .Some((pcm, incognito)) { from_phone(a, mut brain, bell, id, pcm, incognito, live) }
+    if whole is .Some((pcm, incognito)) { from_phone(a, mut brain, bell, id, pcm, config, incognito, live) }
 }
 
 /// Recognises a phone's recording as if it had been dictated here. Only the clipboard gets the words.
-priv fn from_phone(a: Shared, mut brain: Brain, bell: std.os.Fd, id: str, pcm: [u8], incognito: bool, live: Live)
+priv fn from_phone(a: Shared, mut brain: Brain, bell: std.os.Fd, id: str, pcm: [u8], chosen: store.Config, incognito: bool, live: Live, inbox: bool = false)
 needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, speech.Socket } {
     show(a, bell) { mut s =>
         s.phase = .Processing
         s.preview = ""
     }
-    let config = a.config.with { mut c => c.clone() }
-    if incognito { config.incognito_mode = true }
+    // The settings of its start count, also for one that began before or after Incognito.
+    let config = chosen.clone()
+    config.incognito_mode = incognito
+    // What the phone recorded alone always goes to Scribe.
+    if inbox { config.transcription_provider = "elevenlabs" }
     let setup = a.keys.with { mut k => mluva.setup.speech_setup(config, k) }
     let file = ""
     if !config.incognito_mode {
@@ -571,7 +590,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, st
         session: id.clone(), config: config.clone(), heard, file, route: route_name(setup.provider, setup.model, was_live)
         fallback: if was_live { .None } else { live.fallback.clone() }
         recognition_ms: if was_live { milliseconds(live.took_ns) } else { milliseconds(std.sys.Clock.now() - from) }
-        spoken_ms: (pcm.len() / 32).to_i64(), application: "$FROM_PHONE$id"
+        spoken_ms: (pcm.len() / 32).to_i64(), application: "$FROM_PHONE$id", plain: inbox
     }))
 }
 
@@ -628,8 +647,8 @@ pub fn run(a: Shared, bell: std.os.Fd) needs { std.os.Libc, std.sys.Fs, std.sys.
                 .Quit => true
                 .Toggle(goal) => dictate(a, mut brain, bell, goal, "")?
                 .Continue(id) => dictate(a, mut brain, bell, .Copy, id)?
-                .Phone { id, pcm, incognito } => {
-                    from_phone(a, mut brain, bell, id, pcm, incognito, Live {})
+                .Phone { id, pcm, incognito, inbox } => {
+                    from_phone(a, mut brain, bell, id, pcm, a.config.with { mut c => c.clone() }, incognito, Live {}, inbox)
                     false
                 }
                 .PhoneBegins(id) => {

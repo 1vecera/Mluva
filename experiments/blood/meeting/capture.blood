@@ -115,13 +115,17 @@ priv fn Capture.settle(mut c: Capture) needs { std.sys.Fs, std.sys.Clock, std.sy
 pub fn Capture.finish(move c: Capture) -> Recording needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process } fails { Trouble } {
     let open = move c
     defer open.cancel()
+    // One that ended by itself is missing something, even with sound.
+    let (mic_lost, sink_lost) = (open.microphone.ended, open.system.ended)
     open.settle()?
     let mic = open.microphone.tape.len >= 2
     let sink = open.system.tape.len >= 2
     if !mic && !sink { fail trouble("Meeting capture produced no usable microphone or system audio.") }
     let r = Recording { id: open.id.clone(), path: if open.folder.is_empty() { "" } else { std.path.join(open.folder, "${open.id}.wav") } }
     if mic { r.sources.push(.Microphone) } else { r.warnings.push("Microphone audio was unavailable; this meeting contains system audio only.") }
+    if mic && mic_lost { r.warnings.push("Microphone audio ended before the meeting did.") }
     if sink { r.sources.push(.System) } else { r.warnings.push("System audio was unavailable; this meeting contains microphone audio only.") }
+    if sink && sink_lost { r.warnings.push("System audio ended before the meeting did.") }
     let joined: Result<(), std.sys.IoError> = try {
         let whole = Tape.open(r.path)?
         let written: Result<(), std.sys.IoError> = try {

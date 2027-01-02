@@ -94,9 +94,8 @@ pub enum News {
     /// Something the person should read.
     Said(str)
     CopyThis { text: str, said: str }
-    /// What became of a phone's recording, and the page's latest ones.
+    /// What became of a phone's recording.
     Phoned { id: str, answer: phone.Answer }
-    PhoneRows(Vec<phone.Reply>)
     Targets(Vec<Row>)
     Details(Details)
     /// The kept sound of a recording, for the recorder to recognise again.
@@ -402,7 +401,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
         annotate.remove_frames(s.folder)
     }
     // The history holds only what was said; whoever gets the words also gets the way to the drawing.
-    let text = d.prepared(t.config, heard.text, t.application)
+    let text = if t.plain { heard.text.clone() } else { d.prepared(t.config, heard.text, t.application) }
     let loose = Conversation { title: if t.config.incognito_mode { "Incognito dictation" } else { store.fallback_title(text) }, text: text.clone(), raw: heard.text.clone() }
     if kept {
         let id = ""
@@ -474,21 +473,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
         .Ok(_) => if d.sent.text.is_empty() { "No speech detected." } else { "" }
     }
     let _ = news.send(.Phoned { id: t.session.clone(), answer: phone.Answer { text: d.sent.text.clone(), copied: d.sent.copied, message } })
-    let _ = news.send(.PhoneRows(d.phoned()?))
     done?
-}
-
-/// The page's latest recordings.
-priv fn Desk.phoned(mut d: Desk) -> Vec<phone.Reply> needs { std.sys.Fs } fails { store.Error } {
-    let rows: Vec<phone.Reply> = []
-    for e in d.history.sent_to(mluva.engine.FROM_PHONE, 30)? {
-        let id = e.application_identifier ?? ""
-        rows.push(phone.Reply {
-            identifier: id[mluva.engine.FROM_PHONE.len()..id.len()].clone(), phase: if e.delivered_text.is_empty() { "failed" } else { "completed" }
-            text: e.delivered_text.clone(), copied: e.delivery_outcome == "copied"
-        })
-    }
-    rows
 }
 
 /// Puts the second recognition of a kept recording in place of the first.
@@ -703,7 +688,6 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
             }
         }
         defer desk.close()
-        if (try desk.phoned()) is .Ok(rows) { let _ = news.send(.PhoneRows(rows)) }
         let _ = try desk.prune(config.with { mut c => c.clone() })
         if real {
             let cut = (try desk.adopt(config.with { mut c => c.clone() }, began)).ok() ?? 0

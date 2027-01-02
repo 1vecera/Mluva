@@ -430,6 +430,23 @@ test "the present app's SQLite and this package read each other's files" {
     }
 }
 
+test "the phone page finds its finished recordings beside the running app" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let path = "${folder.path()}/history.sqlite3"
+        let h = History.open(path)?
+        defer History.close(move h)
+        for (raw, name) in [("One", "web:a"), ("", "web:b"), ("Three", "other"), ("Four", "web:c")] {
+            let _ = h.add(NewEntry { application_identifier: .Some(name.clone()), ..dictation(raw, raw) })?
+        }
+        assert latest_words(path, "web:", "", 30)?.len() == 2
+        assert latest_words(path, "web:", "a", 1)?[0].delivered_text == "One"
+        // A failed one is not finished, so the phone may send it again.
+        assert latest_words(path, "web:", "b", 1)?.is_empty()
+    }
+}
+
 test "a worker thread can own the database" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.r#test.TempDir.new()?

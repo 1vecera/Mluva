@@ -188,7 +188,7 @@ priv fn upload(desk: std.sync.Shared<std.sync.Mutex<Desk>>, id: str, req: http.R
     let received = req.body_bytes()
     if received.is_empty() { fail Refused { status: 400, message: "The recording is empty." } }
     let format = format_of(req.header("content-type") ?? "") ?? fail Refused { status: 415, message: "Unsupported recording format." }
-    let recording = Recording { identifier: id.clone(), sound: received.to_vec(), incognito: Computer.incognito() }
+    let recording = Recording { identifier: id.clone(), sound: received.to_vec(), incognito: Computer.incognito(), inbox: true }
     let reply = std.sync.Shared.with_mutex(desk, { mut d => d.upload(move recording, format)? })
     http.Response.json(202, reply)
 }
