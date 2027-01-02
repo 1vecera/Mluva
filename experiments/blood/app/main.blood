@@ -15,7 +15,7 @@ priv enum Win {
 }
 
 /// Where the text editor is in the main window.
-fn editor_place() -> ui.Id { ui.key("main").child("window").child("frame").child("body").child("page").child("content").child("workspace").child("workspace").child("editor").child("text") }
+fn editor_place() -> ui.Id { ui.key("main").child("window").child("frame").child("body").child("page").child("content").child("workspace").child("workspace") }
 
 priv enum Msg { Bell, Second, Ink { screen: u64, x: f32, y: f32 }, Theme, Hide, Window(mluva.window.Msg), Wheel(mluva.wheel.Msg) }
 
@@ -158,7 +158,7 @@ priv fn App.command(mut a: App, place: mluva.control.Place) needs { std.sys.Cloc
     if place is .Keep { mluva.window.update(mut a.window, .Agent(.Keep)); return }
     a.visible = true
     match place {
-        .History => mluva.window.update(mut a.window, .Show(.History))
+        .History => mluva.window.update(mut a.window, .Past)
         .Settings => mluva.window.update(mut a.window, .Show(.Settings))
         .Commands => mluva.window.update(mut a.window, .Commands(true))
         .Latest => a.window.open_latest()
@@ -343,6 +343,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                 })
                 sh.on_close(.Hide)
                 if a.window.workspace.editor.blinks() { sh.every("caret", std.time.millis(530), .Window(.Workspace(.Edit(.Blink)))) }
+                if a.window.history.blinks() { sh.every("correction-caret", std.time.millis(530), .Window(.History(.Edit(.Blink)))) }
                 sh.fd(bell_fd, .Bell)
                 sh.every("theme", std.time.millis(3_000), .Theme)
                 if a.overlay.phase is .Recording || a.window.settings.models.busy || a.window.notice.len() > 0 || a.window.settings.account.ticks() || a.window.settings.unsaved > 0 || a.window.settings.phone_changed > 0 || a.window.workspace.changed_ns > 0 { sh.every("clock", std.time.millis(200), .Second) }
@@ -451,7 +452,12 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                             let _ = jobs.send(.SaveKey { provider, key })
                             asked = ""
                         }
-                        .Paste => a.window.workspace.paste(mluva.platform.clipboard(), t, mut a.window.asks)
+                        .Paste(board) => {
+                            let text = mluva.platform.clipboard(board is .Marked)
+                            if a.window.page is .History { a.window.history.paste(text, mut a.window.asks) } else { a.window.workspace.paste(text, t, mut a.window.asks) }
+                        }
+                        .Mark(text) => mluva.platform.mark(text)
+                        .Quit => shared.order(.Quit)
                         .Models(ask) => { let _ = models.send(move ask) }
                         .Ink(next) => {
                             shared.drawing.with { mut d => d = next.clone() }
@@ -487,6 +493,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                             .ShowText(text) => {
                                 a.window.workspace.save(t, true, mut a.window.asks)
                                 a.window.workspace.show(mluva.desk.Conversation { title: "Incognito meeting", text: text.clone(), raw: text })
+                                a.window.workspace.watching = false
                                 a.window.page = .Workspace
                             }
                             .Timing { id, stage, provider, outcome, seconds } => { let _ = shared.desk.send(.Meeting { id, stage, provider, outcome, seconds }) }
@@ -497,7 +504,15 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
             },
             )
         } {
-            mluva.editor.tend(mut r, .Main, editor_place(), mut app.window.workspace.editor)
+            mluva.editor.tend(mut r, .Main, editor_place().child("editor").child("text"), mut app.window.workspace.editor)
+            mluva.editor.tend(mut r, .Main, editor_place().child("heard").child("take-${app.window.workspace.take}").child("text"), mut app.window.workspace.heard)
+            if app.window.history.place() is .Some(at) && app.window.history.correcting is .Some((which, words)) {
+                let next = words.clone()
+                mluva.editor.tend(mut r, .Main, at, mut next)
+                app.window.history.correcting = .Some((which.clone(), next))
+            }
+            let narrow = if r.window(.Main) is .Some(info) { info.w > 0.0 && info.w < mluva.window.NARROW } else { false }
+            if narrow != app.window.narrow { app.window.narrow = narrow; r.invalidate(.Main) }
             shared.choosing.store(app.window.agent.wheel.open, .Relaxed)
             let now = app.wanted_keys()
             if now != bound { bound = now.clone(); app.window.agent.wheel.transcript_key = now.record.clone(); let _ = wanted.send(now) }

@@ -303,6 +303,7 @@ pub fn History.delete(mut h: History, identifier: str) needs { std.sys.Fs } fail
     for entry in group {
         h.erase_audio(entry)?
         remove_note(h, entry.identifier)?
+        remove_screenshots(mut h, entry.identifier)?
         delete_row(mut h.db, entry.identifier)?
     }
 }
@@ -325,6 +326,7 @@ pub fn History.prune(mut h: History, days: i64, excluded: [str], now: std.time.T
         if kept { continue }
         for entry in group.entries {
             remove_note(h, entry.identifier)?
+            remove_screenshots(mut h, entry.identifier)?
             // A path outside the managed folder is not ours to erase, and must not keep the row either.
             let erased = try h.erase_audio(entry)
             if erased is .Err(e) && !(e is .Invalid { .. }) { fail e }

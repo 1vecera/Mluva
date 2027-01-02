@@ -127,7 +127,7 @@ test "typing replaces the selection, and copy, cut and paste move text" {
     assert s.words() == " two three" && s.take_copy() == .Some("one")
     s.do(.Go { step: .End, extend: false })
     s.do(.Paste)
-    assert s.take_paste() && !s.take_paste()
+    assert s.take_paste() == .Some(.Clipboard) && s.take_paste() is .None
     s.paste(" kůň\r\nx")
     assert s.words() == " two three kůň\nx" && s.caret == s.doc.len()
     s.do(.All)

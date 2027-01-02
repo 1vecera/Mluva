@@ -1,6 +1,9 @@
 /// The main window: header, history sidebar, one page, and the command list over it.
 namespace mluva.window
 
+/// Below this width the sidebar lies over the page and the buttons shrink to icons.
+pub const NARROW: f32 = 736.0
+
 @derive(Copy, Eq)
 pub enum Page { Workspace, History, Meeting, Settings }
 
@@ -12,8 +15,11 @@ pub enum Ask {
     Copy { text: str, said: str }
     Retry { id: str, file: str }
     SaveKey { provider: str, key: str }
-    /// Wants the clipboard's text in the editor.
-    Paste
+    /// Wants the clipboard's text, or the marked text, in the editor.
+    Paste(mluva.editor.Board)
+    /// Offers marked text to the middle mouse button.
+    Mark(str)
+    Quit
     /// Gives a field the keyboard.
     Focus(ui.Id)
     Agent(mluva.agent.Ask)
@@ -28,7 +34,22 @@ pub enum Ask {
 
 pub enum Msg {
     Show(Page)
+    /// Opens a part of the settings.
+    Section(mluva.settings.Section)
     Sidebar
+    /// Folds the sidebar away over a narrow window.
+    Cover
+    /// The menu at the right of the header.
+    Menu(bool)
+    Quit
+    /// Opens History at the conversation in view.
+    Past
+    Live
+    Latest
+    Save
+    /// The actions of a conversation in the sidebar.
+    RowMenu(str)
+    RenameRow(str)
     Commands(bool)
     CommandQuery(str)
     CommandStep(i64)
@@ -52,6 +73,15 @@ pub struct State {
     pub page: Page = .Workspace
     pub look: mluva.look.Look
     pub sidebar: bool = false
+    /// Whether the window is narrow, where the sidebar lies over the page while `peek` is set.
+    pub narrow: bool = false
+    peek: bool = false
+    pub menu: bool = false
+    row_menu: str = ""
+    /// The conversation whose title is edited as soon as it is open.
+    renaming: str = ""
+    /// Whether a recording was under way at the last turn.
+    was_busy: bool = false
     trouble: str = ""
     /// The recording, as the overlay shows it.
     pub live: mluva.engine.Shown = mluva.engine.Shown {}
@@ -102,9 +132,15 @@ pub fn State.hear(mut s: State, move n: mluva.desk.News) {
         }
         .Opened(c) => {
             s.workspace.save(s.now_ns, true, mut s.asks)
-            s.workspace.show(move c)
+            s.turn_to(move c)
             s.page = .Workspace
         }
+        // Somebody who looks at another conversation meanwhile is not taken away from it.
+        .Ready(c) => if s.workspace.watching || c.id.is_empty() || c.id == s.workspace.open.id {
+            s.workspace.save(s.now_ns, true, mut s.asks)
+            s.turn_to(move c)
+        }
+        .Saved(done) => if s.workspace.changed_ns == 0 { s.workspace.keeping = if done { .Saved } else { .Failed } }
         .Heard { id, text, extra } => s.agent.recognized(text, id, extra)
         // Nothing can be saved into a conversation that is gone.
         .Gone(id) => if s.workspace.open.id == id { s.workspace.show(mluva.desk.Conversation {}) }
@@ -114,7 +150,7 @@ pub fn State.hear(mut s: State, move n: mluva.desk.News) {
             if s.settings.unsaved == 0 { s.settings.config = move c }
             s.refresh()
         }
-        .Targets(rows) => if s.workspace.merging is .Some(_) { s.workspace.targets = move rows }
+        .Targets(rows) => if s.workspace.asked is .Merge { .. } { s.workspace.targets = move rows }
         .Details(d) => s.history.show(move d)
         .Retry { id, file } => s.asks.push(.Retry { id, file })
         .OwnWords(w) => s.settings.words = move w
@@ -125,8 +161,29 @@ pub fn State.hear(mut s: State, move n: mluva.desk.News) {
     }
 }
 
+/// Shows a conversation instead of the live words, and goes on with what was wanted of it.
+priv fn State.turn_to(mut s: State, move c: mluva.desk.Conversation) {
+    let id = c.id.clone()
+    s.workspace.watching = false
+    s.workspace.show(move c)
+    if !id.is_empty() && s.renaming == id { s.workspace_says(.EditTitle) }
+    s.renaming = ""
+}
+
+priv fn State.workspace_says(mut s: State, move m: mluva.workspace.Msg) { mluva.workspace.update(mut s.workspace, move m, s.now_ns, mut s.asks) }
+
+/// Turns the page to the live words when a recording begins, and hands them on.
+priv fn State.follow_live(mut s: State) {
+    let busy = mluva.workspace.busy(s.live.phase)
+    let begins = busy && !s.was_busy
+    s.was_busy = busy
+    if begins { s.page = .Workspace; s.row_menu = "" }
+    s.workspace.listen(s.live, begins, s.now_ns)
+}
+
 /// Once per turn: a waiting message stays a draft as soon as its text is edited or no longer in view.
 pub fn State.tick(mut s: State) {
+    s.follow_live()
     s.agent.busy = !(s.live.phase is .Idle | .Failed)
     if s.live.phase is .Processing | .Idle | .Failed && s.agent.heard_start { s.agent.released(); s.agent.heard_start = false }
     if s.live.phase is .Recording {
@@ -146,130 +203,197 @@ pub fn State.tick(mut s: State) {
     while (try s.meeting.asks.remove(0)) is .Ok(ask) { s.asks.push(.Meeting(move ask)) }
 }
 
-pub struct Command { title: str, words: str, keys: str, icon: str }
+pub struct Command { title: str, words: str, keys: str, icon: str, does: Msg, on: bool = true }
 
-const COMMANDS: u64 = 8
+/// Whether a saved or a loose text is in view.
+priv fn State.reading(s: State) -> bool { s.page is .Workspace && !s.workspace.live(s.live.phase) && !(s.workspace.open.id.is_empty() && s.workspace.editor.words().is_empty()) }
 
-/// The commands, always in the same order; `run` acts on the same numbers.
-fn command(s: State, i: u64) -> Command {
-    match i {
-        0 => Command { title: if s.live.phase is .Recording { "Stop dictation" } else { "Start dictation" }, words: "record microphone capture", keys: "", icon: if s.live.phase is .Recording { mluva.icon.STOP } else { mluva.icon.MIC } }
-        1 => Command { title: "Copy current text", words: "clipboard output result", keys: "Ctrl Shift C", icon: mluva.icon.COPY }
-        2 => Command { title: "New conversation", words: "empty start", keys: "Ctrl N", icon: mluva.icon.PLUS }
-        3 => Command { title: "History", words: "archive search", keys: "Ctrl H", icon: mluva.icon.CLOCK }
-        4 => Command { title: "Toggle history sidebar", words: "navigation show hide", keys: "Ctrl B", icon: mluva.icon.SIDEBAR }
-        5 => Command { title: "Meeting recording", words: "capture microphone computer sound speakers", keys: "", icon: mluva.icon.PEOPLE }
-        6 => Command { title: "Settings", words: "speech models appearance preferences", keys: "Ctrl ,", icon: mluva.icon.SETTINGS }
-        _ => Command { title: "Workspace", words: "home conversation", keys: "", icon: mluva.icon.HOME }
-    }
-}
-
-fn run(i: u64) -> Msg {
-    match i {
-        0 => .Record
-        1 => .Copy
-        2 => .New
-        3 => .Show(.History)
-        4 => .Sidebar
-        5 => .Show(.Meeting)
-        6 => .Show(.Settings)
-        _ => .Show(.Workspace)
-    }
+/// Every command, always in the same order.
+priv fn all_commands(s: State) -> Vec<Command> {
+    let record = match s.live.phase { .Preparing => "Cancel preparation", .Recording => "Stop dictation", _ => "Start dictation" }
+    let c = s.settings.config
+    let list: Vec<Command> = [
+        Command { title: record, words: "record microphone capture F9", keys: "", icon: if s.live.phase is .Recording { mluva.icon.STOP } else { mluva.icon.MIC }, does: .Record }
+        Command { title: "Copy current text", words: "clipboard output result", keys: "Ctrl Shift C", icon: mluva.icon.COPY, does: .Copy, on: s.reading() && !s.workspace.editor.words().is_empty() }
+        Command { title: "Save edits", words: "keep document note", keys: "Ctrl S", icon: mluva.icon.CHECK, does: .Save, on: s.reading() && !s.workspace.open.id.is_empty() && !s.settings.config.incognito_mode }
+        Command { title: "New conversation", words: "empty start", keys: "Ctrl N", icon: mluva.icon.PLUS, does: .New }
+        Command { title: "History", words: "archive search", keys: "Ctrl H", icon: mluva.icon.CLOCK, does: .Past }
+        Command { title: "Live conversation", words: "current recording return", keys: "", icon: mluva.icon.MIC, does: .Live, on: mluva.workspace.busy(s.live.phase) }
+        Command { title: "Latest conversation", words: "newest last", keys: "", icon: mluva.icon.CLOCK, does: .Latest }
+        Command { title: "Toggle history sidebar", words: "navigation show hide", keys: "Ctrl B", icon: mluva.icon.SIDEBAR, does: .Sidebar }
+        Command { title: "Workspace", words: "home conversation", keys: "", icon: mluva.icon.HOME, does: .Show(.Workspace) }
+        Command { title: "Meeting recording", words: "capture microphone computer sound speakers", keys: "", icon: mluva.icon.PEOPLE, does: .Show(.Meeting) }
+        Command { title: "Settings", words: "speech models appearance preferences", keys: "Ctrl ,", icon: mluva.icon.SETTINGS, does: .Show(.Settings) }
+        Command { title: "Settings · Welcome and provider setup", words: "onboarding speech recognition local cloud model", keys: "", icon: mluva.icon.HOME, does: .Section(.Speech) }
+        Command { title: "Settings · Workspace · Floating widget position", words: "recorder appearance left center right", keys: "", icon: mluva.icon.SETTINGS, does: .Section(.Recorder) }
+    ]
+    let places = ["Lower left", "Bottom", "Lower right"]
+    let names = ["bottom-left", "bottom-center", "bottom-right"]
+    for i in 0..places.len() { list.push(Command { title: "Settings · Widget position: ${places[i]}", words: "settings preferences", keys: "", icon: if c.widget_position == names[i] { mluva.icon.CHECK } else { mluva.icon.SETTINGS }, does: .Settings(.Set(.Position(i))) }) }
+    let twelve = c.time_format == "12h"
+    list.push(Command { title: "Settings · Time format: 24-hour · 14:30", words: "settings preferences", keys: "", icon: if twelve { mluva.icon.SETTINGS } else { mluva.icon.CHECK }, does: .Settings(.Set(.TwelveHours(false))) })
+    list.push(Command { title: "Settings · Time format: 12-hour · 2:30 PM", words: "settings preferences", keys: "", icon: if twelve { mluva.icon.CHECK } else { mluva.icon.SETTINGS }, does: .Settings(.Set(.TwelveHours(true))) })
+    for (section, title) in mluva.settings.ROWS { list.push(Command { title: "Settings · ${section.name()} · $title", words: "preferences configure", keys: "", icon: mluva.icon.SETTINGS, does: .Section(section) }) }
+    list
 }
 
 /// The commands whose name or keywords hold every word typed.
-pub fn matching(s: State) -> Vec<u64> {
-    let found: Vec<u64> = []
-    for i in 0..COMMANDS {
-        let c = command(s, i)
+pub fn matching(s: State) -> Vec<Command> {
+    let typed = s.command_query.lower().split_whitespace()
+    all_commands(s).filter({ c =>
         let hay = "${c.title} ${c.words}".lower()
-        let all = true
-        for word in s.command_query.lower().split_whitespace() { if !hay.contains(word) { all = false } }
-        if all { found.push(i) }
-    }
-    found
+        typed.all({ word => hay.contains(word) })
+    })
 }
 
 priv fn header(mut v: ui.View<Msg>, s: State) {
     let l = s.look
     v.row("header", ui.Box { h: .Fixed(38.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
-        mluva.look.icon_button(mut v, l, "sidebar", mluva.icon.SIDEBAR, "Show or hide the history sidebar", s.sidebar, .Sidebar)
-        mluva.look.icon_button(mut v, l, "home", mluva.icon.HOME, "Workspace", false, .Show(.Workspace))
+        mluva.look.icon_button(mut v, l, "sidebar", mluva.icon.SIDEBAR, "Show or hide the history sidebar", s.page is .Workspace && (if s.narrow { s.peek } else { s.sidebar }), .Sidebar)
+        mluva.look.icon_button(mut v, l, "home", mluva.icon.HOME, "Conversations", false, .Show(.Workspace))
         v.space()
         let name = match s.page { .Workspace => "", .Meeting => "Meeting", .History => "History", .Settings => "Settings" }
-        if name.len() > 0 { mluva.look.line(mut v, l, "page", name, .Quiet) }
+        if name.len() > 0 && !s.narrow { mluva.look.line(mut v, l, "page", name, .Quiet) }
         v.space()
+        mluva.look.icon_button(mut v, l, "account", mluva.icon.REFRESH, "Account sync · Sign in and manage devices", false, .Section(.Account))
         mluva.look.icon_button(mut v, l, "commands", mluva.icon.COMMANDS, "Commands", s.commands_open, .Commands(!s.commands_open))
         mluva.look.icon_button(mut v, l, "settings", mluva.icon.SETTINGS, "Settings", s.page is .Settings, .Show(.Settings))
+        mluva.look.icon_button(mut v, l, "menu", mluva.icon.MENU, "Mluva menu", s.menu, .Menu(!s.menu))
     }
+}
+
+/// The header's menu, under its button.
+priv fn menu(mut v: ui.View<Msg>, s: State) {
+    let l = s.look
+    v.col("menu", ui.Box { h: .Fill, align: .End, pad: ui.Insets { left: 16.0, top: 38.0, right: 8.0, bottom: 16.0 } }) { mut v =>
+        v.on_click(.Menu(false))
+        let paper = v.style(ui.Style { bg: .Some(l.c.surface), border: .Some(l.wash(0.16)), border_w: 1.0, radius: 4.0, shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.2, overlay: true, ..ui.Style.plain() })
+        v.col("paper", ui.Box { style: paper, w: .Fixed(220.0), gap: 2.0, pad: ui.Insets.all(6.0) }) { mut v =>
+            menu_line(mut v, l, "Commands", .Commands(true))
+            menu_line(mut v, l, "Latest conversation", .Latest)
+            menu_line(mut v, l, "Manage history", .Past)
+            menu_line(mut v, l, "Meeting recording", .Show(.Meeting))
+            menu_line(mut v, l, "Vocabulary and snippets", .Section(.Words))
+            mluva.look.divider(mut v, l, "line")
+            menu_line(mut v, l, "Quit Mluva", .Quit)
+            v.key(.Escape, ui.Mods {}, .Menu(false))
+        }
+    }
+}
+
+priv fn menu_line(mut v: ui.View<Msg>, l: mluva.look.Look, label: str, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.wash(0.065)), radius: mluva.look.RADIUS, pad: ui.Insets.xy(10.0, 4.0), text_align: .Some(.Left), ..l.style(.Body) })
+    v.button_box(label, label, .Fill, .Fixed(30.0), st, move msg)
 }
 
 priv fn sidebar(mut v: ui.View<Msg>, s: State) {
     let l = s.look
-    let st = v.style(ui.Style.plain().with_bg(l.wash(0.025)))
+    let st = v.style(ui.Style { overlay: s.narrow, ..ui.Style.plain().with_bg(if s.narrow { l.c.surface } else { l.wash(0.025) }) })
+    let busy = mluva.workspace.busy(s.live.phase)
     v.col("sidebar", ui.Box { style: st, w: .Fixed(224.0), h: .Fill, gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
         v.row("brand", ui.Box { gap: 8.0, align: .Center, h: .Fixed(32.0) }) { mut v =>
             mluva.icon.draw(mut v, "mark", mluva.icon.MARK, 20.0, l.c.ink_secondary)
             mluva.look.line(mut v, l, "name", "Mluva", .Strong)
         }
-        mluva.look.button(mut v, l, "new", "New conversation", .Plain, .New)
+        if busy {
+            mluva.look.icon_text_button(mut v, l, "live", mluva.icon.MIC, "Live conversation", if s.workspace.live(s.live.phase) { .Plain } else { .Primary }, .Live)
+        } else { mluva.look.button(mut v, l, "new", "New conversation", .Plain, .New) }
         mluva.look.field(mut v, l, "search", "Search history", s.search, .Fill, { move t => .Search(move t) })
         v.scroll("rows", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
-            for i in 0..s.rows.len() {
-                let row = s.rows[i]
-                let on = s.workspace.open.id == row.id && s.page is .Workspace
-                let row_st = v.style(ui.Style { bg: .Some(if on { l.c.action.with_alpha(0.08) } else { ui.Color.clear() }), hover_bg: .Some(l.wash(0.055)), radius: mluva.look.RADIUS, pad: ui.Insets.xy(8.0, 6.0), ..ui.Style.plain() })
-                v.col(row.id, ui.Box { style: row_st, gap: 1.0 }) { mut v =>
-                    v.on_click(.Open(row.id.clone()))
-                    mluva.look.clipped(mut v, l, "title", row.title, if on { .Action } else { .Body })
-                    mluva.look.clipped(mut v, l, "when", row.when, .Small)
-                }
-            }
-            if s.rows.len() == 0 { mluva.look.text(mut v, l, "none", if s.search.len() > 0 { "No matching conversations" } else { "Your conversations appear here." }, .Small) }
+            for i in 0..s.rows.len() { sidebar_row(mut v, s, s.rows[i], busy) }
+            if s.rows.len() == 0 { mluva.look.text(mut v, l, "none", if s.search.len() > 0 { "No matching conversations" } else { "Your history will appear here." }, .Small) }
             if s.more { mluva.look.button(mut v, l, "more", "Show more", .Plain, .More) }
         }
         mluva.look.button(mut v, l, "manage", "Manage history", .Plain, .Show(.History))
     }
 }
 
-/// The record button, always at the same place.
-priv fn dock(mut v: ui.View<Msg>, s: State) {
+priv fn sidebar_row(mut v: ui.View<Msg>, s: State, row: mluva.desk.Row, busy: bool) {
     let l = s.look
-    v.row("dock", ui.Box { h: .Fixed(46.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 4.0) }) { mut v =>
-        let doing = match s.live.phase { .Idle => "Ready to dictate", .Preparing => "Preparing microphone…", .Recording => "Recording", .Processing => "Transcribing…", .Failed => s.live.preview }
-        mluva.look.two_lines(mut v, l, "status", if s.notice.len() > 0 { s.notice } else if s.trouble.len() > 0 && s.live.phase is .Idle { s.trouble } else { doing }, .Small)
-        v.describe_live_polite()
-        match s.live.phase {
-            .Recording => mluva.look.icon_text_button(mut v, l, "stop", mluva.icon.STOP, "Stop", .Danger, .Record)
-            .Preparing => mluva.look.icon_text_button(mut v, l, "stop", mluva.icon.CLOSE, "Cancel", .Plain, .Record)
-            _ => mluva.look.icon_text_button(mut v, l, "record", mluva.icon.MIC, "Dictate", .Primary, .Record)
+    let on = s.workspace.open.id == row.id && !s.workspace.live(s.live.phase)
+    let row_st = v.style(ui.Style { bg: .Some(if on { l.c.action.with_alpha(0.08) } else { ui.Color.clear() }), hover_bg: .Some(l.wash(0.055)), radius: mluva.look.RADIUS, pad: ui.Insets.xy(8.0, 6.0), ..ui.Style.plain() })
+    // Nothing of a conversation is changed while a recording may still be added to it.
+    let menu = !busy && !s.settings.config.incognito_mode
+    v.row(row.id, ui.Box { style: row_st, gap: 2.0, align: .Center }) { mut v =>
+        v.on_click(.Open(row.id.clone()))
+        if menu { v.on_right_click(.RowMenu(row.id.clone())) }
+        v.describe_label(row.title)
+        v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+            mluva.look.clipped(mut v, l, "title", row.title, if on { .Action } else { .Body })
+            mluva.look.clipped(mut v, l, "when", row.when, .Small)
         }
+        if menu { mluva.look.icon_button(mut v, l, "more", mluva.icon.MORE, "Conversation actions", s.row_menu == row.id, .RowMenu(row.id.clone())) }
+    }
+    if !menu || s.row_menu != row.id { return }
+    let edge = v.style(ui.Style { bg: .Some(l.wash(0.035)), radius: mluva.look.RADIUS, ..ui.Style.plain() })
+    v.col("${row.id}-menu", ui.Box { style: edge, pad: ui.Insets.all(2.0) }) { mut v =>
+        menu_line(mut v, l, "Rename", .RenameRow(row.id.clone()))
+        if row.dictation { menu_line(mut v, l, "Merge with…", .Workspace(.Merge { id: row.id.clone(), title: row.title.clone() })) }
+        menu_line(mut v, l, "Delete…", .Workspace(.Delete { id: row.id.clone(), title: row.title.clone() }))
     }
 }
+
+/// The record button, always at the same place. In a narrow window it takes the whole width.
+priv fn dock(mut v: ui.View<Msg>, s: State) {
+    if s.narrow {
+        v.col("dock", ui.Box { gap: 4.0, pad: ui.Insets.xy(16.0, 6.0) }) { mut v => status(mut v, s); record(mut v, s, .Fill) }
+    } else {
+        v.row("dock", ui.Box { h: .Fixed(46.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 4.0) }) { mut v => status(mut v, s); record(mut v, s, .Hug) }
+    }
+}
+
+priv fn status(mut v: ui.View<Msg>, s: State) {
+    let doing = match s.live.phase { .Idle => "Ready to dictate", .Preparing => "Preparing microphone…", .Recording => "Recording", .Processing => "Transcribing…", .Failed => s.live.preview }
+    mluva.look.two_lines(mut v, s.look, "status", if s.notice.len() > 0 { s.notice } else if s.trouble.len() > 0 && s.live.phase is .Idle { s.trouble } else { doing }, .Small)
+    v.describe_live_polite()
+}
+
+priv fn record(mut v: ui.View<Msg>, s: State, w: ui.Sizing) {
+    let l = s.look
+    match s.live.phase {
+        .Recording => mluva.look.sized_button(mut v, l, "stop", mluva.icon.STOP, "Stop", .Danger, w, .Record)
+        .Preparing => mluva.look.sized_button(mut v, l, "stop", mluva.icon.CLOSE, "Cancel", .Plain, w, .Record)
+        _ => mluva.look.sized_button(mut v, l, "record", mluva.icon.MIC, "Dictate", .Primary, w, .Record)
+    }
+}
+
+/// How many commands are in sight at once; the list moves with the highlighted one.
+priv const IN_SIGHT: u64 = 11
 
 priv fn commands(mut v: ui.View<Msg>, s: State) {
     let l = s.look
     let found = matching(s)
     mluva.look.sheet(mut v, l, "commands", .Commands(false), .CommandStep(0)) { mut v =>
-            mluva.look.field(mut v, l, "query", "Search commands", s.command_query, .Fill, { move t => .CommandQuery(move t) })
-            for n in 0..found.len() {
-                let c = command(s, found[n])
-                let row_st = v.style(ui.Style { bg: .Some(if n == s.command_at { l.wash(0.065) } else { ui.Color.clear() }), hover_bg: .Some(l.wash(0.065)), pad: ui.Insets.xy(10.0, 6.0), radius: mluva.look.RADIUS, ..ui.Style.plain() })
-                v.row_ix(found[n], ui.Box { style: row_st, gap: 10.0, align: .Center }) { mut v =>
-                    v.on_click(.CommandRun(.Some(n)))
-                    mluva.icon.draw(mut v, "icon", c.icon, 16.0, l.c.ink_secondary)
-                    mluva.look.text(mut v, l, "title", c.title, .Body)
-                    mluva.look.line(mut v, l, "keys", c.keys, .Small)
-                }
-            }
-            if found.len() == 0 { mluva.look.text(mut v, l, "none", "No matching command", .Quiet) }
-            command_keys(mut v)
+        mluva.look.field(mut v, l, "query", "Search actions…", s.command_query, .Fill, { move t => .CommandQuery(move t) })
+        let from = if s.command_at >= IN_SIGHT { s.command_at + 1 - IN_SIGHT } else { 0 }
+        v.col("list", ui.Box { gap: 2.0 }) { mut v =>
+            v.on_input { move e => match e.kind {
+                .Wheel { dy, .. } => if dy == 0.0 { .Pass } else { .Send(.CommandStep(if dy > 0.0 { 1 } else { -1 })) }
+                _ => .Pass
+            } }
+            for n in from..std.num.min(from + IN_SIGHT, found.len()) { command_row(mut v, l, found[n], n, n == s.command_at) }
+        }
+        if found.len() == 0 { mluva.look.text(mut v, l, "none", "No matching actions", .Quiet) }
+        mluva.look.text(mut v, l, "help", "↑ ↓ to choose · Enter to run · Esc to close", .Small)
+        command_keys(mut v)
+    }
+}
+
+priv fn command_row(mut v: ui.View<Msg>, l: mluva.look.Look, c: Command, n: u64, at: bool) {
+    let st = v.style(ui.Style { bg: .Some(if at { l.wash(0.065) } else { ui.Color.clear() }), hover_bg: .Some(l.wash(0.065)), pad: ui.Insets.xy(10.0, 6.0), radius: mluva.look.RADIUS, ..ui.Style.plain() })
+    v.row_ix(n, ui.Box { style: st, gap: 10.0, align: .Center }) { mut v =>
+        v.on_click(.CommandRun(.Some(n)))
+        v.describe_label(c.title)
+        mluva.icon.draw(mut v, "icon", c.icon, 16.0, if c.on { l.c.ink_secondary } else { l.c.ink_muted.with_alpha(0.5) })
+        mluva.look.clipped(mut v, l, "title", c.title, if c.on { .Body } else { .Quiet })
+        mluva.look.line(mut v, l, "keys", c.keys, .Small)
     }
 }
 
 /// Bound inside the list, because it covers the window and keeps every other key out.
 priv fn command_keys(mut v: ui.View<Msg>) {
     v.key(.Escape, ui.Mods {}, .Commands(false))
+    v.key(.Char { ch: 'p' }, ui.Mods { cmd: true }, .Commands(false))
     v.key(.Enter, ui.Mods {}, .CommandRun(.None))
     v.key(.Down, ui.Mods {}, .CommandStep(1))
     v.key(.Up, ui.Mods {}, .CommandStep(-1))
@@ -281,7 +405,8 @@ priv fn shortcuts(mut v: ui.View<Msg>) {
     v.key(.Escape, ui.Mods {}, .Escape)
     v.key(.Char { ch: 'p' }, ctrl, .Commands(true))
     v.key(.Char { ch: 'b' }, ctrl, .Sidebar)
-    v.key(.Char { ch: 'h' }, ctrl, .Show(.History))
+    v.key(.Char { ch: 'h' }, ctrl, .Past)
+    v.key(.Char { ch: 's' }, ctrl, .Save)
     v.key(.Char { ch: 'n' }, ctrl, .New)
     v.key(.Char { ch: ',' }, ctrl, .Show(.Settings))
     v.key(.Char { ch: 'c' }, ui.Mods { cmd: true, shift: true }, .Copy)
@@ -296,7 +421,7 @@ pub fn draw(mut v: ui.View<Msg>, s: State) {
             header(mut v, s)
             mluva.account.draw_incoming(mut v, l, s.settings.account)
             v.row("body", ui.Box { h: .Fill }) { mut v =>
-                if s.sidebar { sidebar(mut v, s) }
+                if s.sidebar && !s.narrow && s.page is .Workspace && s.settings.config.welcome_completed { sidebar(mut v, s) }
                 v.col("page", ui.Box.fill()) { mut v =>
                     if !s.settings.config.welcome_completed {
                         v.scope("welcome", .Settings) { mut v => mluva.settings.welcome(mut v, l, s.settings) }
@@ -304,7 +429,7 @@ pub fn draw(mut v: ui.View<Msg>, s: State) {
                     }
                     v.col("content", ui.Box { h: .Fill }) { mut v =>
                         match s.page {
-                            .Workspace => v.scope("workspace", .Workspace) { mut v => mluva.workspace.draw(mut v, l, s.workspace, s.live, s.settings.config.incognito_mode, s.now_ns) }
+                            .Workspace => v.scope("workspace", .Workspace) { mut v => mluva.workspace.draw(mut v, l, s.workspace, s.live, s.settings.config.incognito_mode, s.narrow, s.now_ns) }
                             .History => v.scope("history", .History) { mut v => mluva.history.draw(mut v, l, s.history, s.rows, s.more, s.search) }
                             .Meeting => v.scope("meeting", .Meeting) { mut v => mluva.meeting.draw(mut v, l, s.meeting) }
                             .Settings => v.scope("settings", .Settings) { mut v => mluva.settings.draw(mut v, l, s.settings, s.agent) }
@@ -315,6 +440,13 @@ pub fn draw(mut v: ui.View<Msg>, s: State) {
                 }
             }
         }
+        if s.peek && s.narrow && s.page is .Workspace {
+            v.row("cover", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: 38.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.on_click(.Cover)
+                sidebar(mut v, s)
+            }
+        }
+        if s.menu { menu(mut v, s) }
         if s.commands_open { commands(mut v, s) }
         if s.page is .Workspace { v.scope("workspace-sheet", .Workspace) { mut v => mluva.workspace.sheets(mut v, l, s.workspace) } }
     }
@@ -324,11 +456,49 @@ pub fn update(mut s: State, move m: Msg) {
     match move m {
         .Show(p) => {
             s.page = p
-            s.commands_open = false
+            s.close_lists()
         }
-        .Sidebar => s.sidebar = !s.sidebar
+        .Section(which) => {
+            s.page = .Settings
+            s.close_lists()
+            mluva.settings.update(mut s.settings, .Go(which), s.now_ns, mut s.asks)
+        }
+        // The sidebar belongs to the conversations, so asking for it goes there.
+        .Sidebar => {
+            let there = s.page is .Workspace
+            s.page = .Workspace
+            if s.narrow { s.peek = !there || !s.peek } else { update(mut s, .Settings(.Set(.Sidebar(!there || !s.sidebar)))) }
+        }
+        .Cover => s.peek = false
+        .Menu(open) => s.menu = open
+        .Quit => s.asks.push(.Quit)
+        .Past => {
+            let id = s.workspace.open.id.clone()
+            s.workspace.save(s.now_ns, true, mut s.asks)
+            update(mut s, .Show(.History))
+            s.history.first = id.clone()
+            if !id.is_empty() { s.asks.push(.Library(.Inspect(id))) }
+        }
+        .Live => {
+            s.workspace.watching = true
+            s.peek = false
+            s.page = .Workspace
+        }
+        .Latest => {
+            s.close_lists()
+            s.open_latest()
+        }
+        .Save => if s.page is .Workspace { s.workspace_says(.Save) }
+        .RowMenu(id) => s.row_menu = if s.row_menu == id { "" } else { move id }
+        .RenameRow(id) => {
+            s.row_menu = ""
+            s.renaming = id.clone()
+            s.peek = false
+            s.asks.push(.Library(.Open(move id)))
+        }
         .Commands(open) => {
             s.commands_open = open
+            s.menu = false
             if open { s.focus = .Some(ui.key("main").child("window").child("commands").child("sheet").child("query")) }
             s.command_query = ""
             s.command_at = 0
@@ -343,17 +513,23 @@ pub fn update(mut s: State, move m: Msg) {
         }
         .CommandRun(at) => {
             let found = matching(s)
-            let i = at ?? s.command_at
+            let .Ok(c) = (try found.remove(at ?? s.command_at)) else { return }
+            if !c.on { return }
             s.commands_open = false
-            if i < found.len() { update(mut s, run(found[i])) }
+            update(mut s, c.does)
         }
         .Record => s.asks.push(.Toggle)
         .New => {
             s.workspace.save(s.now_ns, true, mut s.asks)
             s.workspace.show(mluva.desk.Conversation {})
             s.page = .Workspace
+            s.peek = false
         }
-        .Open(id) => s.asks.push(.Library(.Open(move id)))
+        .Open(id) => {
+            s.peek = false
+            s.row_menu = ""
+            s.asks.push(.Library(.Open(move id)))
+        }
         .Search(words) => {
             s.search = move words
             s.limit = 80
@@ -363,19 +539,33 @@ pub fn update(mut s: State, move m: Msg) {
             s.limit += 80
             s.refresh()
         }
-        .Copy => update(mut s, .Workspace(.Copy))
-        .Workspace(w) => mluva.workspace.update(mut s.workspace, move w, s.now_ns, mut s.asks)
+        .Copy => if s.reading() && !s.workspace.editor.words().is_empty() { s.workspace_says(.Copy) }
+        .Workspace(w) => {
+            if w is .Merge { .. } | .Delete { .. } { s.row_menu = ""; s.peek = false }
+            s.workspace_says(move w)
+        }
         .History(h) => match move h {
             .Search(t) => update(mut s, .Search(move t))
             .More => update(mut s, .More)
             other => mluva.history.update(mut s.history, move other, mut s.asks)
         }
         .Meeting(m) => mluva.meeting.update(mut s.meeting, move m)
-        .Escape => if !s.meeting.cancel() && s.live.phase is .Preparing | .Recording | .Processing { s.asks.push(.Agent(.Drop)) }
+        .Escape => {
+            if s.menu || s.peek || !s.row_menu.is_empty() { s.close_lists(); return }
+            if s.meeting.cancel() { return }
+            if mluva.workspace.busy(s.live.phase) { s.asks.push(.Agent(.Drop)) } else if s.page is .Settings { s.page = .Workspace }
+        }
         .Agent(m) => mluva.agent.update(mut s.agent, move m, s.workspace.editor.words())
         .Settings(m) => {
             if m is .Set(.Sidebar(on)) { s.sidebar = on }
             mluva.settings.update(mut s.settings, move m, s.now_ns, mut s.asks)
         }
     }
+}
+
+priv fn State.close_lists(mut s: State) {
+    s.commands_open = false
+    s.menu = false
+    s.peek = false
+    s.row_menu = ""
 }

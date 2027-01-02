@@ -4,9 +4,18 @@ namespace mluva.settings
 @derive(Copy, Eq)
 pub enum Section { Account, Speech, Recording, Recorder, Workspace, Words, Privacy, Advanced }
 
+/// The single settings that the command list leads to.
+pub const ROWS: [(Section, str); 22] = [
+    (.Account, "Sign in and manage devices"), (.Speech, "API key"), (.Speech, "Model"), (.Recording, "Transcription language"), (.Recording, "Recording key")
+    (.Recording, "Spoken structure"), (.Recording, "Annotate the screen while dictating"), (.Recording, "Drawing key"), (.Recording, "Phone recorder")
+    (.Recording, "Enable agent dictation"), (.Recording, "Herdr socket"), (.Recording, "Speak a brief agent status update"), (.Recorder, "Visible transcript lines")
+    (.Recorder, "Recorder background opacity"), (.Workspace, "Show history sidebar by default"), (.Workspace, "History time format"), (.Words, "Vocabulary and snippets")
+    (.Words, "Suggestions"), (.Privacy, "Incognito"), (.Privacy, "Keep audio"), (.Privacy, "Keep history"), (.Advanced, "Privacy-safe timing export")
+]
+
 const SECTIONS: [Section; 8] = [.Account, .Speech, .Recording, .Recorder, .Workspace, .Words, .Privacy, .Advanced]
 
-fn Section.name(s: Section) -> str {
+pub fn Section.name(s: Section) -> str {
     match s {
         .Account => "Account & devices"
         .Speech => "Speech recognition"

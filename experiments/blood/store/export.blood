@@ -20,19 +20,68 @@ priv fn remove_note(h: History, identifier: str) needs { std.sys.Fs } fails { Er
     remove_file(h.note_path(identifier)?)?
 }
 
-/// Writes the note of a conversation as it is now and returns its path.
+/// Writes the note of a conversation as it is now, with its pictures, and returns its path.
 pub fn History.write_note(mut h: History, identifier: str) -> str needs { std.sys.Fs } fails { Error } {
     let entry = h.find(identifier)?
     let path = h.note_path(identifier)?
-    let title = (entry.title ?? "Dictation").replace("\n", " ").replace("\r", " ")
-    let note = "# $title\n\nNote: `$identifier`\n\n## Dictation\n\n${h.working_text(entry)?}\n"
-    note.push("\n## Original recognition\n\n${entry.raw_text}\n")
+    let note = words.Note { identifier: identifier.clone(), title: entry.title.clone(), text: h.working_text(entry)?, raw_text: entry.raw_text.clone() }
+    h.add_pictures(mut note, identifier)?
     for segment in h.continuations(identifier)? {
-        note.push("\n### Recording `${segment.identifier}`\n\n${segment.raw_text}\n")
+        note.recordings.push(words.NoteRecording { identifier: segment.identifier.clone(), raw_text: segment.raw_text.clone() })
+        h.add_pictures(mut note, segment.identifier)?
     }
-    for reply in h.replies(identifier)? { note.push("\n## Saved reply\n\n${reply.text}\n") }
-    write_private(path, note, true)?
+    for reply in h.replies(identifier)? { note.replies.push(reply.text.clone()) }
+    write_private(path, words.note_markdown(note), true)?
     path
+}
+
+/// Adds the screenshots and the drawings that belong to one recording.
+priv fn History.add_pictures(mut h: History, mut note: words.Note, owner: str) needs { std.sys.Fs } fails { Error } {
+    let shots = query(mut h.db, "SELECT identifier, created_at, captured_after_seconds, recording_identifier, saved_at, closed_at, capture_narration, save_narration FROM conversation_screenshots WHERE history_identifier = ?", [text(owner)])?
+    for row in 0..shots.len() {
+        note.screenshots.push(words.NoteScreenshot {
+            identifier: text_at(shots, row, 0), created_at: text_at(shots, row, 1), captured_after_seconds: if shots.cell(row, 2) is .Some(cell) { cell.as_f64() } else { .None }
+            recording: text_or_null(shots, row, 3), saved_at: text_or_null(shots, row, 4), closed_at: text_or_null(shots, row, 5)
+            capture_narration: text_or_null(shots, row, 6), save_narration: text_or_null(shots, row, 7)
+        })
+    }
+    let drawn = query(mut h.db, "SELECT identifier, created_at FROM conversation_annotations WHERE history_identifier = ?", [text(owner)])?
+    for row in 0..drawn.len() {
+        let id = text_at(drawn, row, 0)
+        let folder = std.path.join(sibling(h, "annotations"), id)
+        note.annotations.push(words.NoteAnnotation {
+            identifier: id, created_at: text_at(drawn, row, 1)
+            summary: (try std.sys.Fs.read_text(std.path.join(folder, "summary.md"))).ok(), keyframes: keyframes(folder)
+        })
+    }
+}
+
+/// The marked pictures in a folder of drawings, in their order: `NN.png`, or `frames/frame-NN.png` from earlier releases.
+priv fn keyframes(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for (inside, start) in [("", ""), ("frames/", "frame-")] {
+        let .Ok(there) = (try std.sys.Fs.list("$folder/$inside")) else { continue }
+        for f in there { if f.kind == .File && numbered(f.name, start) { found.push("$inside${f.name}") } }
+    }
+    found.sort()
+    found
+}
+
+priv fn numbered(name: str, start: str) -> bool {
+    if !name.starts_with(start) || !name.ends_with(".png") || name.len() <= start.len() + 4 { return false }
+    for i in start.len()..name.len() - 4 { if !std.text.is_ascii_digit(name.byte(i)) { return false } }
+    true
+}
+
+/// Erases the screenshots of a recording. A name that could lead elsewhere is left alone.
+priv fn remove_screenshots(mut h: History, owner: str) needs { std.sys.Fs } fails { Error } {
+    let folder = sibling(h, "screenshots")
+    if is_link(folder) { return }
+    let shots = query(mut h.db, "SELECT identifier FROM conversation_screenshots WHERE history_identifier = ?", [text(owner)])?
+    for row in 0..shots.len() {
+        let id = text_at(shots, row, 0)
+        if (try std.Uuid.parse(id)) is .Ok(known) && known.text() == id { remove_file(std.path.join(folder, "$id.png"))? }
+    }
 }
 
 /// The file format of an export.

@@ -3,7 +3,7 @@
 namespace mluva.desk
 
 /// One line of the history list. `about` says how it was made and what became of it.
-pub struct Row { pub id: str, pub title: str, pub when: str, pub about: str }
+pub struct Row { pub id: str, pub title: str, pub when: str, pub about: str, pub dictation: bool }
 
 /// One recording of a conversation as the History page shows it.
 pub struct Recording {
@@ -12,6 +12,10 @@ pub struct Recording {
     pub raw: str
     pub final_text: str
     pub has_audio: bool
+    /// The field it was dictated into can still be reached.
+    pub can_paste: bool
+    /// How it was made and what became of it.
+    pub about: str
     pub facts: Vec<(str, str)>
 }
 
@@ -37,6 +41,10 @@ pub struct Conversation {
     pub text: str = ""
     /// The text as it was recognised.
     pub raw: str = ""
+    /// Saved rewrites and merged texts, oldest first.
+    pub replies: Vec<store.Reply> = []
+    /// Whether it is a dictation, which more can be said to.
+    pub dictation: bool = true
 }
 
 pub enum Ask {
@@ -51,8 +59,10 @@ pub enum Ask {
     Recent { query: str, limit: i64 }
     Open(str)
     OpenLatest
-    SaveText { id: str, text: str }
-    Rename { id: str, title: str }
+    /// Saves the working text, or the text of the saved reply `reply`.
+    SaveText { id: str, text: str, reply: Option<i64> = .None }
+    /// `said` tells the person when it is done.
+    Rename { id: str, title: str, said: str = "" }
     Delete(str)
     /// The conversations that `id` may be added to.
     Targets { id: str, query: str }
@@ -62,6 +72,8 @@ pub enum Ask {
     /// Everything about one conversation, for the History page.
     Inspect(str)
     RestoreRaw(str)
+    /// Puts a recording's final text into the field it was dictated for once more.
+    PasteAgain(str)
     /// Applies today's rules and own words to the recognised text again.
     Reprocess(str)
     /// Recognises the kept sound again.
@@ -81,6 +93,10 @@ pub enum Ask {
 pub enum News {
     Rows { rows: Vec<Row>, more: bool }
     Opened(Conversation)
+    /// The same, but the person stays on the page they are on.
+    Ready(Conversation)
+    /// Whether the last edit could be saved.
+    Saved(bool)
     /// The words of a recording for an agent, saved as conversation `id`.
     Heard { id: str, text: str, extra: str = "" }
     /// Something is wrong for as long as Mluva runs.
@@ -115,19 +131,44 @@ priv linear struct Desk {
     priv keyframes: u64
     priv sent: Sent
     /// Edits the history has refused so far; they are tried again.
-    priv unsaved: Vec<(str, str)>
+    priv unsaved: Vec<Edit>
+    /// The fields of the latest dictations, while this process runs.
+    priv targets: Vec<(str, desktop.Target)>
+}
+
+/// A text that waits to be saved.
+priv struct Edit { id: str, reply: Option<i64>, text: str }
+
+/// How many fields are remembered for “Paste again”.
+priv const TARGETS: u64 = 32
+
+priv fn Desk.forget_target(mut d: Desk, id: str) { d.targets = d.targets.filter({ t => t.0 != id }) }
+
+priv fn Desk.remember_target(mut d: Desk, id: str, target: Option<desktop.Target>) {
+    d.forget_target(id)
+    if target is .Some(t) { d.targets.push((id.clone(), t.clone())) }
+    if d.targets.len() > TARGETS { let _ = try d.targets.remove(0) }
 }
 
 /// The words that were delivered last, for the phone's page.
 priv struct Sent { text: str = "", copied: bool = false }
 
-priv fn title_of(e: store.Entry, text: str) -> str { if e.title is .Some(t) { t.clone() } else { store.fallback_title(text) } }
+/// A conversation without a name is called after its first words, whatever its text became later.
+priv fn title_of(e: store.Entry) -> str {
+    let named = e.title ?? ""
+    if named.is_empty() { store.fallback_title(e.raw_text) } else { named.clone() }
+}
 
 priv fn Desk.conversation(mut d: Desk, id: str) -> Conversation needs { std.sys.Fs } fails { store.Error } {
     let entry = d.history.find(id)?
     let text = d.history.working_text(entry)?
-    for (waiting, words) in d.unsaved { if waiting == id { text = words.clone() } }
-    Conversation { id: id.clone(), title: title_of(entry, text), text, raw: entry.raw_text.clone() }
+    let replies = d.history.replies(id)?
+    for e in d.unsaved {
+        if e.id != id { continue }
+        if e.reply is .None { text = e.text.clone() }
+        for i in 0..replies.len() { if e.reply == .Some(replies[i].identifier) { replies[i].text = e.text.clone() } }
+    }
+    Conversation { id: id.clone(), title: title_of(entry), text, raw: entry.raw_text.clone(), replies, dictation: entry.mode == "dictation" }
 }
 
 /// The words of the History page for a stored route or reason.
@@ -162,35 +203,86 @@ priv fn reason_words(reason: str) -> str {
 
 priv fn timing(name: str, ms: Option<i64>) -> str { if ms is .Some(n) { "$name $n ms" } else { "" } }
 
-priv fn recording(e: store.Entry, twelve_hours: bool) -> Recording needs { words.LocalTime } {
-    let facts: Vec<(str, str)> = [("Recognition route", route_words(e.recognition_route ?? ""))]
-    if e.recognition_fallback_reason is .Some(why) { facts.push(("Realtime fallback", reason_words(why))) }
+/// “Dictation · pasted · recovery audio”.
+priv fn about(e: store.Entry) -> str {
+    let mode = if e.mode.is_empty() { "" } else { "${e.mode[0..1].upper()}${e.mode[1..]}" }
+    "$mode · ${e.delivery_outcome}${if e.retained_audio_path is .Some(_) { " · recovery audio" } else { "" }}"
+}
+
+priv fn outcome_words(outcome: str) -> str {
+    match outcome {
+        "completed" => "completed"
+        "raw-fallback" => "raw fallback"
+        "safe-fallback" => "partial safe fallback"
+        "failed" => "failed"
+        _ => "unknown outcome"
+    }
+}
+
+/// What an old release sent along when it improved a text.
+priv fn context_words(sources: [str]) -> str {
+    let told: Vec<str> = []
+    for s in sources {
+        told.push(match s {
+            "selected-text" => "explicit selected text"
+            "style-instructions" => "saved style instructions"
+            "screenshots" => "attached screenshots"
+            _ => "unknown controlled context"
+        })
+    }
+    if told.is_empty() { "None" } else { std.text.join(told, ", ") }
+}
+
+priv fn Desk.recording(d: Desk, e: store.Entry, twelve_hours: bool) -> Recording needs { words.LocalTime } {
+    let facts: Vec<(str, str)> = []
     if e.application_identifier is .Some(app) { facts.push(("Captured application scope", app.clone())) }
-    if e.enhancement_provider_id is .Some(p) { facts.push(("Enhancement provider", "$p · ${e.enhancement_model_identifier ?? ""} · ${e.enhancement_outcome ?? ""}")) }
+    facts.push(("Recognition route", route_words(e.recognition_route ?? "")))
+    if e.recognition_fallback_reason is .Some(why) { facts.push(("Realtime fallback", reason_words(why))) }
+    if e.enhancement_provider_id is .Some(_) {
+        facts.push(("Enhancement provider", "Codex app-server · ${e.enhancement_model_identifier ?? "None"} · ${outcome_words(e.enhancement_outcome ?? "")}"))
+        facts.push(("Disclosed enhancement context", context_words(e.enhancement_context_sources)))
+    }
     let times = [timing("recognition", e.recognition_ms), timing("enhancement", e.enhancement_ms), timing("delivery", e.delivery_ms)]
     let told = ""
     for t in times { if !t.is_empty() { told = if told.is_empty() { t.clone() } else { "$told · $t" } } }
     if !told.is_empty() { facts.push(("Stage timings", told)) }
     Recording {
         id: e.identifier.clone(), when: words.list_moment(e.created_at, twelve_hours), raw: e.raw_text.clone()
-        final_text: e.delivered_text.clone(), has_audio: e.retained_audio_path is .Some(_), facts
+        final_text: e.delivered_text.clone(), has_audio: e.retained_audio_path is .Some(_), about: about(e), facts
+        can_paste: !e.delivered_text.is_empty() && e.delivery_outcome != "draft" && d.targets.any({ t => t.0 == e.identifier })
     }
 }
 
 priv fn Desk.details(mut d: Desk, id: str, twelve_hours: bool) -> Details needs { std.sys.Fs, words.LocalTime } fails { store.Error } {
     let entry = d.history.find(id)?
-    let text = d.history.working_text(entry)?
-    let recordings: Vec<Recording> = [recording(entry, twelve_hours)]
-    for e in d.history.continuations(id)? { recordings.push(recording(e, twelve_hours)) }
+    // The newest rewrite is what the conversation has become.
+    let replies = d.history.replies(id)?
+    let text = if replies.is_empty() { d.history.working_text(entry)? } else { replies[replies.len() - 1].text.clone() }
+    let recordings: Vec<Recording> = [d.recording(entry, twelve_hours)]
+    for e in d.history.continuations(id)? { recordings.push(d.recording(e, twelve_hours)) }
     Details { id: id.clone(), title: entry.title ?? "", text, recordings }
 }
 
 /// After a change on the History page: its new contents, the list, and a word about it.
-priv fn Desk.show_again(mut d: Desk, id: str, news: std.sync.Channel<News>, said: str) needs { std.sys.Fs, words.LocalTime } fails { store.Error } {
+priv fn Desk.show_again(mut d: Desk, id: str, twelve_hours: bool, news: std.sync.Channel<News>, said: str) needs { std.sys.Fs, words.LocalTime } fails { store.Error } {
     let whole = d.history.conversation_of(id)?.identifier
-    let _ = news.send(.Details(d.details(whole, false)?))
+    let _ = news.send(.Details(d.details(whole, twelve_hours)?))
     let _ = news.send(.Changed)
     let _ = news.send(.Said(said.clone()))
+}
+
+/// Delivers the final text of a recording again. A field that is not there any more is forgotten.
+priv fn Desk.paste_again(mut d: Desk, id: str, fields: desktop.Fields) -> str
+needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { store.Error } {
+    let e = d.history.find(id)?
+    if e.delivered_text.is_empty() { return "This history entry has no recognized text to paste or copy." }
+    let target: Option<desktop.Target> = .None
+    for (known, t) in d.targets { if known == id { target = .Some(t.clone()) } }
+    let from = std.sys.Clock.now()
+    let r = fields.insert(target, e.delivered_text)
+    let took = ((std.sys.Clock.now() - from) / 1_000_000).to_i64()
+    let _ = d.history.mark_delivered(id, e.delivered_text, r.outcome(), (e.audio_retention_policy ?? "failures") == "always", .Some(took))?
+    r.guidance.clone()
 }
 
 priv fn words_error(e: words.Error) -> store.Error { store.Error.Invalid { message: e.message.clone() } }
@@ -407,7 +499,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
     if t.config.incognito_mode {
         let sent = deliver(fields, text, t)
         d.sent = Sent { text: text.clone(), copied: sent.outcome == "copied" }
-        let _ = news.send(.Opened(move loose))
+        let _ = news.send(.Ready(move loose))
         let _ = news.send(.Said("${sent.said}$more"))
         return
     }
@@ -417,7 +509,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
             match try d.history.append_recording(t.conversation, e) {
                 .Ok(whole) => {
                     let sent = deliver(fields, annotate.delivered_text(whole, drawn), t)
-                    let _ = news.send(.Opened(d.conversation(t.conversation)?))
+                    let _ = news.send(.Ready(d.conversation(t.conversation)?))
                     let _ = news.send(.Said("${if sent.outcome == "ready" { "Recording appended. Automatic copy failed; use Copy." } else { sent.said.clone() }}$more"))
                 }
                 .Err(_) => { let _ = news.send(.Said("Could not append. This recording remains separately in History.$more")) }
@@ -435,7 +527,8 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
     let took = ((std.sys.Clock.now() - from) / 1_000_000).to_i64()
     let _ = try d.time(t, .Some(took))
     let (entry, trouble) = d.put(t, heard, text, sent.outcome, keep_good, took)
-    let _ = news.send(.Opened(if entry is .Some(e) { d.conversation(e.identifier)? } else { move loose }))
+    if entry is .Some(e) && t.goal is .Field { d.remember_target(e.identifier, t.target) }
+    let _ = news.send(.Ready(if entry is .Some(e) { d.conversation(e.identifier)? } else { move loose }))
     let _ = news.send(.Said("${sent.said}$more$trouble"))
     let _ = news.send(.Changed)
 }
@@ -474,7 +567,7 @@ priv fn Desk.phoned(mut d: Desk) -> Vec<phone.Reply> needs { std.sys.Fs } fails 
 priv fn Desk.finish_retry(mut d: Desk, t: mluva.engine.Take, news: std.sync.Channel<News>)
 needs { std.sys.Fs, words.LocalTime } fails { store.Error } {
     match t.heard {
-        .Err(e) => { let _ = news.send(.Said("Recognition failed: ${e.message}")) }
+        .Err(e) => { let _ = news.send(.Said("Transcription retry failed: ${e.message}. History and retained audio remain recoverable.")) }
         .Ok(heard) => {
             let old = d.history.find(t.retry)?
             let _ = d.history.mark_retry_ready(t.retry, store.Retry {
@@ -483,25 +576,36 @@ needs { std.sys.Fs, words.LocalTime } fails { store.Error } {
                 transcription_id: heard.id.clone(), retain_audio: (old.audio_retention_policy ?? "failures") != "never"
                 recognition_ms: .Some(t.recognition_ms), recognition_route: "${t.route}-retry"
             })?
-            let _ = news.send(.Opened(d.conversation(t.retry)?))
-            let _ = news.send(.Changed)
+            let whole = d.history.conversation_of(t.retry)?.identifier
+            let _ = news.send(.Ready(d.conversation(whole)?))
+            d.show_again(whole, t.config.time_format == "12h", news, "Transcription recovered. Review it in History, then copy explicitly.")?
         }
     }
 }
 
-priv fn Desk.rows(mut d: Desk, entries: [store.Entry], twelve_hours: bool) -> Vec<Row> needs { std.sys.Fs, words.LocalTime } fails { store.Error } {
-    let rows: Vec<Row> = []
-    for e in entries {
-        rows.push(Row {
-            id: e.identifier.clone(), title: title_of(e, d.history.working_text(e)?), when: words.list_moment(e.created_at, twelve_hours)
-            about: "${e.delivery_outcome}${if e.retained_audio_path is .Some(_) { " · recovery audio" } else { "" }}"
-        })
+priv fn rows(entries: [store.Entry], twelve_hours: bool) -> Vec<Row> needs { words.LocalTime } {
+    entries.to_vec().map({ e => Row { id: e.identifier.clone(), title: title_of(e), when: words.list_moment(e.created_at, twelve_hours), about: about(e), dictation: e.mode == "dictation" } })
+}
+
+/// What could not be done, before the reason.
+priv fn failure(ask: Ask) -> str {
+    match ask {
+        .RestoreRaw(_) => "Raw transcript could not be restored: "
+        .Reprocess(_) => "History reprocessing failed: "
+        .Correct { .. } => "Correction could not be saved: "
+        .Export { .. } => "History export failed: "
+        .ExportTimings => "Diagnostics export failed: "
+        .Delete(_) => "History deletion failed: "
+        .PasteAgain(_) => "Delivery retry failed: "
+        .RetryAudio(_) => "Transcription retry failed: "
+        .Rename { .. } => "Could not rename this conversation. "
+        _ => ""
     }
-    rows
 }
 
 priv fn Desk.answer(mut d: Desk, ask: Ask, config: std.sync.Mutex<store.Config>, news: std.sync.Channel<News>, fields: desktop.Fields, sketches: std.sync.Channel<mluva.ink.Sketch>)
 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, words.LocalTime } fails { store.Error } {
+    let clock = config.with { mut c => c.time_format == "12h" }
     match ask {
         .Finished(t) => if t.application.starts_with(mluva.engine.FROM_PHONE) { d.answer_phone(t, news, fields, sketches)? } else if t.retry.is_empty() { d.finish(t, news, fields, sketches)? } else { d.finish_retry(t, news)? }
         .Dropped => { let _ = news.send(.Dropped) }
@@ -517,63 +621,72 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
         }
         .Meeting { id, stage, provider, outcome, seconds } => d.ledger.record(id, "meeting", stage, provider, outcome, seconds)?
         .Recent { query, limit } => {
-            let clock = config.with { mut c => c.time_format.clone() }
             let found = d.history.search(query, limit + 1, .None)?
             let more = found.len() > limit.to_u64()
             if more { found.truncate(limit.to_u64()) }
-            let _ = news.send(.Rows { rows: d.rows(found, clock == "12h")?, more })
+            let _ = news.send(.Rows { rows: rows(found, clock), more })
         }
         .Open(id) => { let _ = news.send(.Opened(d.conversation(id)?)) }
         .OpenLatest => {
             let found = d.history.search("", 1, .None)?
             if found.is_empty() { let _ = news.send(.Said("There is no conversation yet.")) } else { let _ = news.send(.Opened(d.conversation(found[0].identifier)?)) }
         }
-        .SaveText { id, text } => {
-            d.unsaved = d.unsaved.filter({ u => u.0 != id })
-            match try d.history.save_text(id, text, .None) {
-                .Ok(_) => ()
+        .SaveText { id, text, reply } => {
+            d.unsaved = d.unsaved.filter({ u => u.id != id || u.reply != reply })
+            match try d.history.save_text(id, text, reply) {
+                .Ok(_) => { let _ = news.send(.Saved(true)) }
                 .Err(.NotFound) => fail store.Error.NotFound
                 .Err(e) => {
-                    d.unsaved.push((id.clone(), text.clone()))
+                    d.unsaved.push(Edit { id: id.clone(), reply, text: text.clone() })
+                    let _ = news.send(.Saved(false))
                     let _ = news.send(.Said("Your edit is not saved yet: ${e.text()} Mluva keeps trying."))
                 }
             }
             let _ = news.send(.Changed)
         }
-        .Rename { id, title } => {
+        .Rename { id, title, said } => {
             let _ = d.history.set_title(id, some(title.trim()))?
+            if !said.is_empty() { let _ = news.send(.Said(said.clone())) }
             let _ = news.send(.Changed)
         }
         .Delete(id) => {
             d.history.delete(id)?
+            d.forget_target(id)
             let _ = news.send(.Gone(id.clone()))
+            let _ = news.send(.Said("Conversation and retained recordings deleted."))
             d.sweep()?
             let _ = news.send(.Changed)
         }
-        .Targets { id, query } => { let _ = news.send(.Targets(d.rows(d.history.search(query, 80, .Some(id.clone()))?, config.with { mut c => c.time_format == "12h" })?)) }
+        .Targets { id, query } => { let _ = news.send(.Targets(rows(d.history.search(query, 80, .Some(id.clone()))?, clock))) }
         .Merge { into, from } => {
             let _ = d.history.merge(into, from)?
             let _ = news.send(.Gone(from.clone()))
             let _ = news.send(.Opened(d.conversation(into)?))
+            let _ = news.send(.Said("Conversations merged. Originals remain in History."))
             let _ = news.send(.Changed)
         }
-        .NotePath(id) => { let _ = news.send(.CopyThis { text: d.history.write_note(id)?, said: "Path copied." }) }
-        .Inspect(id) => { let _ = news.send(.Details(d.details(id, config.with { mut c => c.time_format == "12h" })?)) }
+        .NotePath(id) => { let _ = news.send(.CopyThis { text: d.history.write_note(id)?, said: "Markdown path copied." }) }
+        .Inspect(id) => { let _ = news.send(.Details(d.details(d.history.conversation_of(id)?.identifier, clock)?)) }
         .RestoreRaw(id) => {
             let _ = d.history.restore_raw(id)?
-            d.show_again(id, news, "Raw transcript restored in history.")?
+            d.show_again(id, clock, news, "Raw transcript restored in history.")?
         }
+        .PasteAgain(id) => d.show_again(id, clock, news, d.paste_again(id, fields)?)?
         .Reprocess(id) => {
             let from = std.sys.Clock.now()
             let entry = d.history.find(id)?
             let text = d.prepared(config.with({ mut c => c.clone() }), entry.raw_text, entry.application_identifier ?? "")
             let _ = d.history.reprocess(id, text, ((std.sys.Clock.now() - from) / 1_000_000).to_i64())?
-            d.show_again(id, news, "Current rules applied to the raw transcript.")?
+            d.show_again(id, clock, news, "Raw transcript reprocessed locally. Review it, then paste or copy explicitly.")?
         }
         .RetryAudio(id) => { let _ = news.send(.Retry { id: id.clone(), file: d.history.retained_audio(id)? }) }
         .Correct { id, text } => {
+            if text.trim() == d.history.find(id)?.delivered_text {
+                let _ = news.send(.Said("The final text is unchanged."))
+                return
+            }
             let _ = d.history.correct(id, text)?
-            d.show_again(id, news, "Correction saved locally. Review derived suggestions in Personalization.")?
+            d.show_again(id, clock, news, "Correction saved locally. Review derived suggestions in Personalization.")?
         }
         .Export { id, format } => { let _ = news.send(.Said("Exported to ${d.history.export(id, std.path.join(d.paths.data, "exports"), format)?}")) }
         .ExportTimings => {
@@ -632,13 +745,13 @@ priv const TIDY_NS: u64 = 3_600_000_000_000
 priv fn Desk.save_again(mut d: Desk, news: std.sync.Channel<News>) needs { std.sys.Fs } {
     if d.unsaved.is_empty() { return }
     let waiting = std.mem.replace(mut d.unsaved, [])
-    for (id, text) in waiting {
-        match try d.history.save_text(id, text, .None) {
+    for e in waiting {
+        match try d.history.save_text(e.id, e.text, e.reply) {
             .Ok(_) | .Err(.NotFound) => ()
-            .Err(_) => d.unsaved.push((id.clone(), text.clone()))
+            .Err(_) => d.unsaved.push(Edit { id: e.id.clone(), reply: e.reply, text: e.text.clone() })
         }
     }
-    if d.unsaved.is_empty() { let _ = news.send(.Said("Your edits are saved now.")) }
+    if d.unsaved.is_empty() { let _ = news.send(.Saved(true)); let _ = news.send(.Said("Your edits are saved now.")) }
 }
 
 /// The measurements are worth less than the words: without their file they go to `spare`.
@@ -661,6 +774,7 @@ priv fn open_desk(paths: store.Paths, folder: str, spare: str) -> Desk needs { s
         keyframes: 0
         sent: Sent {}
         unsaved: []
+        targets: []
     }
 }
 
@@ -686,7 +800,7 @@ needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process,
             match asks.recv_timeout(if desk.unsaved.is_empty() { TIDY_NS } else { AGAIN_NS }) {
                 .Ok(ask) => {
                     let done = try desk.answer(ask, config, news, fields, sketches)
-                    if done is .Err(e) { let _ = news.send(.Said(e.text())) }
+                    if done is .Err(e) { let _ = news.send(.Said("${failure(ask)}${e.text()}")) }
                     if ask is .Finished(_) {
                         if done is .Err(_) { let _ = news.send(.Dropped) }
                         let _ = try desk.prune(config.with { mut c => c.clone() })
