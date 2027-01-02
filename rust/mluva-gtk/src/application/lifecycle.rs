@@ -187,7 +187,7 @@ impl ApplicationDesktop {
             self.history
                 .page
                 .set_time_format(config.time_format.clone());
-            let _ = self.history.page.refresh();
+            let _ = self.history.page.refresh_when_shown();
             self.meeting
                 .page
                 .set_time_format(config.time_format.clone());
@@ -326,12 +326,14 @@ impl ApplicationDesktop {
             // A draft started from the wheel stops on the same key, like agent dictation.
             self.toggle_recording(CaptureOrigin::Transcript);
         } else if self.agent_voice.wheel.window.is_visible() {
-            self.agent_voice.wheel.window.set_visible(false);
             if self.agent_voice.draft_only_selected() {
+                self.agent_voice.wheel.window.set_visible(false);
                 // Nothing can deliver to this session: keep an editable transcript in Mluva,
                 // exactly like the wheel's dictation key, with no clipboard, paste or send.
                 self.toggle_recording(CaptureOrigin::Transcript);
             } else {
+                // The wheel closes once the recording starts. A chosen session that is gone or
+                // blocked leaves it open, so another can be chosen instead of nothing happening.
                 self.agent_press();
             }
         } else if !self.closed.get() && self.capture.phase().is_none() {
@@ -594,7 +596,7 @@ impl ApplicationDesktop {
                 .guidance
                 .push_str(&format!(" History retention failed: {error}"));
         }
-        let _ = self.history.page.refresh();
+        let _ = self.history.page.refresh_when_shown();
         self.history_changed();
     }
     pub(super) fn capture_completed(self: &Rc<Self>, completion: CaptureCompletion) {
@@ -726,7 +728,7 @@ impl ApplicationDesktop {
         {
             self.history.remember_target(&entry.identifier, target);
         }
-        let _ = self.history.page.refresh();
+        let _ = self.history.page.refresh_when_shown();
         self.history_changed();
         self.idle();
         self.publish_terminal("error", "Dictation needs attention. Open Mluva.");

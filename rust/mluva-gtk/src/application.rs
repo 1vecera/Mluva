@@ -286,7 +286,7 @@ impl ApplicationDesktop {
                     || app.meeting.busy()
                     || app.ready.borrow().is_none()),
                 draft_saved: bind!(link, |app| {
-                    let _ = app.history.page.refresh();
+                    let _ = app.history.page.refresh_when_shown();
                     app.account.sync();
                 }),
                 copy: bind!(link, |app, text| app.copy_text(text)),

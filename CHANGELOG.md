@@ -2,6 +2,17 @@
 
 This file records user-visible Mluva releases.
 
+## 2.5.5 — 2026-12-31
+
+- Show transcripts, titles and snippets that contain `&` or `<` in History, Meetings and Personalization. Their rows were empty, and GTK wrote the whole text to the system journal each time the list was drawn. Lines already in the journal stay there until it rotates.
+
+## 2.5.4 — 2026-12-31
+
+- Fix F12 messages that were kept as a draft instead of sent. Rebuilding a long History held the window for more than a second after a dictation, and Mluva took that for the computer sleeping and dropped the send. The countdown now waits for the window and then delivers, and History is rebuilt only when it is shown.
+- Get a desktop notification, naming the session, when an F12 message did not go out and you did not stop it yourself. The text stays in Mluva.
+- Keep the F12 wheel open when the chosen session is gone or blocked, so another can be chosen.
+- List a Claude Code session started through a launcher in Herdr once on the wheel, not twice.
+
 ## 2.5.3 — 2026-11-30
 
 - See which machine each session runs on in the Linux F12 wheel. When a remote session is present, the wheel shows the machine beside each shortcut and highlights remote machine names in bold with the theme accent. Hover over a shortened machine name to read it in full.

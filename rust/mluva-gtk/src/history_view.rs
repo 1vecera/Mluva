@@ -1,6 +1,9 @@
 //! Durable recording/conversation recovery and explicit local archive actions.
 
-use crate::{conversation_view::history_timestamp, document_layout::margins};
+use crate::{
+    conversation_view::history_timestamp,
+    document_layout::{margins, plain_text},
+};
 use adw::prelude::*;
 type Message = Rc<dyn Fn(&str)>;
 use mluva_core::{
@@ -11,7 +14,7 @@ use mluva_core::{
     text,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     rc::Rc,
@@ -40,6 +43,8 @@ pub struct HistoryPage {
     pub store: HistoryStore,
     pub conversations: Option<ConversationStore>,
     focused: RefCell<Option<String>>,
+    /// The archive changed while it was out of sight; it is rebuilt when it is shown.
+    stale: Cell<bool>,
     time_format: RefCell<String>,
     export_directory: PathBuf,
     callbacks: HistoryCallbacks,
@@ -110,11 +115,21 @@ impl HistoryPage {
             export_directory,
             time_format: RefCell::new(time_format),
             focused: RefCell::new(None),
+            stale: Cell::new(false),
             rows: RefCell::new(BTreeMap::new()),
             title_entries: RefCell::new(BTreeMap::new()),
             callbacks,
         });
         owner.refresh()?;
+        let weak = Rc::downgrade(&owner);
+        owner.widget.connect_map(move |_| {
+            let weak = weak.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(owner) = weak.upgrade().filter(|o| o.stale.get()) {
+                    let _ = owner.refresh();
+                }
+            });
+        });
         Ok(owner)
     }
     pub fn set_time_format(&self, value: String) {
@@ -139,7 +154,17 @@ impl HistoryPage {
         }
         Ok(())
     }
+    /// Refreshes now if the archive is on screen, else when it is next shown. Rebuilding a full
+    /// archive holds the interface for over a second, which a finished dictation must not wait for.
+    pub fn refresh_when_shown(self: &Rc<Self>) -> StoreResult<()> {
+        if self.widget.is_mapped() {
+            return self.refresh();
+        }
+        self.stale.set(true);
+        Ok(())
+    }
     pub fn refresh(self: &Rc<Self>) -> StoreResult<()> {
+        self.stale.set(false);
         let expanded: BTreeSet<_> = self
             .rows
             .borrow()
@@ -239,18 +264,17 @@ impl HistoryPage {
         let created = history_timestamp(&entry.created_at, &self.time_format.borrow())
             .unwrap_or_else(|_| entry.created_at.clone());
         let mode = text::title(&entry.mode);
-        let row = adw::ExpanderRow::builder()
-            .title(title)
-            .subtitle(format!(
-                "{mode} · {}{} · {created}",
-                entry.delivery_outcome,
-                if entry.retained_audio_path.is_some() {
-                    " · recovery audio"
-                } else {
-                    ""
-                }
-            ))
-            .build();
+        let row = adw::ExpanderRow::new();
+        let subtitle = format!(
+            "{mode} · {}{} · {created}",
+            entry.delivery_outcome,
+            if entry.retained_audio_path.is_some() {
+                " · recovery audio"
+            } else {
+                ""
+            }
+        );
+        plain_text(&row, &title, &subtitle);
         let title_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         margins(&title_box, 12);
         let field = gtk::Entry::builder()
@@ -381,10 +405,12 @@ impl HistoryPage {
             Some(reply) => reply.text.clone(),
             None => store.source_text(entry, false)?,
         };
-        let row = adw::ExpanderRow::builder()
-            .title(first.title())
-            .subtitle(format!("Dictation · {} recordings", segments.len() + 1))
-            .build();
+        let row = adw::ExpanderRow::new();
+        plain_text(
+            &row,
+            &first.title(),
+            &format!("Dictation · {} recordings", segments.len() + 1),
+        );
         let text = action_row("Current text", &current);
         text.set_subtitle_lines(3);
         let copy = gtk::Button::builder()
@@ -628,10 +654,9 @@ impl HistoryPage {
     }
 }
 fn action_row(title: &str, subtitle: &str) -> adw::ActionRow {
-    adw::ActionRow::builder()
-        .title(title)
-        .subtitle(subtitle)
-        .build()
+    let row = adw::ActionRow::new();
+    plain_text(&row, title, subtitle);
+    row
 }
 fn actions() -> gtk::FlowBox {
     let row = gtk::FlowBox::builder()

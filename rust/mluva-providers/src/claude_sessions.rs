@@ -522,9 +522,19 @@ pub fn merge(herdr: Vec<Target>, sessions: &[ClaudeSession]) -> Vec<Target> {
             target
         })
         .collect();
+    // Herdr Core names a terminal's foreground process, not the session in it. That process may
+    // be a launcher with Claude Code as its child, which is still the one session already shown.
+    // Another machine's process IDs mean nothing here.
+    let terminals: HashSet<u32> = merged
+        .iter()
+        .filter(|t| t.kind.is_claude_code() && t.has_transport() && t.session_id.is_empty())
+        .filter(|t| t.herdr.as_ref().is_some_and(|p| !p.pane_id.contains('/')))
+        .map(|t| t.pid)
+        .filter(|pid| *pid > 1)
+        .collect();
     let mut native: Vec<&ClaudeSession> = sessions
         .iter()
-        .filter(|s| !joined.contains(s.session_id.as_str()))
+        .filter(|s| !joined.contains(s.session_id.as_str()) && !runs_under(&terminals, s.pid))
         .collect();
     native.sort_by_key(|s| (s.started_at, s.pid));
     merged.extend(native.into_iter().map(|session| {
@@ -550,6 +560,14 @@ pub fn merge(herdr: Vec<Target>, sessions: &[ClaudeSession]) -> Vec<Target> {
         }
     }));
     merged
+}
+
+/// Whether a process is one of these, or was started below one of them.
+fn runs_under(terminals: &HashSet<u32>, pid: u32) -> bool {
+    !terminals.is_empty()
+        && std::iter::successors(Some(pid), |pid| parent(*pid))
+            .take(16)
+            .any(|pid| terminals.contains(&pid))
 }
 
 /// Claude names in Herdr: the session's own title, then Herdr's label, then the terminal
@@ -971,6 +989,25 @@ mod tests {
             host: Host::Terminal,
             desktop: false,
         }
+    }
+
+    #[test]
+    fn a_session_under_a_herdr_terminals_launcher_is_shown_once() {
+        let own = std::process::id();
+        let launcher = parent(own).unwrap();
+        let terminal = |pane: &str, pid| Target {
+            pid,
+            ..claude(pane, "Work / Fix", "", "", "core")
+        };
+        let sessions = [native(own, "inside", 1)];
+        assert_eq!(merge(vec![terminal("t1", launcher)], &sessions).len(), 1);
+        assert_eq!(merge(vec![terminal("t1", own)], &sessions).len(), 1);
+        // Another terminal, or the same number on another machine, is another session.
+        assert_eq!(merge(vec![terminal("t1", u32::MAX)], &sessions).len(), 2);
+        assert_eq!(
+            merge(vec![terminal("mac/t1", launcher)], &sessions).len(),
+            2
+        );
     }
 
     #[test]

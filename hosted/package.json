@@ -1,6 +1,6 @@
 {
   "name": "mluva-everywhere",
-  "version": "2.5.3",
+  "version": "2.5.5",
   "private": true,
   "type": "module",
   "workspaces": [
