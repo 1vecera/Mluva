@@ -17,6 +17,9 @@ priv enum Win {
 /// Where the text editor is in the main window.
 fn editor_place() -> ui.Id { ui.key("main").child("window").child("frame").child("body").child("page").child("content").child("workspace").child("workspace").child("editor").child("text") }
 
+/// Where the settings are in it.
+fn settings_place() -> ui.Id { ui.key("main").child("window").child("frame").child("body").child("page").child("content").child("settings").child("settings") }
+
 priv enum Msg { Bell, End, Second, Ink { screen: u64, x: f32, y: f32 }, Theme, Hide, Window(mluva.window.Msg), Wheel(mluva.wheel.Msg) }
 
 priv struct App { window: mluva.window.State, overlay: mluva.overlay.State, theme: str, visible: bool, place: str, places: u64 = 0, layers: Vec<Win> = [], pending: bool = false, ink: Ink = Ink {} }
@@ -275,7 +278,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
         theme
         window: mluva.window.State {
             look: mluva.look.Look { c: colors }, sidebar: config.history_sidebar_visible
-            settings: mluva.settings.State { config: config.clone(), ink, phone: phone_settings }
+            settings: mluva.settings.State { ink, phone: phone_settings, ..mluva.settings.State.start(config) }
             agent: mluva.agent.State { settings: agent_settings, wheel: mluva.wheel.State { motion: mluva.dial.Motion {}, selected: chosen, transcript_key: config.global_recording_key.clone() } }
         }
         visible
@@ -345,7 +348,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                 sh.window_with(.Main, "Mluva Blood", ui.app.WindowSpec {
                     kind: .Standard { initial_size: ui.Size { w: 1050.0, h: 770.0 }, min: .Some(ui.Size { w: 420.0, h: 480.0 }), close: .Hide, visible: a.visible }
                     theme: if a.window.look.c.dark { .Dark } else { .Light }
-                    capacity: 2048
+                    capacity: 4096
                 })
                 sh.on_close(.Hide)
                 if a.window.workspace.editor.blinks() { sh.every("caret", std.time.millis(530), .Window(.Workspace(.Edit(.Blink)))) }
@@ -394,17 +397,26 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                             }
                             a.window.hear(n)
                         }
-                        while stock.try_recv() is .Ok(n) { a.window.settings.models.hear(n) }
+                        while stock.try_recv() is .Ok(n) { a.window.settings.hear_models(n, mut a.window.asks) }
                         while talks.words.try_recv() is .Ok(w) { a.window.meeting.hear(w) }
                         while accounts.words.try_recv() is .Ok(w) { a.window.settings.account.hear(w.clone()) }
                         while shared.returned.try_recv() is .Ok(uri) {
                             a.window.settings.account.come_back(uri)
-                            a.window.settings.section = .Account
                             a.command(.Settings)
+                            a.window.settings.go(.Account)
                         }
                         while words.try_recv() is .Ok(w) { match move w {
                             .Said(text) => a.window.say(text)
-                            .Devices(list) => a.window.settings.devices = list
+                            .Devices { found, trouble, told } => {
+                                if told { a.window.say(if found is .Some(all) { "Audio devices refreshed: ${all.microphones.len().saturating_sub(1)} microphone source(s), ${all.outputs.len().saturating_sub(1)} system output(s)." } else { trouble }) }
+                                a.window.settings.hear_devices(found, trouble)
+                            }
+                            .KeyKept(trouble) => {
+                                a.window.settings.key_kept(trouble)
+                                if !trouble.is_empty() { a.window.say(trouble) }
+                                asked = ""
+                            }
+                            .Served { place, found } => a.window.settings.served(place, found)
                             other => a.window.agent.hear(move other)
                         } }
                     }
@@ -451,9 +463,7 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
                         .Continue(id) => shared.order(.Continue(id))
                         .Copy { text, said } => a.window.say(if mluva.platform.copy(text) { said } else { "Could not copy text to the desktop clipboard." })
                         .SaveKey { provider, key } => {
-                            shared.keys.with { mut k => k.remember(provider, key) }
                             let _ = jobs.send(.SaveKey { provider, key })
-                            asked = ""
                         }
                         .Paste => a.window.workspace.paste(mluva.platform.clipboard(), t, mut a.window.asks)
                         .Models(ask) => { let _ = models.send(move ask) }
@@ -502,6 +512,8 @@ priv fn run_app(visible: bool) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys
             )
         } {
             mluva.editor.tend(mut r, .Main, editor_place(), mut app.window.workspace.editor)
+            if app.window.page is .Settings && mluva.settings.tend(mut r, .Main, settings_place(), mut app.window.settings) { app.window.settings.save_key(mut app.window.asks) }
+            mluva.window.tend(mut r, .Main, ui.key("main").child("window").child("commands").child("sheet").child("list"), mut app.window)
             shared.choosing.store(app.window.agent.wheel.open, .Relaxed)
             let now = app.wanted_keys()
             if now != bound { bound = now.clone(); app.window.agent.wheel.transcript_key = now.record.clone(); let _ = wanted.send(now) }

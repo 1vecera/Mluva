@@ -335,7 +335,7 @@ test "model files are checked, complete or gone" {
         let lock = exclusive(data)?
         defer std.sys.Fs.Lock.release(move lock)
         let received = std.sync.Atomic.new(0u64)
-        assert outcome(try install(data, "whisper-tiny", "cpu", never, received)) == "Another model download is running. Try again when it finishes."
+        assert outcome(try install(data, "whisper-tiny", "cpu", [], never, received)) == "Another model download is running. Try again when it finishes."
     }
 }
 
@@ -374,4 +374,41 @@ test "storage limits are the released ones" {
     assert outcome(try check_model_storage(0, 1_000_000_000, 1_099_999_999)) == enough
     assert outcome(try check_runtime_storage(4_750_000_000, RUNTIME_BUDGET)) == "installed"
     assert outcome(try check_runtime_storage(0, RUNTIME_BUDGET - 1)) != "installed"
+}
+
+test "what the computer lacks is said before the large download" {
+    assert outcome(try check_onnx_storage("cpu", 0, 1_000_000_000)) == "installed"
+    assert outcome(try check_onnx_storage("cuda", 1_000_000_000, 7_000_000_000)) == "installed"
+    assert outcome(try check_onnx_storage("cuda", 2_000_000_000, 7_000_000_000)).starts_with("GPU support needs 3.5 GB")
+    assert outcome(try check_onnx_storage("cuda", 0, 5_000_000_000)).starts_with("GPU installation needs 6 GB")
+    assert outcome(try check_onnx_storage("cpu", 0, 1_000)).starts_with("Not enough local model storage")
+}
+
+test "a wheel gives its named file only when size and checksum fit" {
+    if !(std.os.target() is .Linux) { std.test.skip("local models are Linux programs"); return }
+    provide { std.sys.Host, Fetch } {
+        let made = std.r#test.TempDir.with_prefix("mluva-onnx-")?
+        defer { let _ = try std.r#test.TempDir.close(move made) }
+        let files = "${made.path()}/files"
+        private_folder(files)?
+        let zip = std.sys.command("python3")
+        zip.args = ["-c", "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1],'w'); z.writestr('pkg/capi/lib.so','native'); z.writestr('pkg/other','x')", "$files/a.whl"]
+        assert std.sys.run_bytes(zip, 4_096)?.status == .Code(0)
+        let packed = std.sys.Fs.read("$files/a.whl")?
+        let server = FileServer.start(files)?
+        defer server.stop()
+        let never = std.sync.Atomic.new(false)
+        let stage = "${made.path()}/stage"
+        private_folder(stage)?
+        for (sum, right) in [("bef32d2c315a289576f2a6828d27edb16bb316a4d85c271f2d794045f3ea668d", "installed"), ("00", "Runtime verification failed. Download again.")] {
+            let wheel = Wheel {
+                address: "a.whl", size: packed.len(), sha256: std.enc.hex_str(std.crypto.sha256(packed))
+                members: [Member { member: "pkg/capi/lib.so", path: "lib/lib.so", size: 6, sha256: sum.clone() }]
+            }
+            assert outcome(try fetch_wheels("${server.address}/", [wheel], stage, never)) == right
+        }
+        assert std.sys.Fs.read_text("$stage/lib/lib.so")? == "native"
+        assert !std.sys.Fs.exists("$stage/pkg")?
+        assert !onnx_ready(stage, "cpu")
+    }
 }

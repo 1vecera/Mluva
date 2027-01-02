@@ -28,14 +28,14 @@ priv struct Sources { models: str = "https://huggingface.co", runtime: str = "ht
 
 /// Downloads a model and, for Qwen, the runtime for `device`, each file checked before it is used.
 /// `received` counts the model's bytes up to `Model.bytes`; set `stop` from another thread to end it.
-/// After a failure nothing half-finished stays. Whisper and Parakeet also need the worker's library.
-pub fn install(data: str, id: str, device: str, stop: std.sync.Atomic<bool>, received: std.sync.Atomic<u64>)
-    needs { Fetch, std.sys.Fs } fails { speech.Error } {
+/// After a failure nothing half-finished stays. `environ` is for the program that looks for a graphics card.
+pub fn install(data: str, id: str, device: str, environ: Vec<str>, stop: std.sync.Atomic<bool>, received: std.sync.Atomic<u64>)
+    needs { Fetch, std.sys.Fs, std.sys.Process } fails { speech.Error } {
     if !available() { fail failure(NOT_HERE) }
     let m = model(id)?
     let lock = exclusive(data)?
     defer std.sys.Fs.Lock.release(move lock)
-    if id == QWEN { install_runtime(Sources {}, data, device, runtime_archive(device)?, stop)? }
+    if id == QWEN { install_runtime(Sources {}, data, device, runtime_archive(device)?, stop)? } else { install_onnx(PACKAGES, data, device, environ, stop)? }
     install_model(Sources {}, data, m, stop, received)?
 }
 

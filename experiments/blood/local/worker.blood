@@ -11,7 +11,7 @@ priv fn worker_preflight(o: Options, m: Model, language: str) needs { std.sys.Fs
     if o.model == "parakeet-v3" && !speech.supports(o.model, language) {
         fail failure("Parakeet does not support this language. Choose a multilingual Whisper model.")
     }
-    if o.device == "cuda" && !gpu_library_ready(o.data) { fail failure("Download GPU support in Settings → Providers first, or choose CPU.") }
+    if o.device == "cuda" && !onnx_ready(o.data, "cuda") { fail failure("Download GPU support in Settings → Providers first, or choose CPU.") }
     if !model_ready(o.data, m) { fail failure("Download your local model in Settings → Providers first.") }
 }
 
